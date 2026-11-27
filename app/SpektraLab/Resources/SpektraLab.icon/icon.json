@@ -1,0 +1,44 @@
+{
+  "color-space-for-untagged-svg-colors" : "display-p3",
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "image-name" : "4 edge print.svg",
+          "name" : "edge print"
+        },
+        {
+          "image-name" : "3 frame.svg",
+          "name" : "frame"
+        },
+        {
+          "image-name" : "2 negative.svg",
+          "name" : "negative"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.2
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "1 background.svg",
+          "name" : "background"
+        }
+      ]
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

@@ -1,0 +1,96 @@
+{
+ "ilford_multigrade_iv_rc": {
+  "TH-KG3": {
+   "kodak_tri_x_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "kodak_tmax_100": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "fujifilm_neopan_acros_100_ii": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_hp5_plus_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_pan_f_plus_50": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_fp4_plus_125": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_delta_100": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_delta_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_delta_3200": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_sfx_200": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_xp2_super_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "ilford_ortho_plus_80": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "kodak_tmax_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "kodak_tmax_p3200": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "kodak_plus_x_125": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "kodak_double_x_5222": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "fujifilm_neopan_400": [
+    0.0,
+    0.0,
+    68.0
+   ],
+   "fujifilm_neopan_1600": [
+    0.0,
+    0.0,
+    68.0
+   ]
+  }
+ }
+}
