@@ -237,13 +237,16 @@ extension MacWindow {
                     let eventWindow = event.value(forKey: "window") as? NSObject
                     let key = (self.native.value(forKey: "isKeyWindow") as? Bool) == true
                     guard eventWindow === self.native || (eventWindow == nil && key) else { return event }
+                    let type = (event.value(forKey: "type") as? Int) ?? -1
+                    FileHandle.standardError.write(Data("FilmLabGreeting: skipped by event type \(type)\n".utf8))
                     self.restore(reason: "skip")
                     skip()
                     return nil // Consume it before a menu or the page can interpret the same input.
                 }
             }
-            // left/right/other mouse down, key down and modifier-key down (NSEventMask).
-            let mask: UInt64 = (1 << 1) | (1 << 3) | (1 << 25) | (1 << 10) | (1 << 12)
+            // left/right/other mouse down and key down (NSEventMask). Not flagsChanged (1 << 12): macOS
+            // posts one when the app is activated at launch, which skipped the whole opening (2026-11-29).
+            let mask: UInt64 = (1 << 1) | (1 << 3) | (1 << 25) | (1 << 10)
             monitor = add(cls, NSSelectorFromString("addLocalMonitorForEventsMatchingMask:handler:"), mask, block)
             if monitor == nil {
                 restore()

@@ -14,6 +14,18 @@ owned=0 heartbeat=0 child=0 acquiring=0 launching=0 interrupted=0 work='' final=
 PYTHON=''
 
 fail() { reason="$1"; exit 1; }
+# The DMG step needs /Volumes/FilmLab free. An earlier FilmLab installer left open in Finder is ejected
+# automatically when nothing is using it; anything else there stops the gift with a plain message.
+free_volume() {
+  [[ -e /Volumes/FilmLab ]] || return 0
+  if hdiutil info | grep -B20 '/Volumes/FilmLab$' | grep -q 'image-path.*\.dmg$' \
+     && [[ -z "$(lsof +D /Volumes/FilmLab 2>/dev/null | tail -n +2)" ]] \
+     && hdiutil detach /Volumes/FilmLab -quiet; then
+    echo '已自动推出之前打开的 FilmLab 安装盘。'
+    return 0
+  fi
+  fail '桌面上有一个 FilmLab 安装盘正在使用，请先把它推出再试。'
+}
 owns_lock() { (( owned )) && [[ "$(cat "$LOCK/who" 2>/dev/null)" == "$TOKEN" ]]; }
 
 # Snapshot before signalling: never discover and kill a newly started detach during cleanup.
@@ -130,7 +142,7 @@ print(name)
 PY
 ) || fail '名字请用六十字以内的文字，避开路径和特殊符号。'
 [[ -f "$FONT" ]] || fail '找不到猪屁屁手写体字体文件。'
-[[ ! -e /Volumes/FilmLab ]] || fail '请先推出已打开的 FilmLab 安装盘。'
+free_volume
 echo '@@step wait'
 waited=0
 # Same rule as filmlab_build.sh: a lock untouched for 25 minutes belongs to a build that died.
@@ -162,7 +174,7 @@ done
 ) > /dev/null 2>&1 &
 heartbeat=$!
 echo '@@step prepare'
-[[ ! -e /Volumes/FilmLab ]] || fail '请先推出已打开的 FilmLab 安装盘。'
+free_volume
 work=$(mktemp -d "$HERE/build/gift/work.XXXXXX") || fail '无法创建临时目录。'
 run "$PYTHON" gen_project.py --greeting-name "$NAME" --greeting-style A \
   --greeting-font "$FONT" --greeting-font-name ZhupipiHand-Regular || fail '礼物工程准备失败，请查看日志。'
@@ -191,6 +203,7 @@ PY
 ) || fail '礼物名字或字体校验失败，请查看日志。'
 run ditto "$BUILT" "$work/FilmLab.app" || fail '应用复制失败，请查看日志。'
 echo '@@step dmg'
+free_volume
 run zsh tools/filmlab_dmg.sh "$work/FilmLab.app" "$work/installer.dmg" \
   || fail '安装盘制作失败，请查看日志。'
 # Verify before publishing: even a failed verification never replaces a previous good gift.
