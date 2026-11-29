@@ -21,7 +21,7 @@
 //  "the 解码 part becomes
 //  collapsible. Instead of a second layer, 曝光 / 白平衡 / 曲线 are all displayed in that sequence. The
 //  reset still appears." So in a wide window (`stacked`) there are no chips: Decode's title line folds
-//  it, as the strips fold (`ColumnSectionHeader`, kept in `DevelopPanelPrefs`), and under it the three
+//  it, as the strips fold (`FilmLabSectionHeader`, kept in `DevelopPanelPrefs`), and under it the three
 //  parts in that order, each under its own name with its own ↺. The host keeps the chips.
 //
 //  **高动态范围** (PRD-B, 2026-11-09): Decode's last part in a wide window, a row that folds on its own, holding the
@@ -56,8 +56,8 @@ struct DecodeSection: View {
 
     /// The section's title line, and its chips' row.
     static let header: CGFloat = 30
-    /// A wide window's Decode folded: its hairline and its header (`stackedBody`, `ColumnSectionHeader`'s 32.5 pt).
-    static var foldedHeight: CGFloat { ColumnSectionHeader<EmptyView>.height }
+    /// A wide window's Decode folded: its hairline and its header (`stackedBody`, `FilmLabSectionHeader`'s 32.5 pt).
+    static var foldedHeight: CGFloat { FilmLabSectionHeader<EmptyView>.height }
     /// A wide window's part's name line, with its ↺ (and White Balance's eyedropper) at 22 pt, Edit's.
     static let partHeader: CGFloat = 28
     /// A wide window's Decode open, as the column reserves it: its header and its shortest part (Exposure); the
@@ -106,11 +106,11 @@ struct DecodeSection: View {
     private var stackedBody: some View {
         VStack(spacing: 0) {
             // 普通版 says what the controls do, not where they sit in the pipeline (design A): 亮度和冷暖, 亮度, 冷暖.
-            ColumnSectionHeader(title: FeatureFlags.simpleWindow ? L("Brightness & Colour") : L("Decode"),
+            FilmLabSectionHeader(title: FeatureFlags.simpleWindow ? L("Brightness & Colour") : L("Decode"),
                                 folded: prefs.decodeCollapsed, id: "decode",
                                 value: [ClipboardGroup.filmExposure, .decodeTemperature].map { $0.summary(of: session.edit) }.joined(separator: Fmt.dot),
                                 toggleFold: { prefs.decodeCollapsed.toggle() })
-            if !prefs.decodeCollapsed {
+            FilmLabFoldBody(open: !prefs.decodeCollapsed) {
                 // 普通版 (FilmLab): Exposure and White Balance only; the curve, the enlarger and HDR are 专业版's.
                 ForEach(FeatureFlags.simpleWindow ? [DecodeTool.exposure, .whiteBalance] : DecodeTool.allCases) { t in
                     // On a pair or a double the white balance is each picture's (R3): the whole has none, and
@@ -149,6 +149,7 @@ struct DecodeSection: View {
                 }
             }
         }
+        .filmLabAdjustmentCard()
     }
 
     private var chipsBody: some View {

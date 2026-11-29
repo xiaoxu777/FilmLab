@@ -52,7 +52,7 @@ struct EnlargerGroup: View {
         let scales = EnlargerScales.of(params)
         VStack(spacing: 0) {
             title
-            if !prefs.enlargerCollapsed {
+            FilmLabFoldBody(open: !prefs.enlargerCollapsed) {
                 if let reason {
                     Text(reason).font(Theme.Font.ui(11)).foregroundStyle(Theme.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -63,10 +63,10 @@ struct EnlargerGroup: View {
                     row(L("Brightness"), field: .brightness, path: \.params.printBrightnessStops, range: -3...3, step: 0.1,
                         sub: L("stops"), text: { Fmt.signed($0, decimals: 1) }, id: "brightness")
                     row(L("Yellow"), field: .yellow, path: \.params.yFilterShift, range: -1...1, step: 0.01,
-                        sub: scales.yellow, text: { Fmt.signed($0, decimals: 2) }, id: "yellow",
+                        sub: nil, text: { Fmt.signed($0, decimals: 2) }, id: "yellow",
                         tint: scales.tinted ? { Color.lerp(Self.yellowScale.0, Self.yellowScale.1, $0) } : nil)
                     row(L("Magenta"), field: .magenta, path: \.params.mFilterShift, range: -1...1, step: 0.01,
-                        sub: scales.magenta, text: { Fmt.signed($0, decimals: 2) }, id: "magenta",
+                        sub: nil, text: { Fmt.signed($0, decimals: 2) }, id: "magenta",
                         tint: scales.tinted ? { Color.lerp(Self.magentaScale.0, Self.magentaScale.1, $0) } : nil)
                     // Shown 0…1: the wire's 0…preflashMax, scaled at the binding (the stored value is the wire's).
                     row(L("Pre-flash"), field: .preflash, path: \.params.preflashExposure, range: 0...1, step: 0.01,
@@ -75,6 +75,7 @@ struct EnlargerGroup: View {
                 .rowEnabled(reason == nil)
             }
         }
+        .filmLabAdjustmentCard(nested: true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("v5.develop.enlarger-group")
     }
@@ -106,13 +107,13 @@ struct EnlargerGroup: View {
     private var title: some View {
         let folded = prefs.enlargerCollapsed
         let value = ClipboardGroup.enlarger.summary(of: edit)
-        let fold = { withAnimation(.easeOut(duration: 0.18)) { prefs.enlargerCollapsed.toggle() } }
-        return FoldHeader(open: !folded, indent: HighDynamicRangeGroup.indent, toggle: fold) {
+        let fold = { prefs.enlargerCollapsed.toggle() }
+        return FilmLabAdjustmentHeader(open: !folded, symbol: "lightbulb", toggle: fold) {
             HStack(spacing: 2) {
-                FoldTitle(L("Enlarger"), open: !folded)
+                FilmLabSectionTitle(L("Enlarger"), open: !folded)
                 FilmLabHelpButton(id: "enlarger", title: L("Enlarger"),
                                   text: L("The enlarger shines the negative onto the paper to make the print. Brightness makes it lighter or darker, Yellow and Magenta shift its colour, Pre-flash softens the highlights."),
-                                  note: L("It does nothing with No Paper chosen.")) {
+                                  note: L("It does nothing with No Paper chosen."), demoHeight: 212) {
                     FilmLabEnlargerDemo()
                 }
                 if !value.isEmpty {
@@ -135,5 +136,7 @@ struct EnlargerGroup: View {
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: folded ? L("Show the controls") : L("Fold the controls away"), fold)
         .accessibilityIdentifier("v5.develop.fold.enlarger")
+        .id("filmlab.section.enlarger")
+        .modifier(FilmLabSectionCheck(id: "enlarger", open: !folded, toggle: fold))
     }
 }

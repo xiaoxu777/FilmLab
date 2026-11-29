@@ -56,6 +56,7 @@ struct StockGrid: View {
     /// Where the strip is asked to scroll to (`StripScrolling`): the strip's open and a newly chosen card's reveal.
     @State private var ask: StripScrollAsk?
     @State private var memo = GridMemo()
+    @State private var voiceOver = UIAccessibility.isVoiceOverRunning
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var panelActivity: FilmLabStockPanelActivity? = nil
     var panelVisit = 0
@@ -121,10 +122,11 @@ struct StockGrid: View {
         let across = plan.across, cell = plan.cell, layout = plan.layout, named = plan.named
         return GeometryReader { viewport in
             let window = Double(viewport.size.height)
-            let now = shown ?? layout.shown(at: 0, window: window)
+            let now = shown ?? layout.shown(at: openingOffset(layout, window: window), window: window)
+            let mounted = min(layout.rows.count, max(0, now.rows.lowerBound - 1))..<min(layout.rows.count, now.rows.upperBound + 1)
             ScrollView(.vertical) {
-                // Every card is laid, not only those on screen: forty at the most, so the strip is exactly as tall
-                // inside as the rule says (what a grip's drag is held to), and only the pictures are lazy.
+                // Keep the rule's exact line heights, gaps and headers. Offscreen rows are only spacers; one row
+                // either side buffers scrolling. VoiceOver retains the full traversal (pictures stay demand-only).
                 VStack(alignment: .leading, spacing: CGFloat(StockGridRule.gap)) {
                     ForEach(plan.lines) { line in
                         switch line {
@@ -132,9 +134,15 @@ struct StockGrid: View {
                         case .row(let at):
                             // A card goes under the held name as one thing: a row whose pictures are wholly under
                             // it is not drawn, so its names never show without them (`StockGridLayout.Shown.gone`).
-                            rowLine(layout.rows[at], cell: cell, live: live)
-                                .opacity(at < now.gone ? 0 : 1)
-                                .allowsHitTesting(at >= now.gone)
+                            if voiceOver || mounted.contains(at) {
+                                rowLine(layout.rows[at], cell: cell, live: live)
+                                    .frame(height: CGFloat(layout.rowHeight), alignment: .top)
+                                    .opacity(at < now.gone ? 0 : 1)
+                                    .allowsHitTesting(at >= now.gone && !panelHidden)
+                            } else {
+                                Spacer(minLength: 0).frame(height: CGFloat(layout.rowHeight))
+                                    .accessibilityHidden(true)
+                            }
                         }
                     }
                 }
@@ -205,8 +213,20 @@ struct StockGrid: View {
             }
         }
         .clipped()
+        .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
+            voiceOver = UIAccessibility.isVoiceOverRunning
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("v5.develop.grid." + name)
+    }
+
+    /// Seed the first mount at the selected row, without constructing top cards only to discard them onAppear.
+    /// Before iOS 18 this scroll cannot apply an opening ask, so its physical viewport still starts at zero.
+    private func openingOffset(_ layout: StockGridLayout, window: Double) -> Double {
+        if #available(iOS 18.0, *) {
+            return row(of: selected, in: layout).map { min(layout.rest($0), layout.foot(window: window)) } ?? 0
+        }
+        return 0
     }
 
     /// What the strip shows where it now is: drawn (the held name, the rows gone under it), and its cards asked for.

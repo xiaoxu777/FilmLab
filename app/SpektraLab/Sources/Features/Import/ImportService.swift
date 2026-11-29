@@ -224,6 +224,12 @@ struct ImportService {
         return made
     }
 
+    /// A speculative neighbour uses the SAME new-frame recipe, but never joins the catalog,
+    /// history or develop queue. Proxies name the file/decode/size, not this temporary UUID/seed.
+    func proxyFrame(_ probe: Probe) -> LibraryFrame {
+        frame(probe, source: .linkedFolder(disk: "", path: ""), picture: .file(probe.url))
+    }
+
     /// Frames join the library and the one develop queue; the library says once
     /// what arrived (B3) — not for a photo of the gallery made a frame by its first edit (`banner` false).
     /// On the Mac an arrival develops nothing (`DevelopCause.arrival`, the owner, 2026-10-24): the frames
@@ -578,30 +584,64 @@ struct ImportService {
     func adoptLibraryFiles(_ files: [(url: URL, variant: String?, disk: String, path: String)]) async -> [LibraryFileVariant: LibraryFrame.ID] {
         var out: [LibraryFileVariant: LibraryFrame.ID] = [:]
         var unknown: [(url: URL, variant: String?, disk: String, path: String)] = []
+        // One index per carry, rather than walking all previously adopted frames for every file.
+        func key(_ url: URL, _ variant: String?) -> LibraryFileVariant {
+            LibraryFileVariant(url: url.resolvingSymlinksInPath().standardizedFileURL, variant: variant)
+        }
+        let known = Dictionary(library.frames.compactMap { f -> (LibraryFileVariant, UUID)? in
+            guard !f.isComposite, let url = f.picture.fileURL else { return nil }
+            return (key(url, f.variant), f.id)
+        }, uniquingKeysWith: { a, _ in a })
+        var seen: Set<LibraryFileVariant> = []
+        var aliases: [LibraryFileVariant: [LibraryFileVariant]] = [:]
         for file in files {
-            let key = LibraryFileVariant(url: file.url, variant: file.variant)
-            if out[key] != nil || unknown.contains(where: { LibraryFileVariant(url: $0.url, variant: $0.variant) == key }) { continue }
-            if let known = existingFrame(file.url, variant: file.variant) {
-                out[key] = known.id
+            let lookup = key(file.url, file.variant)
+            if let id = known[lookup] {
+                out[LibraryFileVariant(url: file.url, variant: file.variant)] = id
             } else {
-                unknown.append(file)
+                aliases[lookup, default: []].append(LibraryFileVariant(url: file.url, variant: file.variant))
+                if seen.insert(lookup).inserted { unknown.append(file) }
             }
         }
-        guard !unknown.isEmpty else { return out }
+        guard !Task.isCancelled, !unknown.isEmpty else { return out }
         let urls = unknown.map(\.url)
-        let probes = await Task.detached(priority: .userInitiated, operation: { urls.map { Self.probe($0) } }).value
+        let probing = Task.detached(priority: .userInitiated) { await Self.probeLibraryFiles(urls) }
+        let probes = await withTaskCancellationHandler {
+            await probing.value
+        } onCancel: { probing.cancel() }
+        // A stopped paste may finish its header reads, but must never adopt that late batch.
+        guard !Task.isCancelled else { return out }
         var made: [LibraryFrame] = []
         for (file, p) in zip(unknown, probes) {
             guard let p else { continue }
             var f = frame(p, source: .linkedFolder(disk: file.disk, path: file.path), picture: .file(file.url))
             f.variant = file.variant
             made.append(f)
-            out[LibraryFileVariant(url: file.url, variant: file.variant)] = f.id
+            for alias in aliases[key(file.url, file.variant)] ?? [] { out[alias] = f.id }
         }
         guard !made.isEmpty else { return out }
         arrive(made, banner: false)
         Log.imported(from: "the Mac's library", asked: unknown.count, made)
         return out
+    }
+
+    nonisolated private static func probeLibraryFiles(_ urls: [URL]) async -> [Probe?] {
+        // RAW dimensions open a decoder (~35–70 ms). Six independent header reads overlap;
+        // input slots preserve row/variant order and the store still serializes frame adoption.
+        await withTaskGroup(of: (Int, Probe?).self) { group in
+            var out = Array<Probe?>(repeating: nil, count: urls.count)
+            var next = min(6, urls.count)
+            for index in 0..<next { group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index])) } }
+            while let (index, probe) = await group.next() {
+                out[index] = probe
+                if Task.isCancelled { group.cancelAll(); continue }
+                if next < urls.count {
+                    let index = next; next += 1
+                    group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index])) }
+                }
+            }
+            return out
+        }
     }
 
     /// The photograph's frame that reads `url` for `variant` (nil: the primary's, the file's own), if there is one.

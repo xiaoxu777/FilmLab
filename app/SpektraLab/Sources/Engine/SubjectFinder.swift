@@ -6,12 +6,12 @@
 //  | mask | request | what comes back here (measured, `tools/subject_find.sh`) |
 //  |---|---|---|
 //  | 主体 (背景 by the part's invert) | `GenerateForegroundInstanceMaskRequest`, all instances, `generateScaledMask(for:scaledToImageFrom:)` | a float mask at the rendition's size, from a 512 × 512 model mask |
-//  | 人 n | `GeneratePersonInstanceMaskRequest`, one instance at a time, scaled the same way | one mask a person, at the rendition's size |
-//  | 全部人物 | `VNGeneratePersonSegmentationRequest` (the Objective-C one: `VisionDetector.people` says why), `.accurate`, 8-bit output | the model's size, whatever the input's: stretched over S |
+//  | 人 n | whole-frame instances + human/face rectangle crops (instance first, segmentation fallback) | up to eight deduplicated people, left to right, in S |
+//  | 全部人物 | `VNGeneratePersonSegmentationRequest` `.accurate`, union every selectable row | rendition size; never excludes a person who has a row |
 //
-//  Each request's revision is **pinned** (`.revision1`, the only one this system lists, and recorded in the asset's
+//  Each mask request's revision is **pinned** (`.revision1`, the only one this system lists, and recorded in the asset's
 //  provenance), never "the latest": a later system's revision 2 is a new detector, asked for by name in a later
-//  build, never taken silently. All three Swift requests are declared for Mac Catalyst 18 in this SDK (Xcode 27.2's
+//  build, never taken silently. Human/face proposals record their actual revision in `detector`. All three Swift requests are declared for Mac Catalyst 18 in this SDK (Xcode 27.2's
 //  `arm64e-apple-ios-macabi.swiftinterface`: `@available(… iOS 18.0 …)`), the app's floor; the segmentation is asked
 //  through its `VN…` form all the same, for its pixels (`VisionDetector.people`).
 //
@@ -32,8 +32,8 @@
 //  here): `Failure.unavailable`, which the interface says as "not available on this Mac"; the brush and the gradients
 //  need no detector. `UnavailableDetector` forces that path for a check.
 //
-//  An actor of its own, off the main actor: a find is a decode and a model's run, 0.1–0.5 s warm, 1–3 s the first time
-//  a launch asks (the model's load).
+//  An actor of its own, off the main actor. Crop recovery adds bounded requests (12 targets, 8 rows);
+//  `tools/mask5_probe.sh` measures warm old/new runs including the decode, separately from the first model load.
 
 import CoreGraphics
 import CoreImage
@@ -94,10 +94,10 @@ struct PeopleResult: Sendable {
         var thumbnail: MaskRect
     }
     var tag: FindTag
-    /// 全部人物 (`GeneratePersonSegmentationRequest`); nil where nobody is found.
+    /// Whole-frame segmentation union every selectable row; nil where nobody is found.
     var all: FoundResult?
     var people: [Person]
-    /// The count 全部人物 shows: the people the instance request found.
+    /// The count 全部人物 shows: the deduplicated people, numbered left to right.
     var count: Int { people.count }
 }
 
@@ -109,6 +109,33 @@ protocol MaskDetector: Sendable {
     func persons(_ image: CGImage) async throws -> [FoundPicture]
     /// All people as one matte, at the model's size; nil where nobody is.
     func people(_ image: CGImage) async throws -> FoundPicture?
+    /// Independent proposals for people the whole-frame model's four slots missed. Stand-ins need none.
+    func personRegions(_ image: CGImage) async throws -> [PersonRegion]
+}
+extension MaskDetector {
+    func personRegions(_ image: CGImage) async throws -> [PersonRegion] { [] }
+}
+
+/// All rectangles are in S (top-left). The anchor is the expected head/upper chest, not a second mask.
+struct PersonRegion: Sendable {
+    var bounds: CGRect
+    var confidence: Double
+    var detector: String
+    var kind = Kind.full
+    enum Kind: Sendable { case full, upper, face }
+    var body: CGRect {
+        switch kind {
+        case .full: bounds
+        case .upper: CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height * 1.9)
+        case .face: CGRect(x: bounds.minX - bounds.width, y: bounds.minY - bounds.height * 0.15,
+                           width: bounds.width * 3, height: bounds.height * 6)
+        }
+    }
+    var anchor: CGRect {
+        if kind == .face { return bounds }
+        return CGRect(x: bounds.minX + bounds.width * 0.25, y: bounds.minY,
+                      width: bounds.width * 0.5, height: bounds.height * (kind == .full ? 0.28 : 0.5))
+    }
 }
 
 actor SubjectFinder {
@@ -155,6 +182,14 @@ actor SubjectFinder {
     private struct Memo { var tag: FindTag; var subject: FoundResult?; var people: PeopleResult? }
     private var memo: Memo?
     private var context: CIContext?
+    private(set) var renditionProxyUsed = false
+    struct RegionTrace: Sendable {
+        var region: PersonRegion
+        var rows: [Int]
+        var reason: String
+        var events: [String]
+    }
+    private(set) var peopleTrace: [RegionTrace] = []
 
     init(detector: any MaskDetector = VisionDetector(), files: FoundMaskFiles = .shared,
          renditionLongEdge: Int = SubjectFinder.renditionLongEdge) {
@@ -189,6 +224,7 @@ actor SubjectFinder {
     func people(_ source: FindSource, again: Bool = false) async throws -> PeopleResult {
         let tag = source.tag
         if !again, let memo, memo.tag == tag, let kept = memo.people { return kept }
+        peopleTrace = []
         let (image, fingerprint) = try rendition(source)
         let persons: [FoundPicture], all: FoundPicture?
         do {
@@ -196,20 +232,468 @@ actor SubjectFinder {
             all = try await detector.people(image)
         } catch { throw Self.failure(error) }
         try landed(tag)
-        let size = PixelSize(width: image.width, height: image.height)
-        var allResult = all.map { Self.result($0, what: .people, instance: 0, detector: Self.peopleDetector, tag: tag, fingerprint: fingerprint) }
-        var people: [PeopleResult.Person] = []
-        for (i, p) in persons.enumerated() {
-            let r = Self.result(p, what: .person, instance: i + 1, detector: Self.personDetector, tag: tag, fingerprint: fingerprint)
-            guard let box = r.box else { continue }
-            // A phantom: an instance 全部人物 does not lie over is not a person (`overlap`'s note).
-            guard let a = allResult, a.box != nil, Self.overlap(r.picture, under: a.picture) >= Self.personOverlap else { continue }
-            people.append(PeopleResult.Person(number: people.count + 1, found: r, thumbnail: Self.square(box, in: size)))
+        // The whole-frame instance request has four slots. On a stage it spends them on the audience, or puts
+        // several heads in one instance (mask5, 2026-11-28). Rectangles propose crops; only real mask pixels make rows.
+        var regions: [PersonRegion] = []
+        do { regions = try await detector.personRegions(image) }
+        catch { NSLog("[masks] people rectangles: %@", "\(error)") }
+        regions.sort(by:Self.regionLess)
+        var candidates = Self.wholePeople(persons, all: all).sorted(by:Self.candidateLess)
+        let luma = Self.luminance(image)
+        var reasons = [String](repeating:"phantom",count:regions.count)
+        var events = [[String]](repeating:[],count:regions.count)
+        var blocked: Set<Int> = [], duplicateOf: [Int:Int] = [:], runs = 0
+        func accepts(_ c: PersonCandidate, _ i: Int) -> Bool {
+            let targets = Self.fullTargets(c.preview,regions:regions)
+            return regions[i].kind == .full ? targets == [i] : targets.count < 2 && Self.represents(c.preview,regions[i])
         }
-        if allResult?.box == nil && people.isEmpty { allResult = nil }
-        let result = PeopleResult(tag: tag, all: allResult, people: people)
+        func trusted(_ c: PersonCandidate) -> Bool {
+            Self.fullTargets(c.preview,regions:regions).count < 2 && Self.mixedHeads(c.preview,regions:regions).isEmpty
+        }
+        // A connected two-person silhouette is merged too. Stage a complete, distinct replacement set before
+        // removing a whole-frame parent; overlap of rectangles alone never changes that parent's bytes.
+        for parent in candidates {
+            let targets = Self.fullTargets(parent.preview,regions:regions)
+            guard targets.count >= 2 else { continue }
+            let certain = candidates.filter(trusted)
+            var staged: [PersonCandidate] = [], complete = true
+            for i in targets {
+                if certain.contains(where:{ accepts($0,i) }) { continue }
+                guard runs < 12 else { complete = false; events[i].append("merged: crop budget"); break }
+                runs += 1
+                let report = await Self.recoverReport(regions[i],neighbours:regions,image:image,detector:detector,
+                                                      accepted:(certain+staged).map(\.picture))
+                events[i] += report.events; events[i].append("crop result: " + report.reason); reasons[i] = report.reason
+                guard let c = report.candidate, accepts(c,i), !staged.contains(where:{ Self.duplicate(c.preview,$0.preview) }) else {
+                    complete = false; break
+                }
+                staged.append(c); events[i].append("single crop staged for merged parent")
+                try landed(tag)
+            }
+            if complete {
+                candidates.removeAll { $0.detector == parent.detector }
+                candidates += staged.map { PersonCandidate(picture:$0.picture,detector:$0.detector + ".replaces-merged[" + parent.detector + "]",region:$0.region) }
+                for i in targets { events[i].append("merged parent replaced by complete single-person set"); reasons[i] = "represented" }
+            } else {
+                for i in targets { blocked.insert(i); events[i].append("merged parent retained: complete clean replacement set unavailable"); reasons[i] = "merged" }
+            }
+        }
+        let proposed = regions.indices.sorted { a,b in
+            if (regions[a].kind == .full) != (regions[b].kind == .full) { return regions[a].kind == .full }
+            let x = Self.prominence(regions[a].body,confidence:regions[a].confidence,luma:luma)
+            let y = Self.prominence(regions[b].body,confidence:regions[b].confidence,luma:luma)
+            return x == y ? Self.regionLess(regions[a],regions[b]) : x > y
+        }
+        for i in proposed {
+            let region = regions[i]
+            guard region.confidence >= 0.5, !region.bounds.isNull, region.bounds.width > 0, region.bounds.height > 0 else {
+                events[i].append("phantom: confidence below 0.5 or invalid bounds"); continue
+            }
+            if region.kind != .full, let j = regions.indices.first(where:{ regions[$0].kind == .full && regions[$0].confidence >= 0.5 && Self.samePerson(regions[$0],region) }) {
+                duplicateOf[i] = j; reasons[i] = "duplicate"; events[i].append("duplicate of full-body rectangle \(j+1)"); continue
+            }
+            if region.kind == .full, let j = regions.indices.first(where:{ $0 < i && regions[$0].kind == .full && regions[$0].confidence >= 0.5 && Self.sameRectangle(regions[$0],region) }) {
+                duplicateOf[i] = j; reasons[i] = "duplicate"; events[i].append("duplicate full-body rectangle \(j+1)"); continue
+            }
+            if blocked.contains(i) { continue }
+            let certain = candidates.filter(trusted)
+            if certain.contains(where:{ accepts($0,i) }) { reasons[i] = "represented"; continue }
+            guard runs < 12 else { events[i].append("phantom: crop budget"); continue }
+            runs += 1
+            let report = await Self.recoverReport(region,neighbours:regions,image:image,detector:detector,accepted:certain.map(\.picture))
+            events[i] += report.events; events[i].append("crop result: " + report.reason); reasons[i] = report.reason
+            if let c = report.candidate {
+                // The old detached-head failure may have one full-body target plus an audience upper-body target.
+                let replaced = candidates.filter { parent in
+                    Self.fullTargets(parent.preview,regions:regions).count < 2 && Self.mixedHeads(parent.preview,regions:regions).contains(where:{ Self.samePerson($0,region) })
+                }
+                candidates.removeAll { parent in replaced.contains(where:{ $0.detector == parent.detector }) }
+                let provenance = replaced.isEmpty ? "" : ".replaces-mixed-detached-heads[" + replaced.map(\.detector).joined(separator:"+") + "]"
+                candidates.append(PersonCandidate(picture:c.picture,detector:c.detector + provenance,region:region))
+            }
+            try landed(tag)
+        }
+        try landed(tag)
+        let result = Self.peopleResult(candidates,all:all,tag:tag,fingerprint:fingerprint,
+                                       size:PixelSize(width:image.width,height:image.height),luma:luma)
+        let previews = result.people.map { Self.capped($0.found.picture,maxLongEdge:256) }
+        let rowTargets = previews.map { Self.fullTargets($0,regions:regions) }
+        peopleTrace = regions.indices.map { i in
+            var j = i
+            while let next = duplicateOf[j], next != j { j = next }
+            var matching = result.people.indices.filter { row in
+                regions[j].kind == .full ? rowTargets[row].contains(j) : Self.represents(previews[row],regions[j])
+            }
+            let singles = matching.filter { rowTargets[$0].count < 2 }
+            var reason = reasons[i]
+            if !singles.isEmpty { reason = duplicateOf[i] == nil ? "represented" : "duplicate" }
+            else if !matching.isEmpty { reason = "merged" }
+            else if reason == "represented" {
+                let proposed = candidates.filter { accepts($0,j) }
+                if let row = result.people.indices.first(where:{ row in proposed.contains(where:{ Self.duplicate($0.preview,previews[row]) }) }) {
+                    reason = "duplicate"; matching = [row]; events[i].append("overlap duplicate of row \(result.people[row].number)")
+                } else {
+                    reason = result.count >= 8 ? "cap" : "tiny"
+                    events[i].append(reason == "cap" ? "ranked below eight-row limit" : "candidate has no retained support")
+                }
+            }
+            return RegionTrace(region:regions[i],rows:matching.map { result.people[$0].number },reason:reason,events:events[i])
+        }
         remember(tag) { $0.people = result }
         return result
+    }
+
+    // MARK: per-person recovery (no change to the rendition or to the all-person model)
+
+    struct PersonCandidate {
+        let picture: FoundPicture
+        let detector: String
+        let region: PersonRegion?
+        let preview: FoundPicture
+        let isWhole: Bool
+        let pixelKey: String
+        init(picture: FoundPicture, detector: String, region: PersonRegion? = nil, isWhole: Bool = false) {
+            self.picture = picture; self.detector = detector; self.region = region; self.isWhole = isWhole
+            preview = SubjectFinder.capped(picture,maxLongEdge:256)
+            pixelKey = "\(picture.width)x\(picture.height):" + SHA256.hash(data:Data(picture.bytes)).map { String(format:"%02x",$0) }.joined()
+        }
+    }
+
+    /// Canonical ordering is independent of Vision's observation/instance numbering and Swift hash seeds.
+    static func regionLess(_ a: PersonRegion, _ b: PersonRegion) -> Bool {
+        func key(_ r: PersonRegion) -> [Double] {
+            let kind = r.kind == .full ? 0.0 : r.kind == .upper ? 1.0 : 2.0
+            return [kind,Double(r.bounds.minX),Double(r.bounds.minY),Double(r.bounds.width),Double(r.bounds.height),-r.confidence]
+        }
+        for (x,y) in zip(key(a),key(b)) where x != y { return x < y }
+        return a.detector < b.detector
+    }
+    static func candidateLess(_ a: PersonCandidate, _ b: PersonCandidate) -> Bool {
+        let x = box(a.preview) ?? MaskRect(x:2,y:2,width:0,height:0), y = box(b.preview) ?? MaskRect(x:2,y:2,width:0,height:0)
+        for (u,v) in zip([x.x,x.y,x.width,x.height],[y.x,y.y,y.width,y.height]) where u != v { return u < v }
+        return a.pixelKey < b.pixelKey
+    }
+
+    /// The former method, kept explicit for the probe's before/after comparison and phantom control.
+    static func wholePeople(_ persons: [FoundPicture], all: FoundPicture?) -> [PersonCandidate] {
+        guard let all, box(all) != nil else { return [] }
+        return persons.enumerated().compactMap { i,p in
+            guard box(p) != nil, overlap(p,under:all) >= personOverlap else { return nil }
+            return PersonCandidate(picture:p,detector:personDetector + ".whole-slot[\(i+1)]",isWhole:true)
+        }
+    }
+
+    static func cgRect(_ b: MaskRect) -> CGRect { CGRect(x: b.x, y: b.y, width: b.width, height: b.height) }
+    static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    /// Count at a bounded resolution; soft fringes do not turn a box or a rectangle into evidence of a person.
+    static func insideShare(_ p: FoundPicture, _ rect: CGRect) -> Double {
+        let p = capped(p, maxLongEdge: 256)
+        var inside = 0, total = 0
+        for y in 0..<p.height { for x in 0..<p.width where p.bytes[y * p.width + x] >= 128 {
+            total += 1
+            if rect.contains(CGPoint(x: (Double(x)+0.5)/Double(p.width), y: (Double(y)+0.5)/Double(p.height))) { inside += 1 }
+        }}
+        return Double(inside) / Double(max(1, total))
+    }
+    static func headCoverage(_ p: FoundPicture, _ r: PersonRegion) -> Double {
+        let p = capped(p, maxLongEdge: 256), a = r.anchor.intersection(unit)
+        guard !a.isNull, a.width > 0, a.height > 0 else { return 0 }
+        var covered = 0, count = 0
+        for y in max(0, Int(a.minY * Double(p.height)))..<min(p.height, Int(ceil(a.maxY * Double(p.height)))) {
+            for x in max(0, Int(a.minX * Double(p.width)))..<min(p.width, Int(ceil(a.maxX * Double(p.width)))) {
+                count += 1; if p.bytes[y * p.width + x] >= 128 { covered += 1 }
+            }
+        }
+        return Double(covered) / Double(max(1, count))
+    }
+    static func agrees(_ p: FoundPicture, _ r: PersonRegion) -> Bool {
+        let p = capped(p,maxLongEdge:256)
+        guard let b = box(p), b.width * b.height >= 0.0001, headCoverage(p, r) >= 0.08,
+              insideShare(p, r.body.insetBy(dx: -r.body.width * 0.5, dy: -r.body.height * 0.6)) >= 0.65 else { return false }
+        // A face alone must not suppress a full-body crop. A soft/empty matte must never make a row.
+        let height = r.kind == .face ? min(r.bounds.height * 1.2, r.body.intersection(unit).height * 0.4) : r.body.intersection(unit).height * 0.2
+        return b.height >= height && b.width >= r.body.width * 0.15
+    }
+
+    /// Representation is measured on the head, not instance precision inside a rectangle. A face/upper-body
+    /// proposal can lie inside a much larger, perfectly good whole-person mask.
+    static func represents(_ p: FoundPicture, _ r: PersonRegion) -> Bool {
+        guard headCoverage(p,r) >= 0.4 else { return false }
+        return r.kind != .full || (box(p)?.height ?? 0) >= r.body.intersection(unit).height * 0.4
+    }
+
+    static func sameRectangle(_ a: PersonRegion, _ b: PersonRegion) -> Bool {
+        let intersection = a.bounds.intersection(b.bounds)
+        guard !intersection.isNull else { return false }
+        let area = intersection.width*intersection.height
+        return area/max(0.000001,a.bounds.width*a.bounds.height+b.bounds.width*b.bounds.height-area) >= 0.85
+    }
+    static func supportArea(_ p: FoundPicture) -> Double {
+        Double(p.bytes.filter { $0 >= 128 }.count)/Double(p.width*p.height)
+    }
+    static func fullTargets(_ p: FoundPicture, regions: [PersonRegion]) -> [Int] {
+        let p = capped(p,maxLongEdge:256)
+        var hits: [Int] = []
+        for (i,r) in regions.enumerated() where r.kind == .full && r.confidence >= 0.5 && !r.bounds.isNull {
+            let head = PersonRegion(bounds:CGRect(x:r.bounds.midX-r.bounds.width*0.18,y:r.bounds.minY+r.bounds.height*0.02,
+                                                  width:r.bounds.width*0.36,height:r.bounds.height*0.18),confidence:r.confidence,detector:r.detector,kind:.face)
+            let area = max(0.000001,r.body.intersection(unit).width*r.body.intersection(unit).height)
+            guard headCoverage(p,head) >= 0.35, supportArea(p)*insideShare(p,r.body)/area >= 0.035 else { continue }
+            if !hits.contains(where:{ sameRectangle(regions[$0],r) }) { hits.append(i) }
+        }
+        return hits
+    }
+    static func duplicate(_ a: FoundPicture, _ b: FoundPicture) -> Bool {
+        max(overlap(a,under:b),overlap(b,under:a)) >= 0.65
+    }
+    static func tiny(_ p: FoundPicture, region r: PersonRegion) -> Bool {
+        let p = capped(p,maxLongEdge:256), body = r.body.intersection(unit)
+        guard let b = box(p), !body.isNull else { return true }
+        let minimumHeight = r.kind == .face ? min(r.bounds.height*1.2,body.height*0.4) : body.height*(r.kind == .upper ? 0.35 : 0.3)
+        return b.height < minimumHeight || supportArea(p) < max(0.0001,body.width*body.height*0.025)
+    }
+
+    static func fragment(_ p: FoundPicture, accepted: [FoundPicture]) -> Bool {
+        let p = capped(p,maxLongEdge:256)
+        for other in accepted {
+            let a = placed(other,in:unit,width:p.width,height:p.height)
+            var overlapMass = 0.0, mass = 0.0
+            for i in p.bytes.indices where p.bytes[i] >= 128 {
+                mass += Double(p.bytes[i]); overlapMass += Double(min(p.bytes[i],a.bytes[i]))
+            }
+            let oldMass = a.bytes.reduce(0.0) { $0+Double($1)/255 }/Double(a.bytes.count)
+            if mass > 0, overlapMass/mass >= 0.55, supportArea(p) < oldMass*0.25 { return true }
+        }
+        return false
+    }
+
+    /// Native-grid components, without a rectangular gate or a coarse label map projected onto soft pixels.
+    /// Every byte in a selected component is retained, including its nonzero fringe.
+    static func components(_ p: FoundPicture, threshold: UInt8 = 1) -> [[Int]] {
+        var seen = [Bool](repeating:false,count:p.bytes.count), out: [[Int]] = []
+        for start in p.bytes.indices where p.bytes[start] >= threshold && !seen[start] {
+            var c = [start], cursor = 0; seen[start] = true
+            while cursor < c.count {
+                let i = c[cursor], x = i%p.width, y = i/p.width; cursor += 1
+                for yy in max(0,y-1)...min(p.height-1,y+1) { for xx in max(0,x-1)...min(p.width-1,x+1) {
+                    let j = yy*p.width+xx
+                    if !seen[j], p.bytes[j] >= threshold { seen[j] = true; c.append(j) }
+                }}
+            }
+            out.append(c)
+        }
+        return out
+    }
+    static func targetComponent(_ p: FoundPicture, anchor: CGRect) -> FoundPicture? {
+        var best: [Int] = [], score = 0
+        for c in components(p) {
+            let seed = c.filter { i in p.bytes[i] >= 128 && anchor.contains(CGPoint(x:(Double(i%p.width)+0.5)/Double(p.width),y:(Double(i/p.width)+0.5)/Double(p.height))) }.count
+            if seed >= 2, c.filter({ p.bytes[$0] >= 128 }).count >= 12, seed > score { score = seed; best = c }
+        }
+        guard !best.isEmpty else { return nil }
+        var bytes = [UInt8](repeating:0,count:p.bytes.count)
+        for i in best { bytes[i] = p.bytes[i] }
+        return FoundPicture(width:p.width,height:p.height,bytes:bytes)
+    }
+
+    /// Conservative replacement evidence: two substantial detached head components, independently corroborated
+    /// by different human proposals. A full connected body is never declared bad merely because boxes overlap.
+    static func mixedHeads(_ p: FoundPicture, regions: [PersonRegion]) -> [PersonRegion] {
+        let total = p.bytes.filter { $0 >= 128 }.count
+        let eligible = regions.filter { $0.kind != .face && $0.confidence >= 0.5 && !$0.bounds.isNull }
+        var heads: [PersonRegion] = []
+        for c in components(p,threshold:128) where c.filter({ p.bytes[$0] >= 128 }).count >= max(8,total/10) {
+            var bytes = [UInt8](repeating:0,count:p.bytes.count)
+            for i in c { bytes[i] = p.bytes[i] }
+            let part = FoundPicture(width:p.width,height:p.height,bytes:bytes)
+            guard let b = box(part), let r = eligible.max(by: { headCoverage(part,$0) < headCoverage(part,$1) }),
+                  headCoverage(part,r) >= 0.3, b.height < r.body.height * 0.75,
+                  abs(b.y-r.anchor.minY) < r.anchor.height else { continue }
+            if !heads.contains(where:{ samePerson($0,r) }) { heads.append(r) }
+        }
+        return heads.count >= 2 ? heads : []
+    }
+
+    /// Alpha subtraction, never box ownership. A fully accepted foreground pixel cannot be taken by a new row.
+    static func subtract(_ p: FoundPicture, accepted: [FoundPicture]) -> FoundPicture {
+        var coverage = [UInt8](repeating:0,count:p.bytes.count)
+        for mask in accepted {
+            let a = placed(mask,in:unit,width:p.width,height:p.height)
+            for i in coverage.indices { coverage[i] = max(coverage[i],a.bytes[i]) }
+        }
+        let bytes = p.bytes.indices.map { UInt8((Int(p.bytes[$0])*(255-Int(coverage[$0]))+127)/255) }
+        return FoundPicture(width:p.width,height:p.height,bytes:bytes)
+    }
+
+    /// Count solid coverage in the two outer texel bands, ignoring edges that coincide with the photograph.
+    /// This is also the probe's per-row inner-crop-border check. Any nonzero count requires retry or rejection.
+    static func innerCropEdges(_ p: FoundPicture, rect: CGRect) -> Int {
+        var edges = 0
+        if rect.minX > 0.000001, (0..<p.height).contains(where:{ y in (0..<min(2,p.width)).contains { p.bytes[y*p.width+$0] >= 128 } }) { edges += 1 }
+        if rect.maxX < 0.999999, (0..<p.height).contains(where:{ y in (max(0,p.width-2)..<p.width).contains { p.bytes[y*p.width+$0] >= 128 } }) { edges += 1 }
+        if rect.minY > 0.000001, (0..<min(2,p.height)).contains(where:{ y in (0..<p.width).contains { p.bytes[y*p.width+$0] >= 128 } }) { edges += 1 }
+        if rect.maxY < 0.999999, (max(0,p.height-2)..<p.height).contains(where:{ y in (0..<p.width).contains { p.bytes[y*p.width+$0] >= 128 } }) { edges += 1 }
+        return edges
+    }
+    static func samePerson(_ a: PersonRegion, _ b: PersonRegion) -> Bool {
+        let x = abs(a.anchor.midX - b.anchor.midX), y = abs(a.anchor.minY - b.anchor.minY)
+        return x < min(a.body.width, b.body.width) * 0.35 && y < min(a.body.height, b.body.height) * 0.25
+    }
+
+    /// Bilinear paste into S. The crop is top-left CGImage coordinates; no CI/Vision Y conversion here.
+    static func placed(_ p: FoundPicture, in rect: CGRect, width: Int, height: Int) -> FoundPicture {
+        if rect == unit, p.width == width, p.height == height { return p }
+        var out = [UInt8](repeating: 0, count: width * height)
+        let bounds = CGRect(x: rect.minX * Double(width), y: rect.minY * Double(height),
+                            width: rect.width * Double(width), height: rect.height * Double(height))
+        for y in max(0, Int(bounds.minY))..<min(height, Int(ceil(bounds.maxY))) {
+            for x in max(0, Int(bounds.minX))..<min(width, Int(ceil(bounds.maxX))) {
+                let u = min(max(((Double(x)+0.5-bounds.minX)/bounds.width)*Double(p.width)-0.5, 0), Double(p.width-1))
+                let v = min(max(((Double(y)+0.5-bounds.minY)/bounds.height)*Double(p.height)-0.5, 0), Double(p.height-1))
+                let x0 = Int(u), y0 = Int(v), x1 = min(x0+1,p.width-1), y1 = min(y0+1,p.height-1), tx = u-Double(x0), ty = v-Double(y0)
+                let top = Double(p.bytes[y0*p.width+x0])*(1-tx)+Double(p.bytes[y0*p.width+x1])*tx
+                let bot = Double(p.bytes[y1*p.width+x0])*(1-tx)+Double(p.bytes[y1*p.width+x1])*tx
+                out[y*width+x] = UInt8((top*(1-ty)+bot*ty).rounded())
+            }
+        }
+        return FoundPicture(width: width, height: height, bytes: out)
+    }
+    struct RecoveryReport {
+        var candidate: PersonCandidate?
+        var reason: String
+        var events: [String]
+    }
+    static func recover(_ r: PersonRegion, neighbours: [PersonRegion], image: CGImage, detector: any MaskDetector,
+                        accepted: [FoundPicture] = []) async -> PersonCandidate? {
+        await recoverReport(r,neighbours:neighbours,image:image,detector:detector,accepted:accepted).candidate
+    }
+    static func recoverReport(_ r: PersonRegion, neighbours: [PersonRegion], image: CGImage, detector: any MaskDetector,
+                              accepted: [FoundPicture] = []) async -> RecoveryReport {
+        let body = r.body, photo = CGRect(x:0,y:0,width:image.width,height:image.height)
+        let bodyPixels = CGRect(x:body.minX*Double(image.width),y:body.minY*Double(image.height),
+                                width:body.width*Double(image.width),height:body.height*Double(image.height))
+        var pixels = bodyPixels.insetBy(dx:-bodyPixels.width*0.15,dy:-bodyPixels.height*0.08).integral.intersection(photo)
+        var expanded = false, tightened = false, reason = "phantom", events: [String] = []
+        for attempt in 0..<3 {
+            guard pixels.width >= 8, pixels.height >= 8, let crop = image.cropping(to:pixels) else { break }
+            let rect = CGRect(x:pixels.minX/Double(image.width),y:pixels.minY/Double(image.height),width:pixels.width/Double(image.width),height:pixels.height/Double(image.height))
+            events.append(String(format:"attempt=%d inputS=(%.6f,%.6f,%.6f,%.6f) pixels=%dx%d",attempt,rect.minX,rect.minY,rect.width,rect.height,Int(pixels.width),Int(pixels.height)))
+            let anchor = CGRect(x:(r.anchor.minX-rect.minX)/rect.width,y:(r.anchor.minY-rect.minY)/rect.height,width:r.anchor.width/rect.width,height:r.anchor.height/rect.height)
+            reason = "phantom"
+            var hitBorder = false, hitMerged = false, actualMerged = false, hitTiny = false, hitDuplicate = false
+            func best(_ masks: [FoundPicture], name: String) -> PersonCandidate? {
+                var choices: [(PersonCandidate,Double)] = []
+                for (i,p) in masks.enumerated() {
+                    let pasted = placed(p,in:rect,width:image.width,height:image.height)
+                    let remaining = subtract(pasted,accepted:accepted)
+                    let x0 = Int(pixels.minX), y0 = Int(pixels.minY), w = Int(pixels.width), h = Int(pixels.height)
+                    var bytes = [UInt8](repeating:0,count:w*h)
+                    for y in 0..<h { bytes.replaceSubrange(y*w..<(y+1)*w,with:remaining.bytes[(y0+y)*image.width+x0..<(y0+y)*image.width+x0+w]) }
+                    let label = "attempt=\(attempt) \(name) slot=\(i+1)"
+                    guard let part = targetComponent(FoundPicture(width:w,height:h,bytes:bytes),anchor:anchor) else {
+                        reason = supportArea(pasted) > 0 && supportArea(remaining) < supportArea(pasted)*0.2 ? "duplicate" : "phantom"
+                        if reason == "duplicate" { hitDuplicate = true }
+                        events.append(label + " " + reason + ": no remaining target component"); continue
+                    }
+                    if innerCropEdges(part,rect:rect) > 0 { hitBorder = true; reason = "edge"; events.append(label + " edge"); continue }
+                    let picture = placed(part,in:rect,width:image.width,height:image.height), preview = capped(picture,maxLongEdge:256)
+                    if tiny(preview,region:r) || fragment(preview,accepted:accepted) { hitTiny = true; reason = "tiny"; events.append(label + " tiny/fragment: support=\(supportArea(preview))"); continue }
+                    guard agrees(preview,r) else { reason = "phantom"; events.append(label + " phantom: target disagreement"); continue }
+                    let targets = fullTargets(preview,regions:neighbours)
+                    if targets.count >= 2 { hitMerged = true; actualMerged = true; reason = "merged"; events.append(label + " merged full-body rectangles=" + targets.map { String($0+1) }.joined(separator:",")); continue }
+                    // A single-person crop must not be assigned to the wrong full-body target.
+                    if r.kind == .full {
+                        guard let j = targets.first else { reason = "phantom"; events.append(label + " phantom: no full-body head-core support"); continue }
+                        if !sameRectangle(neighbours[j],r) { hitMerged = true; reason = "phantom"; events.append(label + " phantom: wrong performer, retry tighter context"); continue }
+                    }
+                    let coordinates = String(format:"%.6f,%.6f,%.6f,%.6f",rect.minX,rect.minY,rect.width,rect.height)
+                    let c = PersonCandidate(picture:picture,detector:name + ".crop-slot[\(i+1)].cropS[" + coordinates + "].retry[\(attempt)].native-component.mask-subtract[" + r.detector + "]",region:r)
+                    choices.append((c,headCoverage(preview,r)))
+                }
+                return choices.max(by:{ a,b in a.1 == b.1 ? candidateLess(b.0,a.0) : a.1 < b.1 })?.0
+            }
+            do { if let p = best(try await detector.persons(crop),name:personDetector) { return RecoveryReport(candidate:p,reason:"represented",events:events) } }
+            catch { events.append("phantom: crop instances error \(error)"); NSLog("[masks] people crop instances: %@", "\(error)") }
+            do { if let p = try await detector.people(crop), let c = best([p],name:peopleDetector) { return RecoveryReport(candidate:c,reason:"represented",events:events) } }
+            catch { events.append("phantom: crop segmentation error \(error)"); NSLog("[masks] people crop segmentation: %@", "\(error)") }
+            if hitBorder && !expanded {
+                expanded = true; pixels = pixels.insetBy(dx:-pixels.width*0.5,dy:-pixels.height*0.5).integral.intersection(photo)
+                events.append("edge: enlarge once"); continue
+            }
+            if hitMerged && !tightened {
+                tightened = true; pixels = bodyPixels.insetBy(dx:-bodyPixels.width*0.03,dy:-bodyPixels.height*0.03).integral.intersection(photo)
+                events.append("merged/wrong-target: tighter context retry"); continue
+            }
+            if hitBorder { reason = "edge" }
+            else if actualMerged { reason = "merged" }
+            else if hitTiny { reason = "tiny" }
+            else if hitDuplicate { reason = "duplicate" }
+            break
+        }
+        return RecoveryReport(candidate:nil,reason:reason,events:events)
+    }
+
+    /// Small sRGB luminance picture for ranking only; detection sees the original rendition, unchanged.
+    static func luminance(_ image: CGImage) -> FoundPicture {
+        let k = 256.0/Double(max(image.width,image.height)), w = max(1,Int(Double(image.width)*k)), h = max(1,Int(Double(image.height)*k))
+        let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w*4,
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let b = c.data!.assumingMemoryBound(to: UInt8.self)
+        return FoundPicture(width: w, height: h, bytes: (0..<(w*h)).map { UInt8((0.2126*Double(b[$0*4])+0.7152*Double(b[$0*4+1])+0.0722*Double(b[$0*4+2])).rounded()) })
+    }
+    static func prominence(_ rect: CGRect, confidence: Double, luma: FoundPicture) -> Double {
+        let r = rect.intersection(unit)
+        guard !r.isNull, r.width > 0, r.height > 0 else { return 0 }
+        var light = 0.0, edge = 0.0, n = 0.0
+        for y in max(0,Int(r.minY*Double(luma.height)))..<min(luma.height,Int(ceil(r.maxY*Double(luma.height)))) {
+            for x in max(0,Int(r.minX*Double(luma.width)))..<min(luma.width,Int(ceil(r.maxX*Double(luma.width)))) {
+                let v = Double(luma.bytes[y*luma.width+x])/255
+                light += v; edge += abs(v - Double(luma.bytes[y*luma.width+min(x+1,luma.width-1)])/255); n += 1
+            }
+        }
+        return sqrt(r.width*r.height) * confidence * pow(0.15 + light/max(1,n), 2) * (0.5 + 4*edge/max(1,n))
+    }
+    static func peopleResult(_ candidates: [PersonCandidate], all: FoundPicture?, tag: FindTag, fingerprint: String,
+                             size: PixelSize, luma: FoundPicture) -> PeopleResult {
+        var unique: [PersonCandidate] = []
+        let ordered = candidates.enumerated().sorted { a,b in
+            a.element.isWhole == b.element.isWhole ? candidateLess(a.element,b.element) : a.element.isWhole
+        }
+        for (_,c) in ordered {
+            guard box(c.preview) != nil, !unique.contains(where:{ other in
+                max(overlap(c.preview,under:other.preview),overlap(other.preview,under:c.preview)) >= 0.65
+            }) else { continue }
+            unique.append(c)
+        }
+        var kept = Array(unique.enumerated().sorted { a,b in
+            func rank(_ c: PersonCandidate) -> Double { prominence(c.region?.body ?? box(c.preview).map(cgRect) ?? .zero,
+                                                                 confidence:c.region?.confidence ?? 0.5,luma:luma) }
+            let x = rank(a.element), y = rank(b.element)
+            return x == y ? candidateLess(a.element,b.element) : x > y
+        }.prefix(8).map(\.element))
+        kept.sort { a,b in
+            let x = a.region?.anchor.midX ?? cgRect(box(a.preview)!).midX, y = b.region?.anchor.midX ?? cgRect(box(b.preview)!).midX
+            return x == y ? candidateLess(a,b) : x < y
+        }
+        let people = kept.enumerated().map { i,c in
+            let r = result(c.isWhole ? c.picture : placed(c.picture,in:unit,width:size.width,height:size.height), what: .person, instance:i+1,
+                           detector:c.detector + ".rows-left-to-right.4", tag:tag, fingerprint:fingerprint)
+            return PeopleResult.Person(number:i+1, found:r, thumbnail:headSquare(c.preview,in:size))
+        }
+        var union = all.map { placed($0,in:unit,width:size.width,height:size.height) }
+        for p in people {
+            let picture = placed(p.found.picture,in:unit,width:size.width,height:size.height)
+            if union == nil { union = picture }
+            else { for i in union!.bytes.indices { union!.bytes[i] = max(union!.bytes[i],picture.bytes[i]) } }
+        }
+        let allResult = union.flatMap { p -> FoundResult? in
+            guard box(p) != nil else { return nil }
+            let names = Array(Set(kept.map(\.detector))).sorted().joined(separator:"+")
+            return result(p,what:.people,instance:0,detector:people.isEmpty ? peopleDetector : "Union[" + (all == nil ? "" : peopleDetector + "+") + names + "]",tag:tag,fingerprint:fingerprint)
+        }
+        return PeopleResult(tag:tag,all:allResult,people:people)
     }
 
     // MARK: keeping
@@ -310,6 +794,8 @@ actor SubjectFinder {
     /// `tools/subject_find.sh`'s eight photographs): the 16 people's shares are 0.658–1.000 (a person half behind
     /// another is the low one); the two phantoms' are 0.000 — the street's cars, and on `032_GFX100RF…DSCF1220.RAF` a
     /// flock of pigeons (looked at: `build/masks-check/found/…/person-1-over.png`). 0.25 is far from both.
+    // This veto remains for whole-frame instances only. A crop validated against an independent human/face
+    // anchor must not be thrown away because the whole-frame matte missed that distant person.
     static let personOverlap = 0.25
 
     /// The share of `instance`'s texels at ½ or more under which `all` (any size, stretched over S) is ½ or more; 0
@@ -325,6 +811,31 @@ actor SubjectFinder {
             }
         }
         return covered == 0 ? 0 : Double(under) / Double(covered)
+    }
+
+    /// Menu-only head/shoulders framing. Upper-mask quantiles ignore an outstretched arm that moves the box centre;
+    /// the crop size follows upper silhouette width and person height, never the whole standing person's long side.
+    static func headSquare(_ picture: FoundPicture, in size: PixelSize) -> MaskRect {
+        let p = capped(picture,maxLongEdge:256)
+        guard let b = box(p) else { return square(MaskRect(x:0,y:0,width:1,height:1),in:size) }
+        var columns = [Double](repeating:0,count:p.width)
+        let top = max(0,Int((b.y*Double(p.height)).rounded()))
+        let bottom = min(p.height,max(top+1,Int(ceil((b.y+b.height*0.24)*Double(p.height)))))
+        for y in top..<bottom { for x in 0..<p.width where p.bytes[y*p.width+x] >= 128 {
+            columns[x] += Double(p.bytes[y*p.width+x])
+        }}
+        let total = columns.reduce(0,+)
+        func quantile(_ fraction: Double) -> Double {
+            var sum = 0.0
+            for x in columns.indices { sum += columns[x]; if sum >= total*fraction { return Double(x)+0.5 } }
+            return (b.x+b.width/2)*Double(p.width)
+        }
+        let W = Double(size.width), H = Double(size.height)
+        let upperWidth = (quantile(0.9)-quantile(0.1)+1)/Double(p.width)*W
+        let side = min(W,H,b.height*H*1.15,max(upperWidth*1.7,b.height*H*0.2))
+        let cx = quantile(0.5)/Double(p.width)*W
+        return MaskRect(x:min(max(cx-side/2,0),W-side)/W,
+                        y:min(max(b.y*H-side*0.08,0),H-side)/H,width:side/W,height:side/H)
     }
 
     /// A square of the photograph's pixels round `box` (10 % beyond its longer side), moved inside the picture and no
@@ -347,8 +858,10 @@ actor SubjectFinder {
         let edge = renditionLongEdge
         var image: CIImage
         var sourcePixels: Double? = nil
+        renditionProxyUsed = false
         if source.isRAW {
             if let proxy = source.proxy, let kept = RawProxy.read(proxy), max(kept.header.width, kept.header.height) >= edge {
+                renditionProxyUsed = true
                 image = RawExposure.scaled(RawProxy.image(kept.header, pixels: kept.pixels), toLongEdge: edge)
             } else {
                 guard let prepared = RawExposure.prepare(source.url, settings: source.decode, longEdge: edge) else {
@@ -437,6 +950,33 @@ struct VisionDetector: MaskDetector {
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         guard let o = request.results?.first else { return nil }
         return try Self.picture(o.pixelBuffer)
+    }
+
+    func personRegions(_ image: CGImage) async throws -> [PersonRegion] {
+        var regions: [PersonRegion] = []
+        // VN rectangles are bottom-left. Convert exactly once; CGImage crops and FoundPicture rows are top-left.
+        func bounds(_ r: CGRect) -> CGRect { CGRect(x:r.minX,y:1-r.maxY,width:r.width,height:r.height).intersection(SubjectFinder.unit) }
+        for upper in [false,true] {
+            let r = VNDetectHumanRectanglesRequest(); r.upperBodyOnly = upper
+            do {
+                try VNImageRequestHandler(cgImage:image).perform([r])
+                for o in r.results ?? [] {
+                    let p = PersonRegion(bounds:bounds(o.boundingBox),confidence:Double(o.confidence),
+                        detector:"VNDetectHumanRectanglesRequest.\(upper ? "upper" : "full").r\(r.revision)",kind:upper ? .upper : .full)
+                    regions.append(p)
+                }
+            } catch { NSLog("[masks] people rectangles: %@", "\(error)") }
+        }
+        let faces = VNDetectFaceRectanglesRequest()
+        do {
+            try VNImageRequestHandler(cgImage:image).perform([faces])
+            for o in faces.results ?? [] {
+                let p = PersonRegion(bounds:bounds(o.boundingBox),confidence:Double(o.confidence),
+                    detector:"VNDetectFaceRectanglesRequest.r\(faces.revision)",kind:.face)
+                regions.append(p)
+            }
+        } catch { NSLog("[masks] people faces: %@", "\(error)") }
+        return regions
     }
 
     /// A one-component mask (8-bit or 32-bit float) as 8 bits, rows tight: v ↦ round(255 · clamp(v, 0, 1)).

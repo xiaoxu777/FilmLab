@@ -660,10 +660,16 @@ struct DateStepPanel: View {
     /// `control` is not read there.
     var flat = false
 
+    @Environment(AppServices.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var back: DateBackSettings { draft.dateBack }
     private var edge: FilmEdgeSettings { draft.filmEdge }
     /// No back on this camera printed anything: the whole step stands down.
     private var printsNothing: Bool { FilmEdgeOptions.printsNothing(back, edge) }
+    private var hasCorner: Bool { FilmEdgeOptions.corner(back, edge) && back.prints(back.style, filmEdge: edge) }
+    private var controls: [DateControl] { hasCorner ? DateControl.allCases : [.size, .brightness] }
+    private var shownControl: DateControl { controls.contains(control) ? control : .size }
+    private var canResize: Bool { FilmEdgeOptions.size(back, edge) && back.prints(back.style, filmEdge: edge) }
 
     @ViewBuilder var body: some View {
         if flat { flatBody } else { steppedBody }
@@ -682,63 +688,126 @@ struct DateStepPanel: View {
                     faceCard(face, width: faceWidth).leading(16 + CGFloat(i) * (faceWidth + 8)).top(4)
                 }
             }
-            DrawnBand(height: 66) {
-                cornerParts(top: 0)
+            availability
+            if hasCorner {
+                positionPicker
+                    .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 14)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
             Rectangle().fill(Theme.rule).frame(height: Theme.Metric.rule).padding(.horizontal, Theme.Metric.margin)
             DrawnBand(height: 66) { sizeRuler.top(6) }
             DrawnBand(height: 66) { brightnessRuler.top(2) }
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.4, dampingFraction: 0.82), value: hasCorner)
     }
 
-    /// *Corner*, its pad and the note under it, `top` from the band's top (the step's at 126 − 22).
-    @ViewBuilder private func cornerParts(top: CGFloat) -> some View {
-        DrawnText(L("Corner"), 14, .semibold)
-            .rowEnabled(FilmEdgeOptions.corner(back, edge))
-            .leading(16).baseline(top + 22)
-        CornerPad(corner: Binding(get: { back.corner }, set: { c in
-            guard c != back.corner else { return }
+    @ViewBuilder private var availability: some View {
+        if let line = back.faceAvailability(filmEdge: edge) {
+            Text(line).font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16).padding(.bottom, 8)
+        }
+    }
+
+    /// FilmGeometry is the same layout the canvas draws. Photo turns/flips are already in
+    /// HostCut, before the date; only its resulting shape affects the bare-frame date.
+    private var miniatureEdit: FrameEdit {
+        var edit = draft
+        // Normalise the whole date, not just its switch: slider commits then hit
+        // the same cached layout, and the miniature cannot print a second date.
+        edit.dateBack = DateBackSettings()
+        edit.dateBack.active = false
+        return edit
+    }
+
+    @ViewBuilder private var positionPicker: some View {
+        if edge.effective {
+            // A missing film layout is no licence to guess the orientation.
+            if let film = model.filmEdge(for: frame, edit: miniatureEdit) {
+                let box = film.geometry.pictureBox.box
+                let canvas = film.geometry.canvasMM
+                let gate = CGRect(x: box.minX / canvas.width, y: box.minY / canvas.height,
+                                  width: box.width / canvas.width, height: box.height / canvas.height)
+                positionPicker(aspect: film.geometry.out.aspect, transform: film.geometry.filmToCanvas,
+                               gate: gate) { size in
+                    FilmCanvasView(geometry: film.geometry, style: .developed, picture: frame.picture,
+                                   sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height),
+                                   framing: film.framing, pointSize: max(size.width, size.height),
+                                   ink: EdgeLook.of(draft.params.filmStock).ink(on: edge.format))
+                }
+            }
+        } else {
+            let shown = frame.displaySizeUnder(draft.geometry)
+            let turned = back.camera(filmEdge: edge) == .half ? shown.width > shown.height : shown.height > shown.width
+            positionPicker(aspect: shown.aspect, transform: turned
+                ? CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0) : .identity) { size in
+                // The cached camera preview has no baked date; the ordinary crop
+                // painter applies this frame's crop, turns and flips exactly once.
+                CroppedPicture(picture: frame.picture, pointSize: max(size.width, size.height), contentMode: .fit,
+                               geometry: draft.geometry,
+                               sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height))
+            }
+        }
+    }
+
+    private func positionPicker<Picture: View>(aspect: Double, transform: CGAffineTransform,
+                                              gate: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1),
+                                              @ViewBuilder picture: @escaping (CGSize) -> Picture) -> some View {
+        DatePositionPicker(corner: cornerBinding, face: back.style,
+                           text: FilmEdgeResolver.dateText(back, frame: frame),
+                           aspect: aspect, transform: transform, gate: gate, editing: editing, picture: picture)
+            .id("date-position")
+    }
+
+    private var cornerBinding: Binding<DateBackCorner> {
+        Binding(get: { back.corner }, set: { c in
+            // Also guard the write: a disappearing row may still have a gesture in flight.
+            guard hasCorner, c != back.corner else { return }
             draft.dateBack.corner = c
             changed()
-        }))
-        .rowEnabled(FilmEdgeOptions.corner(back, edge))
-        .accessibilityHint(back.active ? "" : L("Turn on Date Back first."))
-        .trailingInset(16).top(top)
-        DrawnText(note, 11.5, .medium, Theme.dim, fit: true).spanning(leading: 16, trailing: 110).baseline(top + 40)
+        })
+    }
+
+    /// The compact flow keeps its pad; unsupported controls are absent there too.
+    @ViewBuilder private func cornerParts(top: CGFloat) -> some View {
+        if hasCorner {
+            DrawnText(L("Corner"), 14, .semibold).leading(16).baseline(top + 22)
+            CornerPad(corner: cornerBinding).trailingInset(16).top(top)
+        }
     }
 
     private var sizeRuler: some View {
-        RulerRow(label: L("Size"), valueText: sizeText,
+        DateBackRuler(frame: frame, control: .size,
                  value: Binding(get: { back.size }, set: { v in
                      guard v != back.size else { return }
                      draft.dateBack.size = v
                      changed()
                  }),
-                 range: DateBackSettings.sizeRange, step: 0.1, majorEvery: 5, snap: 0.1, onEditingChanged: editing)
+                 range: DateBackSettings.sizeRange, editing: editing)
             .padding(.horizontal, Theme.Metric.margin)
-            .rowEnabled(FilmEdgeOptions.size(back, edge))
+            .rowEnabled(canResize).disabled(!canResize)
             .accessibilityHint(back.active ? "" : L("Turn on Date Back first."))
     }
 
     private var brightnessRuler: some View {
         // 1× is the date's own 3.5 EV, as every edit before it; the data line shares the lamp.
-        RulerRow(label: L("Brightness"), valueText: String(format: "%.1f×", back.brightness),
+        DateBackRuler(frame: frame, control: .brightness,
                  value: Binding(get: { back.brightness }, set: { v in
                      guard v != back.brightness else { return }
                      draft.dateBack.brightness = v
                      changed()
                  }),
-                 range: FilmEdgeSettings.brightnessRange, step: 0.1, majorEvery: 5, snap: 0.1, home: 1,
-                 onEditingChanged: editing)
+                 range: FilmEdgeSettings.brightnessRange, editing: editing)
             .padding(.horizontal, Theme.Metric.margin)
-            .rowEnabled(FilmEdgeOptions.size(back, edge))
+            .rowEnabled(canResize).disabled(!canResize)
             .accessibilityHint(back.active ? "" : L("Turn on Date Back first."))
             .accessibilityIdentifier("date-back.brightness")
     }
 
     private var steppedBody: some View {
         let cwid = faceWidth
-        return DrawnBand(height: 240) {
+        return DrawnBand(height: 260) {
             DrawnText(L("Date Back"), 14, .semibold).leading(16).baseline(34)
             SpkToggle(isOn: Binding(get: { back.active && !printsNothing }, set: { on in
                 guard on != back.active else { return }
@@ -757,39 +826,28 @@ struct DateStepPanel: View {
                 faceCard(face, width: cwid).leading(16 + CGFloat(i) * (cwid + 8)).top(58)
             }
 
-            switch control {
+            if let line = back.faceAvailability(filmEdge: edge) {
+                DrawnText(line, 11.5, .medium, Theme.dim, fit: true)
+                    .spanning(leading: 16, trailing: 16).baseline(135)
+            }
+            switch shownControl {
             case .size:
-                sizeRuler.baseline(138)   // the ruler ends 2.5 pt over the rule (148 laid it across)
+                sizeRuler.baseline(150)
             case .brightness:
-                brightnessRuler.baseline(138)
+                brightnessRuler.baseline(150)
             case .corner:
-                cornerParts(top: 126)
+                cornerParts(top: 140)
             }
             Rectangle().fill(Theme.rule).frame(height: Theme.Metric.rule)
-                .padding(.horizontal, Theme.Metric.margin).top(183.5)
+                .padding(.horizontal, Theme.Metric.margin).top(203.5)
             // Under the rule, the three controls the faces have: one shown above at a time.
-            SegmentedSwitch(options: DateControl.allCases, selection: $control, title: \.title, height: 30,
+            SegmentedSwitch(options: controls, selection: Binding(get: { shownControl }, set: { control = $0 }), title: \.title, height: 30,
                             track: Theme.card)
                 .frame(width: width - 2 * Theme.Metric.margin)
                 .rowEnabled(!printsNothing)
                 .accessibilityIdentifier("date-back.control")
-                .leading(Theme.Metric.margin).top(197)
+                .leading(Theme.Metric.margin).top(217)
         }
-    }
-
-    private var sizeText: String { String(format: "%.1f×", back.size) }
-
-    /// The line under *Corner*: why a face is dim when one is, else what the
-    /// corner means.
-    private var note: String {
-        if printsNothing { return back.reason(.lcd, filmEdge: edge) ?? "" }
-        // Off: the faces, the corner and the size wait for the switch.
-        if !back.active { return L("Turn on Date Back to choose a face and a corner.") }
-        if let face = DateBackFace.offered.first(where: { back.reason($0, filmEdge: edge) != nil }),
-           let reason = back.reason(face, filmEdge: edge) { return reason }
-        if back.style == .data { return L("Data prints beside the frame, not in it.") }
-        if back.style == .perfs { return L("The shooting data, one field between each pair of holes.") }
-        return L("The camera’s corner. Turned, it turns too.")
     }
 
     private func faceCard(_ face: DateBackFace, width cwid: CGFloat) -> some View {
@@ -800,7 +858,7 @@ struct DateStepPanel: View {
         var sample = back
         sample.style = face
         let text = FilmEdgeResolver.dateText(sample, frame: frame)
-        return Button { pick(face) } label: {
+        return Button { if FilmEdgeOptions.face(face, back, edge) { pick(face) } } label: {
             DrawnBand(width: cwid, height: 62) {
                 RoundedRectangle(cornerRadius: 10).fill(Theme.plot)
                     .overlay(RoundedRectangle(cornerRadius: 10)
@@ -822,6 +880,219 @@ struct DateStepPanel: View {
         .accessibilityLabel(face.label + (can ? "" : ", " + (back.reason(face, filmEdge: edge) ?? "")))
         .accessibilityHint(can && !back.active ? L("Turn on Date Back first.") : "")
         .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// Keep pointer-rate changes inside this leaf. A date is film-side: writing the draft
+/// invalidates full detail, the column's film layouts and the live display on every step
+/// even while the session's film-side debounce postpones rendering. Commit after an idle
+/// pause and on release, inside the existing began/ended transaction: still one Undo.
+private struct DateBackRuler: View {
+    let frame: LibraryFrame
+    let control: DateControl
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let editing: (Bool) -> Void
+    @Environment(AppServices.self) private var model
+    @State private var live: Double?
+    @State private var idleCommit: Task<Void, Never>?
+
+    var body: some View {
+        RulerRow(label: control.title, valueText: String(format: "%.1f×", live ?? value),
+                 value: Binding(get: { live ?? value }, set: move),
+                 range: range, step: 0.1, majorEvery: 5, snap: 0.1,
+                 home: control == .brightness ? 1 : nil, onEditingChanged: hold)
+            .accessibilityIdentifier("date-back." + control.rawValue)
+            .onDisappear { hold(false) }
+            .task { await sweep() }
+    }
+
+    private func hold(_ down: Bool) {
+        if down {
+            guard live == nil else { return }
+            live = value
+            editing(true)
+        } else {
+            idleCommit?.cancel(); idleCommit = nil
+            guard let final = live else { return }
+            if final != value { value = final }
+            live = nil
+            editing(false)
+        }
+    }
+
+    private func move(_ next: Double) {
+        guard let previous = live else { value = next; return }
+        guard next != previous else { return }
+        live = next
+        idleCommit?.cancel()
+        idleCommit = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard !Task.isCancelled, live == next else { return }
+            // Leave live and the began/ended transaction open: the thumb keeps
+            // following the pointer and all pauses belong to the same Undo.
+            if value != next { value = next }
+        }
+    }
+
+    /// Same leaf path as a pointer drag; `-direct` replays the former per-step session
+    /// writes for an A/B measurement. Counts are observed canvas job IDs, including queued
+    /// jobs, not a claim that all submitted jobs rendered. No diagnostics without the arg.
+    @MainActor private func sweep() async {
+        guard let mode = FilmLabPersonalizeCheck.dateSweep,
+              mode == control.rawValue || mode == control.rawValue + "-direct",
+              FilmLabPersonalizeCheck.consumeDateSweep() else { return }
+        guard let session = model.openSession(frame.id) else {
+            print("filmlab-date-sweep mode=\(mode) skipped=no-open-session")
+            return
+        }
+        // Apply the launch recipe first, then wait for that exact open frame's
+        // develop, not an arbitrary delay that can include startup in the sweep.
+        await FilmLabPersonalizeCheck.applyDate(session, frame: frame)
+        guard await FilmLabPersonalizeCheck.settle(session, frameID: frame.id, developedWith: model) else {
+            print("filmlab-date-sweep mode=\(mode) skipped=develop-not-settled")
+            return
+        }
+        let direct = mode.hasSuffix("-direct")
+        var previousStart: Double?
+        var gaps: [Double] = []
+        var seen = Set<UUID>()
+        func jobs() -> Set<UUID> {
+            Set(model.scheduler.records.filter { $0.kind == "canvasDevelop" }.map(\.jobID))
+                .union(model.scheduler.snapshots.filter { $0.job.kind == .canvasDevelop }.map(\.id))
+        }
+        let before = jobs()
+        hold(true)
+        for step in 0...60 {
+            guard !Task.isCancelled else { hold(false); return }
+            let v = range.lowerBound + (range.upperBound - range.lowerBound) * Double(step) / 60
+            let start = CFAbsoluteTimeGetCurrent()
+            // Starts are sampled on the main actor after the prior sleep/update:
+            // this includes layout/invalidation outside the synchronous setter.
+            let gap = previousStart.map { (start - $0) * 1000 } ?? 0
+            if previousStart != nil { gaps.append(gap) }
+            previousStart = start
+            if direct { value = v; live = v } else { move(v) }
+            let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            seen.formUnion(jobs().subtracting(before))
+            let finished = model.scheduler.records.filter { seen.contains($0.jobID) && $0.outcome == "done" }.count
+            print("filmlab-date-sweep mode=\(mode) step=\(step) gap_ms=\(String(format: "%.3f", gap)) main_ms=\(String(format: "%.3f", ms)) observed_canvas_jobs=\(seen.count) finished_canvas_renders=\(finished)")
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { hold(false); return }
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        hold(false)
+        print("filmlab-date-sweep mode=\(mode) release_main_ms=\(String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - start) * 1000))")
+        // A bounded observation window, with cancellation on leaving the panel.
+        for _ in 0..<50 {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            seen.formUnion(jobs().subtracting(before))
+        }
+        let finished = model.scheduler.records.filter { seen.contains($0.jobID) && $0.outcome == "done" }.count
+        let meanGap = gaps.isEmpty ? 0 : gaps.reduce(0, +) / Double(gaps.count)
+        print("filmlab-date-sweep mode=\(mode) summary gaps=\(gaps.count) mean_gap_ms=\(String(format: "%.3f", meanGap)) max_gap_ms=\(String(format: "%.3f", gaps.max() ?? 0)) observed_canvas_jobs=\(seen.count) finished_canvas_renders=\(finished) window_s=5")
+    }
+}
+
+/// Screen-space quadrants, with the stored camera corner kept behind the layout's own
+/// transform. The same date-free picture painter as the format cards sits below the hover.
+private struct DatePositionPicker<Picture: View>: View {
+    @Binding var corner: DateBackCorner
+    let face: DateBackFace
+    let text: String
+    let aspect: Double
+    let transform: CGAffineTransform
+    /// The canvas painter's picture box, normalised to the whole miniature.
+    let gate: CGRect
+    let editing: (Bool) -> Void
+    let picture: (CGSize) -> Picture
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover: DateBackCorner?
+    @State private var dragged: DateBackCorner?
+
+    private func screen(_ c: DateBackCorner) -> DateBackCorner {
+        c.onScreen(a: Double(transform.a), b: Double(transform.b), c: Double(transform.c), d: Double(transform.d))
+    }
+
+    private var shown: DateBackCorner { dragged ?? screen(corner) }
+    private var motion: Animation { reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.72) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Date position")).font(Theme.Font.ui(14, .semibold)).foregroundStyle(Theme.text)
+            GeometryReader { proxy in
+                let a = max(0.05, aspect)
+                let w = min(proxy.size.width, 170 * a), h = min(170, proxy.size.width / a)
+                let pictureRect = CGRect(x: gate.minX * w, y: gate.minY * h,
+                                         width: gate.width * w, height: gate.height * h)
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 7).fill(Theme.plot)
+                    picture(CGSize(width: w, height: h))
+                        .frame(width: w, height: h)
+                        .overlay(Color.black.opacity(0.22))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    ForEach(DateBackCorner.allCases) { c in
+                        Button { choose(c) } label: {
+                            Rectangle().fill(hover == c ? Theme.accent.opacity(0.13) : Color.white.opacity(0.025))
+                                .frame(width: w / 2, height: h / 2).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hover = $0 ? c : (hover == c ? nil : hover) }
+                        .offset(x: c.isRight ? w / 2 : 0, y: c.isBottom ? h / 2 : 0)
+                        .accessibilityLabel(c.says)
+                        .accessibilityAddTraits(shown == c ? .isSelected : [])
+                        .accessibilityIdentifier("date-position." + c.rawValue)
+                    }
+                    let angle = atan2(Double(transform.b), Double(transform.a))
+                    let inset = min(pictureRect.width, pictureRect.height) * 0.06
+                    let inside = pictureRect.insetBy(dx: inset, dy: inset)
+                    // Fit the *rotated* bounds too: a portrait half-frame has little
+                    // room across the gate. Scale the glyphs, not just their Canvas.
+                    let cosA = abs(cos(angle)), sinA = abs(sin(angle))
+                    let rotatedW = 82 * cosA + 20 * sinA
+                    let rotatedH = 82 * sinA + 20 * cosA
+                    let scale = max(0, min(min(pictureRect.width, pictureRect.height) * 0.12 / 20,
+                                           min(inside.width / rotatedW, inside.height / rotatedH)))
+                    let dx = rotatedW * scale / 2, dy = rotatedH * scale / 2
+                    DateFaceGlyphs(face: face, text: text, ink: Color(hex: 0xFFAB4A))
+                        .frame(width: 82, height: 20)
+                        .scaleEffect(scale)
+                        .frame(width: 82 * scale, height: 20 * scale)
+                        .rotationEffect(.radians(angle))
+                        .position(x: shown.isRight ? inside.maxX - dx : inside.minX + dx,
+                                  y: shown.isBottom ? inside.maxY - dy : inside.minY + dy)
+                        .id(reduceMotion ? shown.rawValue : "date")
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+                .frame(width: w, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.rule, lineWidth: 1))
+                .contentShape(Rectangle())
+                .simultaneousGesture(DragGesture(minimumDistance: 4)
+                    .onChanged { value in
+                        if dragged == nil { editing(true) }
+                        let next = DateBackCorner.at(right: value.location.x >= w / 2, bottom: value.location.y >= h / 2)
+                        withAnimation(motion) { dragged = next }
+                    }
+                    .onEnded { value in
+                        let next = DateBackCorner.at(right: value.location.x >= w / 2, bottom: value.location.y >= h / 2)
+                        choose(next)
+                        dragged = nil
+                        editing(false)
+                    })
+                .frame(width: proxy.size.width, height: 170)
+            }
+            .frame(height: 170)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("date-position")
+        .onDisappear { if dragged != nil { dragged = nil; editing(false) } }
+    }
+
+    private func choose(_ c: DateBackCorner) {
+        guard let stored = DateBackCorner.allCases.first(where: { screen($0) == c }) else { return }
+        withAnimation(motion) { corner = stored }
     }
 }
 

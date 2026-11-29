@@ -448,7 +448,11 @@ extension DevelopWorkspace {
             // The frame's: it holds its session's histogram while it is shown (`HistogramPanel.holder`), so it is made
             // again with the next frame's session (2.4.0 A2b).
             Group {
-                if !export { histogramPanel.frame(height: histogram, alignment: .top).id(frame.id).filmLabColumnSection(.histogram).filmLabModePart("histogram") }
+                if !export {
+                    histogramPanel.frame(height: histogram, alignment: .top)
+                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: histogram)
+                        .id(frame.id).filmLabColumnSection(.histogram).filmLabModePart("histogram")
+                }
             }
             .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
             // 普通版 (FilmLab): a single photograph has no 图层 row (its mask layers are 专业版's); a double or a pair keeps
@@ -456,7 +460,7 @@ extension DevelopWorkspace {
             Group {
                 if !export, !(FeatureFlags.simpleWindow && piece.isSingle) {
                     LayersPanel(session: session, frame: frame).frame(height: layersHeight, alignment: .top)
-                        .animation(.easeOut(duration: 0.18), value: layersHeight).filmLabColumnSection(.layers).filmLabModePart("layers")
+                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: layersHeight).filmLabColumnSection(.layers).filmLabModePart("layers")
                 }
             }
             .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
@@ -483,7 +487,7 @@ extension DevelopWorkspace {
         .filmLabColumnTag("column")
         .filmLabModeColumn(filmLabMode)
         .filmLabColumnEntrance(columnEntrance, frame: frame.id, mode: filmLabMode, stock: stockPanelShown,
-                               layers: !export && !(FeatureFlags.simpleWindow && piece.isSingle), grain: stockPanelShown && FeatureFlags.simpleWindow && session.pair == nil)
+                               layers: !export && !(FeatureFlags.simpleWindow && piece.isSingle), grain: stockPanelShown)
         .layerSheets(session: session, frame: frame)
         // 摆放 is of this picture and this mode: another frame, or Edit, closes it (Done).
         .onChange(of: frame.id) { _, _ in LayersStage.shared.arranging = nil }
@@ -562,6 +566,7 @@ extension DevelopWorkspace {
     private func stockColumn(_ stockStrip: StockStrip, activity: FilmLabStockPanelActivity, visit: Int) -> some View {
         VStack(spacing: 0) {
             GeometryReader { room in
+                ScrollViewReader { reader in
                 ScrollView(.vertical) {
                     StockPreviewPanel(session: session, strip: stockStrip, compact: compact, crop: nil,
                                       decode: decodeSection, status: nil, foldable: true,
@@ -572,9 +577,11 @@ extension DevelopWorkspace {
                 .scrollIndicators(.hidden)
                 .filmLabColumnTag("keptStock.viewport")
                 .filmLabColumnSection(.viewport)
+                .task { await FilmLabSectionChecks.focus(in: reader) }
+                }
             }
-            // 普通版: 颗粒 is pinned at the column's foot, on show whatever Decode's fold or the scroll (`FilmLabSimpleGrain`).
-            if FeatureFlags.simpleWindow, session.pair == nil { FilmLabSimpleGrain(session: session).filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain) }
+            // Both editions share the piece's grain amount. A VStack reserves its foot; the scroll cannot cover it.
+            FilmLabSimpleGrain(session: session).filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain)
         }
         .filmLabModeHeavyPart()
     }
@@ -602,11 +609,14 @@ extension DevelopWorkspace {
             // A pair's frame or a double's exposure picked: its own page in Develop; in Edit nothing of its own,
             // the tools standing down under the line that says so (`LayerPage.swift`).
             if navigation.surface == .develop {
-                ScrollView(.vertical) {
-                    LayerPictureColumn(session: session, frame: frame, pick: session.layerPick)
-                        .frame(maxWidth: .infinity, alignment: .top)
+                VStack(spacing: 0) {
+                    ScrollView(.vertical) {
+                        LayerPictureColumn(session: session, frame: frame, pick: session.layerPick)
+                            .frame(maxWidth: .infinity, alignment: .top)
+                    }
+                    .scrollIndicators(.hidden)
+                    FilmLabSimpleGrain(session: session)
                 }
-                .scrollIndicators(.hidden)
             } else {
                 VStack(spacing: 0) {
                     LayerStandsDown(session: session, name: LayerRules.summary(session.layerPick, in: LayerRules.rows(session.layerPiece, has: { _ in true })))

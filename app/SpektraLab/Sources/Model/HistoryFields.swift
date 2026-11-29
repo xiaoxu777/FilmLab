@@ -487,6 +487,7 @@ enum HistoryFields {
         markField(["on"], { $0.on }) { p in HistoryLabel("\(markTitle(p)) · Visible", valueKey: on(p.on)) },
         markField(["mark"], { $0.mark }) { p in HistoryLabel("\(markTitle(p)) · Watermark") },
         markField(["fill"], { $0.fill }) { p in HistoryLabel("\(markTitle(p)) · Fill", value: p.fill, valueKey: p.fill == nil ? "Native {a watermark's own colours}" : nil) },
+        markField(["shadow"], { $0.shadow }) { p in HistoryLabel("\(markTitle(p)) · Drop shadow", valueKey: on(p.shadow)) },
     ]
 
     // MARK: naming a step

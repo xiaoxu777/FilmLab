@@ -25,10 +25,10 @@ import Darwin
 
 @MainActor
 enum FilmLabModeMotion {
-    static let slow: Double = max(FilmLabCheckArgs.value("--filmlab-mode-slow").flatMap(Double.init) ?? 1, 0.1)
-    static let still = CommandLine.arguments.contains("--filmlab-mode-still")
+    static let slow = FilmLabSpring.slow
+    static let still = FilmLabSpring.still
     /// A check's launch draws it as under the system's Reduce Motion (`FilmLabExportStage.calmCheck`'s flag).
-    static let calmCheck = CommandLine.arguments.contains("--filmlab-reduce-motion")
+    static let calmCheck = FilmLabSpring.calmCheck
 
     /// +1 while the last switch went to a mode further right in the row, −1 to one further left. Read by the column's
     /// transition as it runs (`FilmLabModeSlide`), so the part leaving goes the way of this switch, not of the last.
@@ -41,7 +41,7 @@ enum FilmLabModeMotion {
     /// queue (measured 2026-11-27), so a flag cleared on the next turn missed them. A part made at any other time (the
     /// page opening, a photo change remaking the histogram) is simply there.
     static var switchedAt: CFTimeInterval = -.infinity
-    static var switching: Bool { CACurrentMediaTime() - switchedAt < 1 }
+    static var switching: Bool { CACurrentMediaTime() - switchedAt < max(1, FilmLabSpring.settlingTime + 0.3 * slow) }
     /// The mode 图库's row was asked for (`MacLibraryGo.choose`): what the switch wears for the frame between the develop
     /// page arriving and its first word to the bar, so the tab never visits 冲洗 on its way to 导出.
     static var wanted: WorkspaceMode?
@@ -50,21 +50,44 @@ enum FilmLabModeMotion {
 
     /// The one curve: quick off the mark, soft landing.
     static func animation(reduce: Bool) -> Animation? {
-        if still { return nil }
-        if reduce || calmCheck { return .easeOut(duration: 0.15 * slow) }
-        // An ease-out that keeps moving to the end (seen slowed down: a steeper one was there in a third of the time
-        // and crept for the rest).
-        return .timingCurve(0.25, 0.6, 0.35, 1, duration: 0.3 * slow)
+        FilmLabSpring.slide(reduce: reduce)
     }
 
     /// The switch's tab: it slides; under Reduce Motion it is simply there.
     static func pill(reduce: Bool) -> Animation? {
-        reduce || calmCheck ? nil : animation(reduce: false)
+        FilmLabSpring.reduced(reduce) ? nil : animation(reduce: false)
     }
 
-    /// One handoff for moving and Reduce Motion alike: the old part clears before the new part draws.
-    static func opacity(gone: CGFloat, leaving: Bool) -> CGFloat {
-        min(max(leaving ? 1 - gone / 0.3 : (1 - gone - 0.3) / 0.7, 0), 1)
+    /// One vector owns the transition: first is spring position, second is a bounded wall-time fade.
+    /// Combining two AnyTransitions does not give their nested opacity properties independent clocks.
+    static func partAnimation(leaving: Bool, reduce: Bool) -> Animation? {
+        guard let position = FilmLabSpring.slide(reduce: reduce) else { return nil }
+        return Animation(FilmLabModeClock(position: position, leaving: leaving, slow: slow))
+    }
+}
+
+/// A transition's elapsed time, not its spring position, decides which part may draw. SwiftUI supplies time
+/// and the lifetime; no task, timer or body rebuild can restart this clock. Keep drawing until BOTH clocks finish.
+private struct FilmLabModeClock: CustomAnimation {
+    let position: Animation
+    let leaving: Bool
+    let slow: Double
+
+    static func fadeProgress(time: Double, leaving: Bool, slow: Double) -> Double {
+        let delay = leaving ? 0 : 0.10 * slow
+        let duration = (leaving ? 0.10 : 0.22) * slow
+        let t = min(max((time - delay) / duration, 0), 1)
+        return 1 - pow(1 - t, 3) // monotonic cubic ease-out, exactly at the endpoint by its deadline
+    }
+
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        guard let delta = value as? AnimatablePair<CGFloat, CGFloat> else { return nil }
+        let spring = position.animate(value: value, time: time, context: &context)
+        guard spring != nil || time < (leaving ? 0.10 : 0.32) * slow else { return nil }
+        context.isLogicallyComplete = false
+        let x = (spring as? AnimatablePair<CGFloat, CGFloat>)?.first ?? delta.first
+        let fade = delta.second * CGFloat(Self.fadeProgress(time: time, leaving: leaving, slow: slow))
+        return AnimatablePair(x, fade) as? V
     }
 }
 
@@ -105,11 +128,14 @@ enum FilmLabModeSlide {
     static func transition(probeTag: String?) -> AnyTransition {
         // Interpolate the modifier itself, not a Transition body's expanded opacity/offset endpoints. Each branch
         // keeps its role even at identity: removal must evaluate the leaving formula all the way from gone = 0.
-        func part(leaving: Bool) -> AnyTransition {
-            .modifier(active: FilmLabModeSlideEffect(gone: 1, leaving: leaving, probeTag: probeTag),
-                      identity: FilmLabModeSlideEffect(gone: 0, leaving: leaving, probeTag: probeTag))
-        }
-        return .asymmetric(insertion: .identity, removal: part(leaving: true))
+        let removal = AnyTransition.modifier(
+            active: FilmLabModePartEffect(position: 1, fade: 1, leaving: true, probeTag: probeTag),
+            identity: FilmLabModePartEffect(position: 0, fade: 0, leaving: true, probeTag: probeTag))
+            .animation(FilmLabModeMotion.partAnimation(leaving: true, reduce: FilmLabModeMotion.calm))
+        // Mode arrivals own their delayed first frame; an edition-only insertion uses the column's layout spring.
+        return .asymmetric(insertion: FilmLabModeMotion.switching ? .identity
+                           : .opacity.animation(FilmLabSpring.slide(reduce: FilmLabModeMotion.calm)),
+                           removal: removal)
     }
 }
 
@@ -124,41 +150,67 @@ private struct FilmLabModeArrival: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .modifier(FilmLabModeSlideEffect(gone: gone, leaving: false, probeTag: probeTag))
-            .animation(FilmLabModeMotion.animation(reduce: FilmLabModeMotion.calm), value: gone)
+            // Below the drawing's fixed boundary: only a real edition change may animate internal layout.
+            .modifier(FilmLabProLayout())
+            .compositingGroup()
+            .modifier(FilmLabModePartEffect(position: gone, fade: gone, leaving: false, probeTag: probeTag))
+            .animation(FilmLabModeMotion.partAnimation(leaving: false, reduce: FilmLabModeMotion.calm), value: gone)
             .onAppear { if gone != 0 { gone = 0 } }
     }
 }
 
-/// The slide's drawing, by how far gone the part is (0 in place … 1 gone). At 30% progress the old part is clear;
-/// only then does the new part start drawing. The same handoff applies to the shorter, still Reduce Motion fade.
-private struct FilmLabModeSlideEffect: ViewModifier, Animatable {
-    var gone: CGFloat
+/// Independent interpolants, evaluated once on the composited layer. Position may overshoot; opacity never does.
+private struct FilmLabModePartEffect: ViewModifier, Animatable {
+    var position: CGFloat
+    var fade: CGFloat
     let leaving: Bool
     let probeTag: String?
+    var visible = true
 
-    var animatableData: CGFloat {
-        get { gone }
-        set { gone = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(position, fade) }
+        set { position = newValue.first; fade = newValue.second }
     }
 
     func body(content: Content) -> some View {
-        let shown = FilmLabModeMotion.opacity(gone: gone, leaving: leaving)
-        let reach: CGFloat = FilmLabModeMotion.calm ? 0 : 28
+        let reach: CGFloat = FilmLabModeMotion.calm || !FilmLabModeMotion.switching ? 0 : 28
         let shift = (leaving ? -1 : 1) * FilmLabModeMotion.direction * reach
+        let shown: CGFloat = visible ? min(max(1 - fade, 0), 1) : 0
+        let _ = noteStock(opacity: shown)
         // As one group: faded leaf by leaf, 冲洗's film grid (some hundred pictures and labels) cost the main thread
         // 25–40 ms a frame on the way out (measured 2026-11-26, `FilmLabModeProbe`); a group is one layer to move.
         content
-            .compositingGroup()
-            .filmLabColumnTag(probeTag, motion: .init(gone: gone, opacity: shown, phase: leaving ? "leaving" : "arriving"))
             .opacity(shown)
+            .filmLabColumnTag(probeTag, motion: .init(gone: position, opacity: shown,
+                                                    phase: !visible ? "hidden" : leaving ? "leaving" : "arriving"))
             // Drawn shifted, not laid out shifted: an `.offset` moved the part's geometry every frame, so every
             // GeometryReader in it ran again (the kept film panel rebuilt its drawing each frame: 个性化 → 冲洗 cost
             // ~120 ms more main thread, measured 2026-11-27).
-            .visualEffect { [x = shift * gone] effect, _ in effect.offset(x: x) }
-            // gone is the ONE animated value. Its evaluated opacity/offset must not start their own animations
-            // or bypass the nonlinear handoff. Inner value-scoped animations (e.g. Layers' height) still own theirs.
+            .visualEffect { [x = visible ? shift * position : 0] effect, _ in effect.offset(x: x) }
+            // A fixed boundary, including the FIRST insertion transaction. An animation(value: animatableData)
+            // changes its stored value every display frame and can pass the mode spring into initial layout.
+            // Keep that transaction out of width measurement/format cards; only this composited drawing moves.
+            // Controls below this boundary (SegmentedSwitch, SpkToggle) own their value-scoped animations.
             .transaction { $0.animation = nil }
+    }
+
+    private func noteStock(opacity: CGFloat) {
+        guard probeTag == "keptStock" else { return }
+        // Preserve kept.opacity on the existing content/viewport probe rows as well as the mounted marker.
+        FilmLabColumnProbe.motion("keptStock", gone: position, opacity: opacity, phase: visible ? "arriving" : "hidden")
+    }
+}
+
+/// The kept panel uses exactly the same clock. It still cuts on hide; its cached drawing never animates layout.
+struct FilmLabKeptStockArrival: ViewModifier {
+    let shown: Bool
+    let arriving: Bool
+    func body(content: Content) -> some View {
+        content
+            .modifier(FilmLabModePartEffect(position: shown ? 0 : 1, fade: shown ? 0 : 1,
+                                            leaving: false, probeTag: "keptStock", visible: shown))
+            .animation(shown && arriving ? FilmLabModeMotion.partAnimation(leaving: false, reduce: FilmLabModeMotion.calm)
+                       : nil, value: shown)
     }
 }
 
@@ -173,12 +225,19 @@ private struct FilmLabModeColumn: ViewModifier {
     func body(content: Content) -> some View {
         let _ = note()
         content
+            // Reapply below ShellContent; a resize doesn't change Pro, so it still has no layout animation.
+            .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: ProMode.shared.on)
+            // Clear an incoming mode/layout transaction BEFORE the inner Pro value-scoped hook runs.
+            // Mode changes take final layout immediately; a genuine edition change still animates its layout.
             .transaction { $0.animation = nil }
+            .overlay {
+                if FilmLabSpring.reduced(reduce) { FilmLabEditionVeil().id(ProMode.shared.on) }
+            }
             .clipped()
     }
 
     private func note() {
-        FilmLabModeMotion.calm = reduce || FilmLabModeMotion.calmCheck
+        FilmLabModeMotion.calm = FilmLabSpring.reduced(reduce)
         if let last = seen.mode, last != mode {
             FilmLabModeMotion.direction = FilmLabModeMotion.order(mode) > FilmLabModeMotion.order(last) ? 1 : -1
         }
@@ -219,7 +278,29 @@ extension View {
     /// (二级调色 → 冲洗: 13 against 27). So the switch to and from 冲洗 costs what it did, and what shows the way is the
     /// tab, the histogram and 图层 where they come or go, and the other mode's panel.
     func filmLabModeHeavyPart() -> some View {
-        transition(.identity).transaction { $0.animation = nil; $0.disablesAnimations = true }
+        // Below the kept panel's blanket protection: only an edition change animates its internal layout.
+        modifier(FilmLabProLayout()).transition(.identity)
+    }
+}
+
+private struct FilmLabProLayout: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    func body(content: Content) -> some View {
+        content
+            .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: ProMode.shared.on)
+            .transaction { $0.disablesAnimations = false }
+    }
+}
+
+/// Reduced-motion edition changes take their final layout immediately under one short, non-moving fade.
+/// The veil is a single layer; the many leaves in Decode/stock do not each need an animation clock.
+private struct FilmLabEditionVeil: View {
+    @State private var lifted = false
+    var body: some View {
+        Theme.background.opacity(lifted ? 0 : 0.45)
+            .animation(FilmLabSpring.fade(reduce: true), value: lifted)
+            .onAppear { lifted = true }
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -257,10 +338,11 @@ struct FilmLabModeVeil: View {
             Theme.background
                 .opacity(lifted ? 0 : Self.depth)
                 // Here, under `ShellContent`'s cleared transaction.
-                .animation(FilmLabModeMotion.animation(reduce: reduce), value: lifted)
+                .animation(FilmLabSpring.fade(reduce: reduce), value: lifted)
                 .onAppear { lifted = true }
                 .task {
-                    try? await Task.sleep(for: .milliseconds(Int(600 * FilmLabModeMotion.slow)))
+                    try? await Task.sleep(for: .seconds(FilmLabSpring.reduced(reduce) ? 0.2 : FilmLabSpring.settlingTime))
+                    guard !Task.isCancelled else { return }
                     gone = true
                 }
                 .allowsHitTesting(false)
@@ -282,6 +364,31 @@ struct FilmLabModeVeil: View {
 @MainActor
 final class FilmLabModeProbe: NSObject {
     private static var running: FilmLabModeProbe?
+    private static var proRunning: FilmLabModeProbe?
+    private static var edgeFilterStarted = false
+
+    /// Check only: `--filmlab-pro-flip WAIT[,GAP[,COUNT]]`. Share the display link, CPU window and log formatter
+    /// with the mode walk; the only action is the same setPro call as ProModeSwitch (including its persistence).
+    static func startProIfAsked(model: AppServices) {
+        guard proRunning == nil, let raw = FilmLabCheckArgs.value("--filmlab-pro-flip"),
+              let flip = ProFlip(raw) else { return }
+        let probe = FilmLabModeProbe(model: model, pro: flip)
+        proRunning = probe
+        probe.start(wait: flip.wait)
+    }
+
+    private struct ProFlip {
+        let wait: Double
+        let gap: Double
+        let count: Int
+        init?(_ raw: String) {
+            let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+            guard (1...3).contains(parts.count), let wait = Double(parts[0]), wait.isFinite, wait >= 0,
+                  let gap = parts.count > 1 ? Double(parts[1]) : 2, gap.isFinite, gap > 0,
+                  let count = parts.count > 2 ? Int(parts[2]) : 4, count > 0 else { return nil }
+            self.wait = wait; self.gap = max(0.05, gap); self.count = count
+        }
+    }
 
     static var columnPress: CFTimeInterval? {
         guard let probe = running, probe.from == "library→develop", probe.began > 0 else { return nil }
@@ -289,10 +396,33 @@ final class FilmLabModeProbe: NSObject {
     }
 
     static func startIfAsked(model: AppServices) {
+        // MainWindowLayout calls this even for a direct --develop launch, without --filmlab-mode-probe.
+        startEdgeFilterIfAsked()
         guard running == nil, let wait = FilmLabCheckArgs.value("--filmlab-mode-probe").flatMap(Double.init) else { return }
         let probe = FilmLabModeProbe(model: model)
         running = probe
         probe.start(wait: wait)
+    }
+
+    /// Check only: one pass through exactly the categories the personalization row offers, All first.
+    /// Match that row's binding transaction; its SegmentedSwitch still owns the thumb's local spring.
+    private static func startEdgeFilterIfAsked() {
+        guard !edgeFilterStarted, let raw = FilmLabCheckArgs.value("--filmlab-edge-filter-walk") else { return }
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), let wait = Double(parts[0]), wait.isFinite, wait >= 0,
+              let gap = parts.count > 1 ? Double(parts[1]) : 1.5, gap.isFinite, gap > 0 else { return }
+        edgeFilterStarted = true
+        Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(wait))
+                let filters = FilmEdgeFormat.Filter.offered()
+                for (index, filter) in filters.enumerated() {
+                    try Task.checkCancellation()
+                    withAnimation(.easeOut(duration: 0.18)) { DevelopPanelPrefs.shared.filmEdgeFilter = filter }
+                    if index + 1 < filters.count { try await Task.sleep(for: .seconds(gap)) }
+                }
+            } catch { return }
+        }
     }
 
     private let model: AppServices
@@ -300,6 +430,7 @@ final class FilmLabModeProbe: NSObject {
     private let repeats: Int
     private let gap: Double
     private let window: Double
+    private let proFlips: Bool
     private var step = 0
     private let cpu = MainThreadCPU()
     private var link: CADisplayLink?
@@ -308,17 +439,22 @@ final class FilmLabModeProbe: NSObject {
     private var ends: CFTimeInterval = 0
     private var gaps: [(at: Double, gap: Double)] = []
     private var from = "?"
-    private var lines: [String] = []
 
-    private init(model: AppServices) {
+    private init(model: AppServices, pro: ProFlip? = nil) {
         self.model = model
-        let names = FilmLabCheckArgs.value("--filmlab-mode-walk")?.split(separator: ",").map(String.init)
-            ?? ["develop", "edit", "personalize", "export", "personalize", "edit", "develop", "export", "develop",
-                "library", "develop", "library", "export", "library"]
-        steps = names.compactMap { WorkspaceMode(rawValue: $0) }.filter { WorkspaceMode.shown.contains($0) }
-        repeats = max(1, FilmLabCheckArgs.value("--filmlab-mode-repeat").flatMap(Int.init) ?? 1)
-        let askedGap = FilmLabCheckArgs.value("--filmlab-mode-gap").flatMap(Double.init) ?? 1.2
-        let resolvedGap = askedGap.isFinite ? max(0.05, askedGap) : 1.2
+        proFlips = pro != nil
+        let resolvedGap: Double
+        if let pro {
+            steps = []; repeats = pro.count; resolvedGap = pro.gap
+        } else {
+            let names = FilmLabCheckArgs.value("--filmlab-mode-walk")?.split(separator: ",").map(String.init)
+                ?? ["develop", "edit", "personalize", "export", "personalize", "edit", "develop", "export", "develop",
+                    "library", "develop", "library", "export", "library"]
+            steps = names.compactMap { WorkspaceMode(rawValue: $0) }.filter { WorkspaceMode.shown.contains($0) }
+            repeats = max(1, FilmLabCheckArgs.value("--filmlab-mode-repeat").flatMap(Int.init) ?? 1)
+            let askedGap = FilmLabCheckArgs.value("--filmlab-mode-gap").flatMap(Double.init) ?? 1.2
+            resolvedGap = askedGap.isFinite ? max(0.05, askedGap) : 1.2
+        }
         gap = resolvedGap
         let askedWindow = FilmLabCheckArgs.value("--filmlab-mode-window").flatMap(Double.init) ?? 0.6
         window = askedWindow.isFinite ? min(max(0.05, askedWindow), resolvedGap) : min(0.6, resolvedGap)
@@ -329,7 +465,9 @@ final class FilmLabModeProbe: NSObject {
     }
 
     private func start(wait: Double) {
-        FilmLabColumnProbe.startIfAsked()
+        if !proFlips { FilmLabColumnProbe.startIfAsked() }
+        appendLog("\(ISO8601DateFormatter().string(from: Date()))  args \(CommandLine.arguments.dropFirst().joined(separator: " "))\n")
+        NSLog("[filmlab-%@] log %@", proFlips ? "pro" : "mode", logURL.path)
         let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
         l.add(to: .main, forMode: .common)
         link = l
@@ -339,11 +477,12 @@ final class FilmLabModeProbe: NSObject {
     }
 
     private func next() {
-        guard !steps.isEmpty, step / steps.count < repeats else { finish(); return }
-        let mode = steps[step % steps.count]
-        let round = step / steps.count + 1
+        guard (proFlips ? step < repeats : (!steps.isEmpty && step / steps.count < repeats)) else { finish(); return }
+        let mode: WorkspaceMode? = proFlips ? nil : steps[step % steps.count]
+        let round = proFlips ? step + 1 : step / steps.count + 1
+        let turnProOn = !ProMode.shared.on
         step += 1
-        from = current.rawValue + "→" + mode.rawValue
+        from = mode.map { current.rawValue + "→" + $0.rawValue } ?? (turnProOn ? "普通→专业" : "专业→普通")
         gaps = []
         began = CACurrentMediaTime()
         ends = began + window
@@ -363,16 +502,18 @@ final class FilmLabModeProbe: NSObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + max(0, nextAt - CACurrentMediaTime())) { [self] in next() }
             }
         }
-        FilmLabColumnProbe.press(from, at: began, round: round)
-        Self.go(mode, model: model)
-        NSLog("[filmlab-mode] %@", from)
+        if let mode {
+            FilmLabColumnProbe.press(from, at: began, round: round)
+            Self.go(mode, model: model)
+        } else { FilmLabHome.shared.setPro(turnProOn) }
+        NSLog("[filmlab-%@] %@", proFlips ? "pro" : "mode", from)
     }
 
     /// A mode, as the bar's switch and ⌘1–⌘5 ask for it (`MainWindowLayout.modeSwitch`).
     static func go(_ mode: WorkspaceMode, model: AppServices) {
         let browser = MacLibraryBrowser.shared
         if MacShellPath.develop(model.router.path) != nil, let dev = MacShellBar.shared.develop {
-            if mode == .library { model.router.toLibrary() } else { browser.fullGrid = false; dev.chooseSurface(mode) }
+            if mode == .library { FilmLabMotionFlight.toLibrary(model: model) } else { browser.fullGrid = false; dev.chooseSurface(mode) }
         } else if mode != .library {
             browser.fullGrid = false
             MacLibraryGo.choose(mode, rows: MacLibraryUI.store(model).images, model: model)
@@ -395,13 +536,35 @@ final class FilmLabModeProbe: NSObject {
         let intervals = seen + [(at: duration, gap: tail)]
         let longest = intervals.map(\.gap).max() ?? duration
         let busyUntil = intervals.last(where: { $0.gap > 25 })?.at ?? seen.first?.at ?? 0
-        lines.append(String(format: "  %@  frames %d  first %.0f ms  longest gap %.0f ms  busy until %.0f ms  late(>25ms) %d",
+        appendLog(String(format: "  %@  frames %d  first %.0f ms  longest gap %.0f ms  busy until %.0f ms  late(>25ms) %d",
                             from.padding(toLength: 22, withPad: " ", startingAt: 0), seen.count, seen.first?.at ?? 0, longest,
                             busyUntil, intervals.filter { $0.gap > 25 }.count)
                      + String(format: "  round %d/%d  window %.0f ms  gaps(>33ms) %d  open gap >=%.0f ms  main CPU %@ ms  CPU end late %.1f ms",
                               round, repeats, duration, intervals.filter { $0.gap > 33 }.count, tail,
                               cpuMS.map { String(format: "%.1f", $0) } ?? "n/a", cpuEndLate)
-                     + (seen.isEmpty ? String(format: "  NO FRAME >=%.0f ms", duration) : ""))
+                     + (seen.isEmpty ? String(format: "  NO FRAME >=%.0f ms", duration) : "") + "\n")
+    }
+
+    private var logURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(proFlips ? "Library/Logs/FilmLab-pro.txt" : "Library/Logs/FilmLab-mode.txt")
+    }
+
+    /// Close and sync every completed window, so killing a check before finish() keeps all measured flips.
+    private func appendLog(_ text: String) {
+        let url = logURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try Data().write(to: url)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(text.utf8))
+            try handle.synchronize()
+        } catch {
+            NSLog("[filmlab-probe] cannot append %@: %@", url.path, error.localizedDescription)
+        }
     }
 
     /// A sendable handle to this main thread, retained until the probe finishes. No process-wide CPU attribution.
@@ -424,16 +587,8 @@ final class FilmLabModeProbe: NSObject {
     }
 
     private func finish() {
-        FilmLabColumnProbe.finishWalk()
+        if !proFlips { FilmLabColumnProbe.finishWalk() }
         link?.invalidate(); link = nil
-        let head = "\(ISO8601DateFormatter().string(from: Date()))  args \(CommandLine.arguments.dropFirst().joined(separator: " "))\n"
-        let text = head + lines.joined(separator: "\n") + "\n"
-        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/FilmLab-mode.txt")
-        if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(Data(text.utf8)); try? h.close()
-        } else {
-            try? Data(text.utf8).write(to: url)
-        }
-        Self.running = nil
+        if proFlips { Self.proRunning = nil } else { Self.running = nil }
     }
 }

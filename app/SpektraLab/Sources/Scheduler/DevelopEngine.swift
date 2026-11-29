@@ -103,6 +103,9 @@ struct RunMeasurement: Codable, Equatable, Sendable {
     /// on the beta's first day, and the log could tell the two apart only by
     /// the shot before the job (RFC-036, the handoff of 2026-10-12, §6.6 step 3).
     var decodedBy: String? = nil
+    /// A consumed decode-ahead's full CPU duration and residual foreground wait. Nil means it was not used.
+    var decodeAheadSeconds: Double? = nil
+    var decodeAheadWaitSeconds: Double? = nil
 }
 
 struct RenderResult: Equatable, Sendable {
@@ -170,8 +173,10 @@ protocol DevelopEngine: AnyObject, Sendable {
 
     /// FilmLab: decode `job`'s frame now, beside the render under way, so that its run opens what is already
     /// decoded (`RenderQueue.decodeAhead`): the decode is the CPU's (LibRaw's helper, Core Image) and the render the
-    /// GPU's, and one after the other each waited for the other. One at a time; nothing where the engine has none.
+    /// GPU's, and one after the other each waited for the other. Nothing where the engine has none.
     func decodeAhead(_ job: RenderJob)
+    /// A budgeted window; engines without parallel decode retain their existing single-job hook.
+    func decodeAhead(_ jobs: [RenderJob])
     /// The decode made ahead for `jobID` is not wanted (the job went, or another runs first): stopped, or let go.
     func dropAhead(_ jobID: UUID)
 }
@@ -180,5 +185,6 @@ extension DevelopEngine {
     var makesPictures: Bool { true }
     @discardableResult func reclaim(keeping frameID: UUID?) async -> UInt64 { await trim() }
     func decodeAhead(_ job: RenderJob) {}
+    func decodeAhead(_ jobs: [RenderJob]) { for job in jobs { decodeAhead(job) } }
     func dropAhead(_ jobID: UUID) {}
 }

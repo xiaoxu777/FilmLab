@@ -12,6 +12,40 @@ final class FilmLabExportStage {
     nonisolated static let space = "filmlab.export.page"
     var viewer: CGRect = .zero
     var tray: CGRect = .zero
+    var trayGlobal: CGRect = .zero
+    var current: LibraryFrame.ID?
+    var pageCoordinates: FilmLabExportPageCoordinates?
+    var curtainCoordinates: FilmLabExportCoordinateSpace?
+    @ObservationIgnored weak var viewerSurface: FilmLabExportViewerSurface?
+    @ObservationIgnored weak var curtainSurface: UIView?
+
+    func curtainRect(_ windowRect: CGRect) -> CGRect? {
+        guard let curtainSurface, let window = curtainSurface.window else { return nil }
+        return curtainSurface.convert(windowRect, from: window)
+    }
+
+    func globalPicture(_ rect: CGRect, frameID: LibraryFrame.ID) -> CGRect? {
+        guard let pageCoordinates, pageCoordinates.frameID == frameID else { return nil }
+        return pageCoordinates.space.toGlobal(rect)
+    }
+    func swiftUICurtainRect(_ globalRect: CGRect) -> CGRect? {
+        curtainCoordinates?.fromGlobal(globalRect)
+    }
+
+    func source(_ id: LibraryFrame.ID, library: FrameCatalog, model: AppServices) -> FilmLabExportShow.Source? {
+        guard let kept = library.frame(id) else { return nil }
+        let frame = MacShownFrame.of(kept, model: model)
+        let session = model.openSession(id)
+        let edit = id == current ? (session?.shownEdit ?? frame.edit) : frame.edit
+        let aspect = CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: edit, model: model, developed: session?.developed))
+        let rect = FilmLabExportGeometry.fit(in: viewer, aspect: aspect)
+        let measured = viewerSurface.flatMap { $0.frameID == id ? $0.pictureInWindow : nil }
+        let global = id == current ? globalPicture(rect, frameID: id) : nil
+        return .init(frame: frame, rect: rect, viewer: viewer, tray: tray,
+                     exposure: id == current && global != nil && !FilmLabExportPurposeUI.shared.previewing,
+                     windowRect: measured, model: model, edit: edit, globalRect: global)
+    }
+
 }
 
 enum FilmLabExportMotion {
@@ -23,19 +57,25 @@ enum FilmLabExportMotion {
 }
 
 /// One fixed-size raster for all appearances of a photo (positive, negative, easel, flight).
-/// FrameView remains the crop/decorated-picture authority. Decode once off the main thread, rasterise once
+/// DevelopedFrameView owns the complete film canvas and print crop. Decode off the main thread, rasterise once
 /// on it; moving/resizing the stage never changes this request or starts another thumbnail task.
 @MainActor
 @Observable
 final class FilmLabExportThumbnail {
     private(set) var image: UIImage?
-    init(frame: LibraryFrame, size: CGSize) {
+    init(frame: LibraryFrame, size: CGSize, model: AppServices? = nil, edit: FrameEdit? = nil) {
         let picture = Layer2Copies.shared.served(frame) ?? frame.shownDevelop?.picture ?? frame.picture
         let edge = max(size.width, size.height, 1)
         let scale = UIScreen.main.scale
         func raster() -> UIImage? {
-            let renderer = ImageRenderer(content: FrameView(frame: frame, pointSize: edge, contentMode: .fit)
-                .frame(width: max(size.width, 1), height: max(size.height, 1)))
+            let renderer = ImageRenderer(content: Group {
+                if let model {
+                    // FrameView alone omits a not-yet-baked film canvas. Use the canvas's own surface
+                    // and shown edit so the first moving copy carries the complete edge and print crop.
+                    DevelopedFrameView(frame: frame, edit: edit, pointSize: edge)
+                        .environment(model).environment(\.gamutProof, model.settings.canvasGamut)
+                } else { FrameView(frame: frame, pointSize: edge, contentMode: .fit) }
+            }.frame(width: max(size.width, 1), height: max(size.height, 1)))
             renderer.scale = scale
             return renderer.uiImage
         }
@@ -65,6 +105,10 @@ final class FilmLabExportShow {
         let tray: CGRect
         let exposure: Bool
         var thumbnail: FilmLabExportThumbnail?
+        var windowRect: CGRect? = nil
+        var model: AppServices? = nil
+        var edit: FrameEdit? = nil
+        var globalRect: CGRect? = nil
         var size: CGSize { rect.size }
         var edge: CGFloat { max(size.width, size.height, 1) }
     }
@@ -81,7 +125,7 @@ final class FilmLabExportShow {
         var flight: Double?
         var landed: Double?
         var silent = false
-        var k: Double { id < 3 ? 1 : id < 9 ? 0.75 : 0.55 }
+        var k = 1.0
     }
 
     private(set) var photos: [Int: Photo] = [:]
@@ -104,9 +148,32 @@ final class FilmLabExportShow {
     private(set) var exitAt: Double?
     private(set) var checkAt: Double?
     private(set) var abortAt: Double?
+    private(set) var bumps: [Double] = []
     private(set) var bumpAt: Double?
     private(set) var readyAt: Double?
     var calm = false
+    private(set) var collapsedAt: Double?
+    private(set) var curtainHidden = false
+    private(set) var estimate = FilmLabExportProgress()
+    var completed: Int {
+        guard clockFrozen else { return terminals.count }
+        return (frozenPhotos ?? photos).values.filter { min($0.saved ?? .infinity, $0.failed ?? .infinity) <= clock() }.count
+    }
+    func collapse() {
+        guard collapsedAt == nil else { return }
+        collapsedAt = clock()
+        let token = generation
+        collapseTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(FilmLabExportMotion.seconds(0.24))) } catch { return }
+            guard let self, self.generation == token else { return }
+            self.curtainHidden = true
+        }
+    }
+    func updateEstimate(at date: Date = .now) {
+        guard !clockFrozen else { return }
+        estimate.update(at: date, total: total, completed: completed)
+    }
+
     var hasRun: Bool { total > 0 }
     var identity: UUID { generation }
     func photo(_ id: Int) -> Photo? { (frozenPhotos ?? photos)[id] }
@@ -116,10 +183,10 @@ final class FilmLabExportShow {
     var idle: Bool { !hasRun || ready }
 
     @ObservationIgnored private var frozenPhotos: [Int: Photo]?
-    @ObservationIgnored private var cursor = 0
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var deadlineAt: Double?
+    @ObservationIgnored private var collapseTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var stopSeen = false
     @ObservationIgnored private var finishedAt: Double?
@@ -134,21 +201,24 @@ final class FilmLabExportShow {
         let t = max(0, date.timeIntervalSince(began) / FilmLabExportMotion.slow)
         return FilmLabExportMotion.freeze.map { min(t, $0) } ?? t
     }
-    func begin(total: Int, folder: URL?, demo: Bool = false, at date: Date = .now) {
+    func begin(total: Int, folder: URL?, demo: Bool = false, at date: Date = .now, opening: Source? = nil) {
         reset()
+        self.opening = opening.map(prepared)
         self.total = total; self.folder = folder; self.demo = demo; began = date
+        estimate.begin(at: date)
         running = true
     }
     func reset() {
-        cancelDeadline(); watcher?.cancel(); watcher = nil
-        generation = UUID(); cursor = 0; stopSeen = false; finishedAt = nil; nextAt = 0
+        cancelDeadline(); watcher?.cancel(); watcher = nil; collapseTask?.cancel(); collapseTask = nil
+        collapsedAt = nil; curtainHidden = false; bumps = []; estimate = FilmLabExportProgress()
+        generation = UUID(); stopSeen = false; finishedAt = nil; nextAt = 0
         photos = [:]; frozenPhotos = nil; opening = nil; activeID = nil; flightID = nil; previousID = nil
         landed = 0; total = 0; fraction = 0; running = false; clockFrozen = false; ready = false; stopped = false
         problems = []; folder = nil; demo = false; stopAt = nil; exitAt = nil; checkAt = nil
         abortAt = nil; bumpAt = nil; readyAt = nil; lastLanding = nil; filed = []; terminals = []
     }
 
-    /// The cursor sees each terminal once. Keep following while away: returning draws today's timestamps,
+    /// Each terminal is consumed once. Keep following while away: returning draws today's timestamps,
     /// rather than reconstructing a new fly-in from a stale view's onAppear.
     func follow(_ run: MacExportRun, source: @escaping (LibraryFrame.ID) -> Source?) {
         guard !demo else { return }
@@ -160,20 +230,31 @@ final class FilmLabExportShow {
             resolve = source
         }
         if run.stopping && !stopSeen { requestStop() }
-        while cursor < run.lines.count {
-            let line = run.lines[cursor]
-            // Freeze source and decode dimensions once, including the currently displayed develop.
-            accept(line, source: photos[line.id]?.source ?? line.frameID.flatMap(source))
-            guard line.isEnded else { break }
-            cursor += 1
+        // Read every line: completion order can differ from input order. A cursor that stops at the
+        // first running line hides concurrent completions and makes the wall-clock estimate wrong.
+        let incoming = run.lines.filter { !terminals.contains($0.id) }
+        for line in incoming {
+            if case .waiting = line.state, line.id != 0 || photos[0] != nil { continue }
+            accept(line, source: photos[line.id]?.source ?? line.frameID.flatMap(source), tracksInterval: false)
         }
-        // Only the neighbour is prepared, never the entire batch's pictures.
-        if cursor + 1 < run.lines.count {
-            let line = run.lines[cursor + 1]
-            if photos[line.id] == nil, let s = line.frameID.flatMap(source) {
-                photos[line.id] = Photo(id: line.id, source: prepared(s), received: .infinity)
+        // Several concurrent completions may arrive in one observation. Their wall-clock order,
+        // rather than their input order, defines the EMA samples.
+        let observedAt = Date.now
+        for line in incoming.filter(\.isEnded).sorted(by: {
+            let a = $0.ended ?? observedAt, b = $1.ended ?? observedAt
+            return a == b ? $0.id < $1.id : a < b
+        }) {
+            switch line.state {
+            case .saved, .failed: estimate.completion(at: line.ended ?? observedAt)
+            default: break
             }
         }
+        // Prepare one neighbour, not every waiting frame on every progress tick.
+        if let id = activeID, let next = run.lines.first(where: { $0.id == id + 1 }),
+           photos[next.id] == nil, let source = next.frameID.flatMap(source) {
+            photos[next.id] = Photo(id: next.id, source: prepared(source), received: .infinity)
+        }
+        updateEstimate()
         if !run.isRunning { finish() }
         if run.isRunning && watcher == nil {
             let token = generation
@@ -188,12 +269,12 @@ final class FilmLabExportShow {
         }
     }
 
-    func accept(_ line: MacExportRun.Line, source: Source?) {
+    func accept(_ line: MacExportRun.Line, source: Source?, tracksInterval: Bool = true) {
         let event = max(0, Date.now.timeIntervalSince(began) / FilmLabExportMotion.slow)
         let t = FilmLabExportMotion.freeze.map { min(event, $0) } ?? event
         if case .waiting = line.state {
-            if line.id == 0, photos[0] == nil, let source {
-                photos[0] = Photo(id: 0, source: prepared(source), received: 0)
+            if line.id == 0, photos[0] == nil {
+                photos[0] = Photo(id: 0, source: source.map(prepared), received: 0)
                 advance(t)
             }
             return
@@ -201,31 +282,36 @@ final class FilmLabExportShow {
         if terminals.contains(line.id) { return }
         var photo = photos[line.id] ?? Photo(id: line.id, source: source, received: event)
         if photo.source == nil { photo.source = source }
-        if let s = photo.source, s.thumbnail == nil { photo.source = prepared(s) }
         if photo.received == .infinity { photo.received = event }
         switch line.state {
         case .waiting: return
         case .running(let p):
             if FilmLabExportMotion.freeze.map({ event <= $0 }) ?? true { photo.progress = min(1, max(0, p.fraction)) }
-            fraction = min(1, (Double(line.id) + p.fraction) / Double(max(total, 1)))
         case .saved:
             // Real event time is retained even while the visual clock is frozen.
             photo.saved = event
+            if tracksInterval { estimate.completion(at: line.ended ?? .now) }
             terminals.insert(line.id)
         case .failed, .leftOut:
             photo.failed = event
+            if tracksInterval, case .failed = line.state { estimate.completion(at: line.ended ?? .now) }
             problems.append(line); terminals.insert(line.id)
         case .stopped:
             terminals.insert(line.id)
             if !stopSeen { requestStop() }
         }
         photos[line.id] = photo
+        let work = photos.values.reduce(0.0) { $0 + (terminals.contains($1.id) ? 1 : $1.progress) }
+        if FilmLabExportMotion.freeze.map({ event <= $0 }) ?? true {
+            fraction = max(fraction, min(1, work / Double(max(total, 1))))
+            if tracksInterval { updateEstimate() }
+        }
         advance(t)
     }
 
     private func prepared(_ source: Source) -> Source {
         var s = source
-        if s.thumbnail == nil { s.thumbnail = FilmLabExportThumbnail(frame: s.frame, size: s.size) }
+        if s.thumbnail == nil { s.thumbnail = FilmLabExportThumbnail(frame: s.frame, size: s.size, model: s.model, edit: s.edit) }
         return s
     }
 
@@ -240,7 +326,7 @@ final class FilmLabExportShow {
         running = false; finishedAt = max(clock(), Date.now.timeIntervalSince(began) / FilmLabExportMotion.slow)
         if !calm, (finishedAt ?? .infinity) <= clock(), landed == 0, photos.values.allSatisfy({ $0.saved == nil }),
            photos.values.filter({ $0.received.isFinite }).allSatisfy({ ($0.failed ?? .infinity) < ($0.flash ?? .infinity) }) {
-            activeID = nil; abortAt = finishedAt; exitAt = finishedAt; readyAt = (finishedAt ?? clock()) + 0.2
+            activeID = nil; abortAt = finishedAt; exitAt = finishedAt; readyAt = (finishedAt ?? clock()) + 0.4
         }
         advance(clock())
     }
@@ -249,12 +335,15 @@ final class FilmLabExportShow {
         guard !filed.contains(id), var p = photos[id] else { return }
         filed.insert(id); landed += 1; p.landed = t; p.silent = silent; photos[id] = p
         lastLanding = t
-        // Silent catch-up cannot turn a fast producer into a vibrating folder.
-        if bumpAt.map({ t - $0 >= 0.15 }) ?? true { bumpAt = t }
+        // Closely spaced landings cannot turn a fast producer into a vibrating folder.
+        if bumpAt.map({ t - $0 >= 0.15 }) ?? true {
+            bumpAt = t
+            bumps = bumps.filter { t - $0 < 1.5 } + [t]
+        }
     }
 
     /// Only event/deadline work lives here. Positions, fades and lighting are pure clock functions below.
-    /// A maximum of two saved photos wait for presentation; all excess are filed without creating views.
+    /// Every saved photo receives a carrier, sheet and landing, even if its thumbnail is unavailable.
     private func advance(_ t: Double) {
         guard hasRun, !ready, !clockFrozen else { cancelDeadline(); return }
         let freezesNow = FilmLabExportMotion.freeze.map { t >= $0 } ?? false
@@ -263,20 +352,12 @@ final class FilmLabExportShow {
         if let id = flightID, let p = photos[id], let start = p.flight, t >= start + 0.34 * p.k {
             file(id, at: start + 0.34 * p.k, silent: false); flightID = nil
         }
-        // A frame may have been removed from the library while the exporter still held its source.
-        // Its saved file is real even when there is no thumbnail to fly.
-        for p in photos.values where p.source == nil && (p.saved ?? .infinity) <= t && !filed.contains(p.id) {
-            file(p.id, at: t, silent: true)
-        }
         let saved = photos.values.filter { ($0.saved ?? .infinity) <= t && !filed.contains($0.id) }.sorted { $0.id < $1.id }
         if calm || stopSeen {
             for p in saved where p.id != flightID { file(p.id, at: t, silent: true) }
-        } else if saved.count > 2 {
-            // Preserve an existing flight and the exposed sheet; everything else goes straight into the folder.
-            var keep = Set([activeID, flightID].compactMap { $0 })
-            for p in saved.reversed() where keep.count < 2 { keep.insert(p.id) }
-            for p in saved where !keep.contains(p.id) { file(p.id, at: t, silent: true) }
         }
+        // Never silently discard a backlog. Only active/next/previous and one flying print are drawn;
+        // queued records cost no views, and catch-up changes tempo rather than skipping photographs.
         if stopSeen {
             if let at = stopAt, t >= at + 0.2 { activeID = nil }
         } else if calm {
@@ -292,7 +373,8 @@ final class FilmLabExportShow {
                     p.off = off
                     let launch = off + (total == 1 ? 0.02 : 0) * p.k
                     if t >= launch, flightID == nil {
-                        p.flight = launch; flightID = id; previousID = id; activeID = nil; nextAt = off
+                        // A delayed main-actor wake must not backdate an entire flight out of visibility.
+                        p.flight = t; flightID = id; previousID = id; activeID = nil; nextAt = t
                     }
                 }
                 photos[id] = p
@@ -300,14 +382,25 @@ final class FilmLabExportShow {
             if activeID == nil, exitAt == nil {
                 let candidate = photos.values.filter {
                     $0.received <= t && $0.exposure == nil && !filed.contains($0.id)
-                        && ($0.failed == nil || $0.source != nil)
                 }.min { $0.id < $1.id }
-                if var p = candidate, p.source != nil, t >= nextAt {
+                if var p = candidate, t >= nextAt {
                     let first = !photos.values.contains { $0.exposure != nil }
-                    let start = max(nextAt, p.received)
+                    p.k = saved.count > 2 ? 0.12 : p.id < 3 ? 1 : p.id < 9 ? 0.75 : 0.55
+                    if let source = p.source { p.source = prepared(source) }
+                    let start = max(t, nextAt, p.received)
                     p.exposure = first ? 0 : start
                     p.flash = first ? 0.46 : start + 0.3 * p.k
-                    if first { opening = p.source }
+                    if first {
+                        // Demo's viewer lift can be a different frame from the first selected negative.
+                        if opening == nil { opening = p.source }
+                        if let source = opening, let rect = source.windowRect {
+                            Log.note(.export, "export lift geometry", ["window": String(describing: rect),
+                                "curtain": curtainRectForLog(rect), "fit": String(describing: source.rect)])
+                        }
+                    }
+                    if var next = photos[p.id + 1], let source = next.source, source.thumbnail == nil {
+                        next.source = prepared(source); photos[next.id] = next
+                    }
                     // A failed sheet before its flash must never light the lamp.
                     photos[p.id] = p; activeID = p.id
                 }
@@ -316,13 +409,13 @@ final class FilmLabExportShow {
         let pending = photos.values.contains { ($0.saved ?? .infinity) <= t && !filed.contains($0.id) }
         if let finish = finishedAt, finish <= t, activeID == nil, flightID == nil, !pending, exitAt == nil {
             let wholeFailure = landed == 0 && !stopped
-            if calm { exitAt = t; readyAt = t + 0.15 }
-            else if wholeFailure { abortAt = t; exitAt = t; readyAt = t + 0.2 }
+            if calm { exitAt = t; readyAt = t + 0.4 }
+            else if wholeFailure { abortAt = t; exitAt = t; readyAt = t + 0.4 }
             else {
                 let last = max(lastLanding ?? t, stopAt.map { $0 + 0.2 } ?? 0)
                 if !stopped && landed > 0 { checkAt = last }
                 exitAt = stopped ? max(t, last) : last + (total == 1 ? 0.18 : 0.53)
-                readyAt = (exitAt ?? t) + 0.45
+                readyAt = (exitAt ?? t) + 0.85
             }
         }
         // Retain only visible neighbours/prints, plus the opening copy until the scrim has gone.
@@ -330,6 +423,10 @@ final class FilmLabExportShow {
         for id in filed where !retained.contains(id) && photos[id]?.source != nil { photos[id]?.source = nil }
         if let end = readyAt, t >= end { ready = true; opening = nil; cancelDeadline(); return }
         schedule(after: t)
+    }
+
+    private func curtainRectForLog(_ rect: CGRect) -> String {
+        FilmLabExportStage.shared.curtainRect(rect).map { String(describing: $0) } ?? "not mounted"
     }
 
     private func cancelDeadline() {
@@ -371,405 +468,80 @@ final class FilmLabExportShow {
     }
 }
 
-/// Page-space host: existing launch checks and event boundary, one display clock, no click interception.
+/// Page-space geometry/source bridge. The window curtain owns all drawing and click interception.
 @MainActor
 struct FilmLabExportFlight: View {
     let current: LibraryFrame.ID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
-    @State private var entered: Double?
     static let calmCheck = CommandLine.arguments.contains("--filmlab-reduce-motion")
     private var show: FilmLabExportShow { .shared }
     private var run: MacExportRun { .shared }
-    private var visible: Bool {
-        guard let navigation = model.openSession(current)?.pageNavigation else { return false }
-        return navigation.surface == .develop && navigation.step == .format && FilmLabFinish.shared.page == .export
-    }
-    private var calm: Bool {
-        let r = FilmLabExportStage.shared.viewer
-        return reduceMotion || Self.calmCheck || min(r.width * 0.86 / 460, r.height * 0.86 / 340, 1.35) < 0.55
-    }
-    private var stageClock: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: paused)) { clock in
-            let t = show.clock(clock.date)
-            FilmLabExportEnlargerStage(show: show, t: t).opacity(appearance(at: t))
-        }
-    }
-    private var paused: Bool { show.idle || !visible || show.calm || show.clockFrozen }
-    private func appearance(at t: Double) -> Double {
-        guard visible, !show.calm else { return 0 }
-        guard let entered else { return 1 }
-        return WelcomeMotion.phase(t, entered, entered + 0.2)
-    }
+    private var calm: Bool { reduceMotion || Self.calmCheck }
     var body: some View {
-        stageClock
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onChange(of: run.lines, initial: true) { _, _ in follow() }
-        .onChange(of: run.isRunning) { _, _ in follow() }
-        .onChange(of: run.stopping) { _, _ in follow() }
-        .onChange(of: calm, initial: true) { _, value in show.calm = value; follow() }
-        .onChange(of: visible) { _, value in if value && !show.idle { entered = show.clock() } }
-        .onChange(of: show.identity) { _, _ in entered = nil }
-        .onAppear {
-            entered = show.hasRun && show.clock() > 0.06 ? show.clock() : nil
-            FilmLabExportCheck.source = source
+        GeometryReader { geo in
+            let stage = FilmLabExportStage.shared
+            // This overlay is attached outside the page's `.coordinateSpace(name:)` (PadDevelopPage), so a
+            // `.named` lookup here falls back to `.global`. Its box is the page's box: same origin, page units.
+            let rect = stage.viewer
+            if let frame = library.frame(current) {
+                let session = model.openSession(current)
+                let aspect = CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: session?.shownEdit ?? frame.edit,
+                                                                   model: model, developed: session?.developed))
+                FilmLabExportViewerProbe(frameID: current, aspect: aspect)
+                    .frame(width: max(0, rect.width), height: max(0, rect.height))
+                    .position(x: rect.midX, y: rect.midY)
+            }
         }
-        .onChange(of: current) { _, _ in FilmLabExportCheck.source = source }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .transaction { $0.animation = nil }
+            .onGeometryChange(for: FilmLabExportPageCoordinates.self) { geo in
+                // export5 (measured): `.named` here returned the global box (1376 wide, y 90.9), giving scale 1 and a
+                // start ~85 pt too high. The page's own units are the overlay's size (interfaceScaled: 0.8 of global).
+                .init(frameID: current, space: .init(local: CGRect(origin: .zero, size: geo.size),
+                                                   global: geo.frame(in: .global)))
+            } action: { FilmLabExportStage.shared.pageCoordinates = $0 }
+            .onChange(of: run.lines, initial: true) { _, _ in follow() }
+            .onChange(of: run.isRunning) { _, _ in follow() }
+            .onChange(of: run.stopping) { _, _ in follow() }
+            .onChange(of: calm, initial: true) { _, value in show.calm = value; follow() }
+            .onAppear { FilmLabExportStage.shared.current = current; FilmLabExportCheck.source = source }
+            .onChange(of: current) { _, value in
+                FilmLabExportStage.shared.current = value; FilmLabExportCheck.source = source
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
     private func follow() { show.calm = calm; show.follow(run, source: source) }
     private func source(_ id: LibraryFrame.ID) -> FilmLabExportShow.Source? {
-        guard let kept = library.frame(id) else { return nil }
-        let frame = MacShownFrame.of(kept, model: model)
-        let stage = FilmLabExportStage.shared
-        let viewer = stage.viewer, aspect = MacShownFrame.aspect(frame)
-        let exposure = id == current && !FilmLabExportPurposeUI.shared.previewing
-        // Same fit rectangle as round 3. No paper inset, shadow or rounding is applied to the flying copy.
-        let inset = (12 * 10 / 9 / InterfaceScale.padTarget).rounded()
-        let area = CGSize(width: max(viewer.width - 2 * inset, 1), height: max(viewer.height - 2 * inset, 1))
-        let size = area.width / area.height > aspect
-            ? CGSize(width: (area.height * aspect).rounded(), height: area.height)
-            : CGSize(width: area.width, height: (area.width / aspect).rounded())
-        let rect = CGRect(x: viewer.midX - size.width / 2, y: viewer.midY - size.height / 2, width: size.width, height: size.height)
-        return .init(frame: frame, rect: rect, viewer: viewer, tray: stage.tray, exposure: exposure)
+        FilmLabExportStage.shared.source(id, library: library, model: model)
     }
+
 }
 
 @MainActor
-private struct FilmLabExportPrintFace: View {
-    let source: FilmLabExportShow.Source
+struct FilmLabExportPrintFace: View {
+    let source: FilmLabExportShow.Source?
+    var number = 1
     var negative = 0.0
     var body: some View {
         ZStack {
-            if let image = source.thumbnail?.image {
+            if let image = source?.thumbnail?.image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
                 if negative > 0 {
                     Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
-                        .colorInvert().colorMultiply(Color(hex: 0xF2A766)).opacity(negative)
+                        .saturation(0.45).colorInvert().colorMultiply(Color(hex: 0xB08A62)).opacity(negative)
                 }
+            } else {
+                Rectangle().fill(Color(hex: negative > 0 ? 0x4A2B14 : 0xDDD6C8))
+                Text(String(number)).font(.system(size: 20, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color(hex: negative > 0 ? 0xB59366 : 0x776C5A))
             }
         }
-        .frame(width: source.size.width, height: source.size.height)
+        .frame(width: source?.size.width ?? 184, height: source?.size.height ?? 106)
+        .animation(.linear(duration: 0.15), value: source?.thumbnail?.image != nil)
     }
 }
 
-/// Copied from the help drawing under a new name; that file's private Shape stays private.
-private struct FilmLabExportCone: Shape {
-    let top: CGFloat, bottom: CGFloat
-    func path(in r: CGRect) -> Path {
-        let wide = max(top, bottom, 1), a = r.width * top / wide, b = r.width * bottom / wide
-        var p = Path()
-        p.move(to: CGPoint(x: r.midX - a / 2, y: r.minY))
-        p.addLine(to: CGPoint(x: r.midX + a / 2, y: r.minY))
-        p.addLine(to: CGPoint(x: r.midX + b / 2, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.midX - b / 2, y: r.maxY)); p.closeSubpath()
-        return p
-    }
-}
-
-/// The same two panels in the stage and the reserved foot slot. Split layers put a filing print behind
-/// the front panel, never above it. Coordinates here are relative to (318, 226) of the 460 × 340 field.
-@MainActor
-private struct FilmLabExportFolder: View {
-    enum Layer { case back, front, all }
-    var count: Int
-    var batch = false
-    var check = 0.0
-    var layer: Layer = .all
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if layer != .front {
-                RoundedRectangle(cornerRadius: 3).fill(Color(hex: 0xA87A42)).frame(width: 44, height: 12)
-                RoundedRectangle(cornerRadius: 3).fill(Color(hex: 0xA87A42))
-                    .frame(width: 120, height: 82).offset(y: 10)
-                ForEach(0..<edges, id: \.self) { i in
-                    Rectangle().fill(Color(hex: 0xF1EEE7)).frame(width: 106, height: 2)
-                        .offset(x: 7, y: 24 - CGFloat(i) * 3)
-                }
-            }
-            if layer != .back {
-                RoundedRectangle(cornerRadius: 3).fill(Color(hex: 0xD2A25F))
-                    .frame(width: 120, height: 62).offset(y: 30)
-                if batch && count > 0 {
-                    Text("\(count)").font(MacMetric.font(20, .bold)).monospacedDigit()
-                        .foregroundStyle(Color(hex: 0x5A3E1C)).position(x: 60, y: 66)
-                }
-                if check > 0 {
-                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-                        .frame(width: 18, height: 18).background(Theme.accent, in: Circle())
-                        .scaleEffect(0.6 + 0.4 * check).opacity(check).position(x: 120, y: 0)
-                }
-            }
-        }
-        .frame(width: 120, height: 92, alignment: .topLeading)
-    }
-    private var edges: Int { count == 0 ? 0 : count == 1 ? 1 : count < 5 ? 2 : count < 20 ? 3 : count < 50 ? 4 : 5 }
-}
-
-/// All positions and lighting are functions of this clock and Show's stored event times.
-/// Machinery is clipped to the viewer; only the final folder is allowed to cross into the foot.
-@MainActor
-private struct FilmLabExportEnlargerStage: View {
-    let show: FilmLabExportShow
-    let t: Double
-    private var viewer: CGRect { FilmLabExportStage.shared.viewer }
-    private var scale: CGFloat { min(viewer.width * 0.86 / 460, viewer.height * 0.86 / 340, 1.35) }
-    private var origin: CGPoint { CGPoint(x: viewer.midX - 230 * scale, y: viewer.midY - 170 * scale) }
-    private var entrance: Double { WelcomeMotion.ease(.out, phase(0, 0.26)) }
-    private var rise: CGFloat { 10 * CGFloat(1 - entrance) }
-    private var exit: Double { show.exitAt ?? .infinity }
-    private var machineOpacity: Double { entrance * (1 - phase(exit, exit + 0.25)) * abortOpacity }
-    private var abortOpacity: Double { show.abortAt.map { 1 - phase($0, $0 + 0.2) } ?? 1 }
-    private var scrim: Double {
-        0.88 * entrance * (1 - WelcomeMotion.ease(.inOut, phase(exit + 0.05, exit + 0.35))) * abortOpacity
-    }
-    private var p: FilmLabExportShow.Photo? { show.active }
-    private var lampPhoto: FilmLabExportShow.Photo? {
-        if let p, let flash = p.flash, t >= flash { return p }
-        return show.previous
-    }
-    private var lamp: Double {
-        guard let p = lampPhoto, let flash = p.flash, t >= flash,
-              p.failed.map({ $0 > flash }) ?? true else { return 0 }
-        let u = t - flash
-        let strength = u < 0.06 ? u / 0.06 : 1 - 0.3 * WelcomeMotion.phase(u, 0.06, 0.24)
-        let off = min(p.off ?? .infinity, show.stopAt ?? .infinity, p.failed ?? .infinity)
-        return strength * (1 - phase(off, off + 0.08))
-    }
-    private var bulb: Double {
-        guard let p = lampPhoto, let flash = p.flash, t >= flash,
-              p.failed.map({ $0 > flash }) ?? true else { return 0 }
-        let off = min(p.off ?? .infinity, show.stopAt ?? .infinity, p.failed ?? .infinity)
-        return phase(flash, flash + 0.06) * (1 - phase(off, off + 0.08))
-    }
-    private var wash: Double {
-        guard let p = lampPhoto, let flash = p.flash, t >= flash,
-              p.failed.map({ $0 > flash }) ?? true, show.stopAt.map({ t < $0 }) ?? true else { return 0 }
-        let u = t - flash
-        return u < 0.06 ? 0.22 * u / 0.06 : 0.22 * (1 - WelcomeMotion.ease(.out, WelcomeMotion.phase(u, 0.06, 0.3)))
-    }
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if show.hasRun && !show.ready && !show.calm && scale >= 0.55 {
-                viewerDrawing
-                    .frame(width: viewer.width, height: viewer.height, alignment: .topLeading)
-                    .clipped().offset(x: viewer.minX, y: viewer.minY)
-                if show.landed > 0 && show.abortAt == nil && t >= exit {
-                    exitingFolder
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-    private var viewerDrawing: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.opacity(scrim)
-            // Completely cover the old photo under its moving copy. At t=0 the copy has exactly its fit
-            // rectangle and no paper, corner radius or shadow; the original cannot show through behind it.
-            if let source = firstSource, source.exposure {
-                let rect = fit(source, in: viewer)
-                Color.black.opacity((1 - WelcomeMotion.ease(.inOut, phase(exit + 0.05, exit + 0.35))) * abortOpacity)
-                    .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX - viewer.minX, y: rect.midY - viewer.minY)
-            }
-            RadialGradient(colors: [Color(hex: 0xFFD9A0), .clear],
-                           center: UnitPoint(x: (origin.x + 180 * scale - viewer.minX) / max(viewer.width, 1),
-                                             y: (origin.y + 140 * scale - viewer.minY) / max(viewer.height, 1)),
-                           startRadius: 0, endRadius: viewer.width * 0.6)
-                .opacity(wash * machineOpacity)
-            machine
-                .scaleEffect(scale, anchor: .topLeading)
-                .offset(x: origin.x - viewer.minX, y: origin.y - viewer.minY + rise * scale)
-                .opacity(machineOpacity)
-            if let source = firstSource, source.exposure, t < 0.4 {
-                flyIn(source)
-            }
-        }
-    }
-    private var firstSource: FilmLabExportShow.Source? {
-        show.opening
-    }
-    private var machine: some View {
-        ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 3).fill(Color(hex: 0x3F4147)).frame(width: 10, height: 314).offset(x: 40, y: 14)
-            Rectangle().fill(Color(hex: 0x3F4147)).frame(width: 90, height: 8).offset(x: 40, y: 22)
-            RoundedRectangle(cornerRadius: 8).fill(Color(hex: 0x3F4147)).frame(width: 120, height: 40).offset(x: 120, y: 10)
-            Capsule().fill(Color(hex: 0xFFE2A8)).opacity(0.25 + 0.75 * bulb)
-                .frame(width: 44, height: 6)
-                .shadow(color: Theme.accent.opacity(bulb), radius: 5 + 5 * WelcomeMotion.phase(t - (lampPhoto?.flash ?? t), 0, 0.06))
-                .position(x: 180, y: 45)
-            FilmLabExportCone(top: 36, bottom: 68).fill(beam(0.9, 0.5))
-                .frame(width: 68, height: 20).position(x: 180, y: 60)
-            RoundedRectangle(cornerRadius: 3).fill(Color(hex: 0x2B2C30))
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color(hex: 0x4A4C52), lineWidth: 1))
-                .frame(width: 132, height: 64).position(x: 180, y: 102)
-            negatives
-            RoundedRectangle(cornerRadius: 2).fill(Color(hex: 0x3F4147)).frame(width: 34, height: 12).offset(x: 163, y: 134)
-            FilmLabExportCone(top: 34, bottom: 196).fill(beam(0.6, 0.18))
-                .frame(width: 196, height: 50).position(x: 180, y: 171)
-            easel
-            if show.landed == 0 || t < exit {
-                FilmLabExportFolder(count: show.landed, batch: show.total > 1, layer: .back)
-                    .scaleEffect(folderBump).position(x: 378, y: 272)
-                if let flying = show.flying { filing(flying) }
-                FilmLabExportFolder(count: show.landed, batch: show.total > 1, check: check, layer: .front)
-                    .scaleEffect(folderBump).position(x: 378, y: 272)
-            }
-            RoundedRectangle(cornerRadius: 2).fill(Color(hex: 0x2A2B2F)).frame(width: 430, height: 10).offset(x: 20, y: 318)
-        }
-        .frame(width: 460, height: 340, alignment: .topLeading)
-    }
-    private var check: Double {
-        show.checkAt.map { WelcomeMotion.ease(.out, phase($0, $0 + 0.18)) } ?? 0
-    }
-    private var folderBump: Double { 1 + 0.05 * (show.bumpAt.map { WelcomeMotion.pop(t - $0) } ?? 0) }
-    private func beam(_ top: Double, _ bottom: Double) -> LinearGradient {
-        LinearGradient(colors: [Color(hex: 0xFFE2A8).opacity(top * lamp), Color(hex: 0xFFE2A8).opacity(bottom * lamp)],
-                       startPoint: .top, endPoint: .bottom)
-    }
-    private var stripPhoto: FilmLabExportShow.Photo? { p ?? show.previous }
-    private var negatives: some View {
-        let photo = stripPhoto
-        let start = photo?.exposure ?? 0
-        let first = start == 0
-        let advance = first ? 1 : WelcomeMotion.ease(.inOut, phase(start, start + 0.3 * (photo?.k ?? 1)))
-        let stop = show.stopAt.map { phase($0, $0 + 0.2) } ?? 0
-        let fade = show.total > 1 ? WelcomeMotion.phase(t, 0.2, 0.4) : 1.0
-        return ZStack(alignment: .topLeading) {
-            if show.total > 1 {
-                Rectangle().fill(Color(hex: 0x4A2B14)).frame(width: 240, height: 64)
-                ForEach(0..<20, id: \.self) { i in
-                    let x = (CGFloat(i) * 12 + CGFloat(112 * advance)).truncatingRemainder(dividingBy: 240)
-                    Rectangle().fill(Color(hex: 0x1C1D20)).frame(width: 3, height: 4).offset(x: x, y: 3)
-                    Rectangle().fill(Color(hex: 0x1C1D20)).frame(width: 3, height: 4).offset(x: x, y: 57)
-                }
-            }
-            if let photo {
-                if let source = photo.source, !(first && source.exposure && t < 0.4) {
-                    negative(source).position(x: 120 - CGFloat(112 * (1 - advance)), y: 32 + settle(first))
-                }
-                if show.total > 1 {
-                    if !first, let source = show.previous?.source, show.previousID != photo.id {
-                        negative(source).position(x: 120 + CGFloat(112 * advance), y: 32)
-                    }
-                    if let next = show.photo(photo.id + 1)?.source {
-                        negative(next).position(x: 8 - CGFloat(112 * (1 - advance)), y: 32)
-                    }
-                }
-            }
-        }
-        .frame(width: 240, height: 64, alignment: .topLeading)
-        .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.125),
-                                    .init(color: .black, location: 0.875), .init(color: .clear, location: 1)],
-                             startPoint: .leading, endPoint: .trailing))
-        .opacity(fade * (1 - stop)).offset(x: 60 - 40 * stop, y: 70)
-    }
-    private func settle(_ first: Bool) -> CGFloat { first ? 2 * CGFloat(1 - WelcomeMotion.ease(.out, phase(0.4, 0.46))) : 0 }
-    private func negative(_ source: FilmLabExportShow.Source) -> some View {
-        let size = fitted(source.size, into: CGSize(width: 104, height: 56))
-        return FilmLabExportPrintFace(source: source, negative: 1)
-            .scaleEffect(size.width / max(source.size.width, 1))
-            .frame(width: 104, height: 56).background(Color(hex: 0x4A2B14))
-    }
-    private var easel: some View {
-        let start = p?.exposure ?? .infinity
-        let first = start == 0
-        let sheet = first ? 1 : phase(start + 0.14 * (p?.k ?? 1), start + 0.34 * (p?.k ?? 1))
-        let stopFade = show.stopAt.map { 1 - phase($0, $0 + 0.2) } ?? 1
-        let failureFade = p?.failed.map { 1 - phase($0 + 0.36, $0 + 0.56) } ?? 1
-        return ZStack {
-            RoundedRectangle(cornerRadius: 2).fill(Color(hex: 0xF1EEE7))
-            if let p, let source = p.source {
-                let amount = developed(p)
-                let size = fitted(source.size, into: CGSize(width: 184, height: 106))
-                FilmLabExportPrintFace(source: source)
-                    .brightness(0.35 * (1 - amount)).opacity(amount)
-                    .scaleEffect(size.width / max(source.size.width, 1)).frame(width: 184, height: 106)
-                if let fail = p.failed, t >= fail {
-                    Color(hex: 0x77787C).opacity(0.6)
-                    Image(systemName: "exclamationmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
-                        .frame(width: 14, height: 14).background(Theme.danger, in: Circle()).position(x: 204, y: 0)
-                }
-            }
-        }
-        .frame(width: 204, height: 122).opacity(sheet * stopFade * failureFade)
-        .position(x: 180, y: 257)
-    }
-    private func developed(_ p: FilmLabExportShow.Photo) -> Double {
-        guard let flash = p.flash, t >= flash + 0.02 * p.k else { return 0 }
-        let start = flash + 0.02 * p.k
-        if let save = p.saved, save <= flash + 0.4 * p.k, t >= save {
-            let end = start + 0.38 * p.k
-            if save <= start { return WelcomeMotion.ease(.out, phase(start, end)) }
-            // A save received during development cannot retroactively change earlier frames. Meet the
-            // fast beat from the value already on screen, rather than jumping to its nearly-finished curve.
-            let atSave = min(0.85, max(min(p.progress, 0.85), 0.85 * (1 - exp(-max(0, save - start) / 1.2))))
-            return atSave + (1 - atSave) * WelcomeMotion.ease(.out, phase(save, max(save + 0.001, end)))
-        }
-        let base = min(0.85, max(min(p.progress, 0.85), 0.85 * (1 - exp(-(t - start) / 1.2))))
-        if let save = p.saved, t >= save {
-            // Freeze the slow-develop value at save, then finish over exactly 160 ms.
-            let atSave = min(0.85, max(0.85 * (1 - exp(-max(0, save - start) / 1.2)), min(p.progress, 0.85)))
-            return atSave + (1 - atSave) * WelcomeMotion.ease(.out, phase(save, save + 0.16 * p.k))
-        }
-        return base
-    }
-    private func filing(_ p: FilmLabExportShow.Photo) -> some View {
-        let e = WelcomeMotion.ease(.inOut, phase(p.flight ?? .infinity, (p.flight ?? .infinity) + 0.34 * p.k))
-        let wave = sin(.pi * e)
-        return Group {
-            if let source = p.source {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 2).fill(Color(hex: 0xF1EEE7))
-                    let size = fitted(source.size, into: CGSize(width: 184, height: 106))
-                    FilmLabExportPrintFace(source: source).scaleEffect(size.width / max(source.size.width, 1))
-                        .frame(width: 184, height: 106)
-                }
-                .frame(width: 204, height: 122).scaleEffect(WelcomeMotion.lerp(1, 96.0 / 204, e))
-                .rotationEffect(.degrees(-6 * wave)).shadow(color: .black.opacity(0.4 * wave), radius: 6, y: 4 * wave)
-                .position(x: WelcomeMotion.lerp(180, 378, e), y: WelcomeMotion.lerp(257, 302, e) - 30 * wave)
-            }
-        }
-    }
-    private func flyIn(_ source: FilmLabExportShow.Source) -> some View {
-        let e = WelcomeMotion.ease(.inOut, phase(0, 0.4))
-        let rect = fit(source, in: viewer)
-        let target = fitted(source.size, into: CGSize(width: 104 * scale, height: 56 * scale))
-        return FilmLabExportPrintFace(source: source, negative: phase(0.2, 0.4))
-            .scaleEffect(x: WelcomeMotion.lerp(rect.width, target.width, e) / max(source.size.width, 1),
-                         y: WelcomeMotion.lerp(rect.height, target.height, e) / max(source.size.height, 1))
-            .position(x: WelcomeMotion.lerp(rect.midX, origin.x + 180 * scale, e) - viewer.minX,
-                      y: WelcomeMotion.lerp(rect.midY, origin.y + (104 + rise) * scale, e) - viewer.minY - 24 * scale * sin(.pi * e))
-    }
-    private var exitingFolder: some View {
-        let e = WelcomeMotion.ease(.inOut, phase(exit, exit + 0.45))
-        let tray = FilmLabExportStage.shared.tray
-        return FilmLabExportFolder(count: show.landed, batch: show.total > 1, check: check)
-            .scaleEffect(WelcomeMotion.lerp(scale, 0.25, e) * folderBump)
-            .position(x: WelcomeMotion.lerp(origin.x + 378 * scale, tray.midX, e),
-                      y: WelcomeMotion.lerp(origin.y + 272 * scale, tray.midY, e) - 40 * sin(.pi * e))
-    }
-    private func phase(_ a: Double, _ b: Double) -> Double {
-        guard a.isFinite, b.isFinite else { return 0 }
-        return WelcomeMotion.phase(t, a, b)
-    }
-    private func fitted(_ size: CGSize, into box: CGSize) -> CGSize {
-        let s = min(box.width / max(size.width, 1), box.height / max(size.height, 1))
-        return CGSize(width: size.width * s, height: size.height * s)
-    }
-    private func fit(_ source: FilmLabExportShow.Source, in viewer: CGRect) -> CGRect {
-        if viewer == source.viewer { return source.rect }
-        // The fixed decode is retained while the fit rectangle follows a resized viewer.
-        let inset = (12 * 10 / 9 / InterfaceScale.padTarget).rounded()
-        let size = fitted(source.size, into: CGSize(width: max(1, viewer.width - 2 * inset), height: max(1, viewer.height - 2 * inset)))
-        return CGRect(x: viewer.midX - size.width / 2, y: viewer.midY - size.height / 2, width: size.width, height: size.height)
-    }
-}
-
-// MARK: - pinned foot (fixed height, reserved folder slot, no progress bar)
+// MARK: - pinned foot (fixed height, reserved folder slot)
 
 @MainActor
 struct FilmLabExportTray: View {
@@ -785,6 +557,9 @@ struct FilmLabExportTray: View {
             .frame(width: 30, height: 24)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(FilmLabExportStage.space)) } action: {
                 FilmLabExportStage.shared.tray = $0
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                FilmLabExportStage.shared.trayGlobal = $0
             }
             ZStack(alignment: .topLeading) {
                 Text(show.total == 1 ? L("Exporting print…") : "\(show.landed) / \(show.total)")
@@ -886,7 +661,8 @@ enum FilmLabExportCheck {
     /// the viewer or changes the pipeline. The caller waits for this before resolving the footer's batch IDs.
     static func launch(model: AppServices, current: LibraryFrame.ID?, go: @escaping @MainActor ([LibraryFrame.ID]?) -> Void) {
         let args = CommandLine.arguments
-        let choose = FilmLabCheckArgs.value("--filmlab-choose").flatMap(Int.init)
+        let demo = args.firstIndex(of: "--filmlab-export-demo").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
+        let choose = FilmLabCheckArgs.value("--filmlab-choose").flatMap(Int.init) ?? demo
         let demoIndex = args.firstIndex(of: "--filmlab-export-demo")
         guard choose != nil || demoIndex != nil || FilmLabCheckArgs.value("--filmlab-export-go") != nil else { return }
         guard !started else { return }
@@ -922,8 +698,9 @@ enum FilmLabExportCheck {
         if let i = demoIndex, i + 2 < args.count, let count = Int(args[i + 1]), count > 0,
            let seconds = Double(args[i + 2]), seconds.isFinite, seconds >= 0 {
             let rows = FilmLabRollFilterState.shared.apply(store.images, library: model.library)
-            var ids = rows.compactMap { $0.develop?.frameID }.filter { model.library.frame($0) != nil }
-            // Demo uses existing project frames only: no adoption, preview render, sidecar or export write.
+            var ids = chosenIDs ?? rows.compactMap { $0.develop?.frameID }.filter { model.library.frame($0) != nil }
+            // Demo uses the real selected project frames prepared above, never ExportService. Missing
+            // preview pixels become numbered negatives; they do not remove a batch event.
             if ids.isEmpty, let current, model.library.frame(current) != nil { ids = [current] }
             guard !ids.isEmpty else { return }
             task = Task { await demo(count: count, seconds: seconds, ids: ids, model: model) }
@@ -942,15 +719,72 @@ enum FilmLabExportCheck {
         task?.cancel(); show.requestStop(); show.finish()
     }
 
+    private static func settledViewer(_ preferred: LibraryFrame.ID?, model: AppServices) async -> FilmLabExportShow.Source? {
+        let stage = FilmLabExportStage.shared
+        let deadline = CACurrentMediaTime() + 6
+        var readiness = FilmLabExportViewerReadiness()
+        var opening: FilmLabExportShow.Source?
+        while !Task.isCancelled && CACurrentMediaTime() < deadline {
+            // A batch selection does not navigate the open viewer. Only a single-photo demo
+            // waits for its selected first frame; a batch follows whichever frame is actually shown.
+            let id = preferred ?? stage.current
+            let surface = stage.viewerSurface
+            let matching = id != nil && stage.current == id && surface?.frameID == id
+            let rect = surface?.pictureInWindow
+            var candidate = id.flatMap { source?($0) }
+            let picture = candidate.map { Layer2Copies.shared.served($0.frame) ?? $0.frame.shownDevelop?.picture ?? $0.frame.picture }
+            let pixels = picture.flatMap { ThumbnailStore.shared.cachedAny($0) } != nil
+            let stamp = picture.map { "\(String(describing: id))|\($0)|\(candidate?.frame.shownDevelop?.stamp ?? "")" }
+            switch readiness.observe(matching: matching, pixelsReady: pixels, rect: candidate?.globalRect, stamp: stamp, at: CACurrentMediaTime()) {
+            case .needsPresentation:
+                guard deadline - CACurrentMediaTime() >= 2 else { break }
+                if let source = candidate {
+                    candidate?.thumbnail = FilmLabExportThumbnail(frame: source.frame, size: source.size, model: model, edit: source.edit)
+                }
+                opening = candidate
+                // The fence has a two-second timeout. Do not enter it when it could exceed the cap.
+                if deadline - CACurrentMediaTime() >= 2,
+                   await FilmLabExportDisplayFence.wait() { readiness.presented(at: CACurrentMediaTime()) }
+            case .ready:
+                if opening?.thumbnail?.image != nil {
+                    opening?.windowRect = rect
+                    opening?.globalRect = candidate?.globalRect
+                    if CommandLine.arguments.contains("--filmlab-export-rect-log"), let s = surface, let w = s.window {
+                        let c = stage.curtainSurface
+                        let page = stage.pageCoordinates?.space
+                        let curtain = stage.curtainCoordinates
+                        let nativeCurtain = c.map { $0.convert($0.bounds, to: w) }
+                        let oldStart = rect.flatMap { stage.curtainRect($0) }
+                        let newStart = opening?.globalRect.flatMap { stage.swiftUICurtainRect($0) }
+                        // Diagnostic only: put the new local rect in the old log's UIKit-window units.
+                        // The flight itself uses newStart directly; it never reads a UIView position.
+                        let newWindow = newStart.flatMap { r in
+                            curtain.flatMap { space in nativeCurtain.flatMap { FilmLabExportGeometry.map(r, from: space.local, to: $0) } }
+                        }
+                        let deltaY = newWindow.flatMap { r in rect.map { r.minY - $0.minY } }
+                        FileHandle.standardError.write(Data("export5 rect: picture \(String(describing: rect)) surface \(s.convert(s.bounds, to: w)) curtain \(String(describing: nativeCurtain)) toCurtain \(String(describing: oldStart)) viewer \(stage.viewer) window \(w.bounds) safe \(w.safeAreaInsets) pageNamed \(String(describing: page?.local)) pageGlobal \(String(describing: page?.global)) curtainGlobal \(String(describing: curtain?.global)) curtainLocal \(String(describing: curtain?.local)) pageScale \(String(describing: page?.toGlobalScale)) globalToCurtainScale \(String(describing: curtain?.toGlobalScale.map { 1 / $0 })) computedGlobal \(String(describing: opening?.globalRect)) computedStart \(String(describing: newStart)) computedWindow \(String(describing: newWindow)) oldToNewY \(String(describing: deltaY))\n".utf8))
+                    }
+                    return opening
+                }
+            case .waiting: break
+            }
+            do { try await Task.sleep(for: .seconds(min(0.025, max(0, deadline - CACurrentMediaTime())))) } catch { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        Log.note(.export, "export demo viewer wait capped", [:])
+        return stage.current.flatMap { source?($0) }
+    }
+
     private static func demo(count: Int, seconds: Double, ids: [LibraryFrame.ID], model: AppServices) async {
         let show = FilmLabExportShow.shared
         let fail = (FilmLabCheckArgs.value("--filmlab-export-demo-fail") ?? FilmLabCheckArgs.value("-demo-fail")).flatMap(Int.init)
         let stopAt = (FilmLabCheckArgs.value("--filmlab-export-demo-stop") ?? FilmLabCheckArgs.value("-demo-stop")).flatMap(Int.init)
-        while (source == nil || FilmLabExportStage.shared.viewer.width <= 40) && !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(25))
-        }
+        guard let first = ids.first else { return }
+        let opening = await settledViewer(count == 1 ? first : nil, model: model)
         guard !Task.isCancelled else { return }
-        show.begin(total: count, folder: nil, demo: true)
+        let firstPhoto = opening.flatMap { $0.frame.id == first ? $0 : nil } ?? source?(first)
+        show.begin(total: count, folder: nil, demo: true, opening: opening)
+        show.accept(.init(id: 0, frameID: first, name: model.library.frame(first)?.fileName ?? "", state: .waiting("")), source: firstPhoto)
         // First layout of the folder slot is caused by begin(), not by the check's wall clock.
         while FilmLabExportStage.shared.tray.width <= 1 && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(25))
@@ -964,7 +798,7 @@ enum FilmLabExportCheck {
         for index in 0..<count {
             guard !Task.isCancelled else { return }
             let id = ids[index % ids.count]
-            let photo = source?(id)
+            let photo = index == 0 ? firstPhoto : source?(id)
             // The batch index identifies the event; a repeated library ID only supplies the pixels.
             var line = MacExportRun.Line(id: index, frameID: id, name: model.library.frame(id)?.fileName ?? "", state: .waiting(""))
             let start = began.advanced(by: .seconds(Double(index) * perPhoto))

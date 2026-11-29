@@ -161,6 +161,7 @@ struct ValueRow: View {
 /// takes folds or unfolds the section; the pointer over it tints it. Edit's sections draw their hairline above it
 /// themselves; Develop's `ColumnSectionHeader` draws its own.
 struct FoldHeader<Label: View, Accessory: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let open: Bool
     /// An SF Symbol after the chevron (Edit's tools); nil for none.
     var symbol: String? = nil
@@ -180,6 +181,7 @@ struct FoldHeader<Label: View, Accessory: View>: View {
             Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Theme.dim)
                 .rotationEffect(.degrees(open ? 90 : 0))
+                .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.select(reduce: false), value: open)
                 .frame(width: 12)
                 .accessibilityHidden(true)
             if let symbol {

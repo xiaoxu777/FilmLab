@@ -171,7 +171,7 @@ final class MacScrollMonitor {
         hovered.insert(id)
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovering(_:)))
         hover.cancelsTouchesInView = false
-        window.addGestureRecognizer(hover)
+        DispatchQueue.main.async { [weak window] in window?.addGestureRecognizer(hover) }
     }
 
     /// The monitor, made once; false when AppKit's monitor cannot be had.

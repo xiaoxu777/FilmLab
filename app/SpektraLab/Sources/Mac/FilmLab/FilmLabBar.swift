@@ -24,6 +24,7 @@ final class FilmLabClipboardUI {
 
 /// A bar glyph with no ground: undo, redo, compare, the column.
 struct FilmLabBarIcon: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let symbol: String
     let help: String
     var selected = false
@@ -38,8 +39,9 @@ struct FilmLabBarIcon: View {
                 .frame(width: MacMetric.pt(28), height: MacMetric.pt(24))
                 .background { if selected { RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous).fill(Theme.selection) } }
                 .contentShape(Rectangle())
+                .animation(FilmLabSpring.select(reduce: reduce), value: selected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .disabled(!enabled)
         .opacity(enabled ? 1 : Theme.disabledOpacity)
         .help(help)
@@ -50,6 +52,7 @@ struct FilmLabBarIcon: View {
 
 /// A labelled bar button on the control ground: its glyph, its word, its key, and a chevron when it opens a panel.
 struct FilmLabBarLabel: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let symbol: String
     let title: String
     var key: String? = nil
@@ -71,6 +74,7 @@ struct FilmLabBarLabel: View {
             if open { RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous).strokeBorder(Theme.accent, lineWidth: 1.5) }
         }
         .contentShape(Rectangle())
+        .animation(FilmLabSpring.select(reduce: reduce), value: open)
     }
 }
 
@@ -91,7 +95,7 @@ struct FilmLabExportButton: View {
             .background(Theme.accent, in: RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .disabled(!enabled)
         .opacity(enabled ? 1 : Theme.disabledOpacity)
         .help(L("Go to Export"))
@@ -129,7 +133,7 @@ struct FilmLabCopyButton: View {
         Button { ui.copyShown = true } label: {
             FilmLabBarLabel(symbol: "doc.on.doc", title: L("Copy"), chevron: true, open: ui.copyShown)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .disabled(frameID == nil)
         .opacity(frameID == nil ? Theme.disabledOpacity : 1)
         .help(L("Copy settings (⌘C); choose which (⇧⌘C)"))
@@ -274,6 +278,7 @@ struct FilmLabCheckRow: View {
 
 /// A panel's Cancel and its primary button (the accent).
 struct FilmLabPanelButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     var primary = false
     @Environment(\.isEnabled) private var enabled
 
@@ -285,6 +290,8 @@ struct FilmLabPanelButtonStyle: ButtonStyle {
             .frame(height: MacMetric.pt(26))
             .background(primary ? Theme.accent : Theme.card, in: RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous))
             .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : Theme.disabledOpacity)
+            .scaleEffect(configuration.isPressed && !FilmLabSpring.reduced(reduce) ? 0.97 : 1)
+            .animation(FilmLabSpring.press(reduce: reduce), value: configuration.isPressed)
     }
 }
 
@@ -308,7 +315,7 @@ struct FilmLabPasteButton: View {
         Button { ui.pasteShown = true } label: {
             FilmLabBarLabel(symbol: "doc.on.clipboard", title: L("Paste"), chevron: true, open: ui.pasteShown)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .disabled(!held)
         .opacity(held ? 1 : Theme.disabledOpacity)
         .help(held ? L("Paste settings (⌘V); choose where (⇧⌘V)") : L("Nothing is copied yet"))
@@ -415,10 +422,11 @@ struct FilmLabPastePanel: View {
     }
 
     private func paste() {
+        if target == .all { close(); MacLibraryActions.shared.pasteAll(store: store, model: model); return }
         let onto = pictures(target)
         close()
         // The open picture alone in 冲洗: the page's own paste, with its Undo.
-        if target == .selected, let dev = develop, onto.allSatisfy({ $0.develop?.frameID == dev.frameID }) {
+        if target == .selected, !MacLibraryBrowser.shared.allSelectionPending, let dev = develop, onto.allSatisfy({ $0.develop?.frameID == dev.frameID }) {
             dev.paste()
             return
         }
@@ -489,6 +497,16 @@ enum FilmLabCheckArgs {
         let a = CommandLine.arguments
         guard let i = a.firstIndex(of: name), i + 1 < a.count else { return nil }
         return a[i + 1]
+    }
+
+    /// Personal-greeting stills, for this launch alone; neither flag writes preferences.
+    static var greetingName: String? { value("--filmlab-greeting") }
+    static var greetingStyle: String? { value("--filmlab-greeting-style") }
+    static var greetingFont: String? { value("--filmlab-greeting-font") }
+    static var greetingKeepApps: Bool { CommandLine.arguments.contains("--filmlab-greeting-keep-apps") }
+    static var greetingFreeze: TimeInterval? {
+        guard let ms = value("--filmlab-greeting-freeze").flatMap(Double.init), ms.isFinite, ms >= 0 else { return nil }
+        return ms / 1000
     }
 
     static func applyMode() {
@@ -610,7 +628,7 @@ struct FilmLabToast: View {
     }
 
     @ViewBuilder private var toast: some View {
-        if let notice = MacLibraryActions.shared.notice {
+        if let notice = MacLibraryActions.shared.notice, MacLibraryActions.shared.pasteProgress == nil {
             HStack(spacing: MacMetric.pt(8)) {
                 Image(systemName: notice.said.hasSuffix("…") ? "hourglass" : "checkmark.circle.fill")
                     .font(MacMetric.font(13, .semibold))

@@ -172,7 +172,7 @@ struct MainWindowLayout: View {
 
     var body: some View {
         let store = MacLibraryUI.store(model)
-        let rows = store.images
+        let rows = model.macLibrary.actionRows
         let develop = MacShellPath.develop(router.path)
         let f = (InterfaceScale(rawValue: scaleChoice) ?? .standard).factor(.macPoints)
         VStack(spacing: 0) {
@@ -197,7 +197,7 @@ struct MainWindowLayout: View {
                         ShellContent(develop: develop, covered: FilmLabHome.shared.shown || FilmLabHome.shared.welcome)
                             .equatable()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        panel(store, rows, inDevelop: develop != nil, room: geo.size, factor: f)
+                        OwnReads { panel(store, model.macLibrary.actionRows, inDevelop: develop != nil, room: geo.size, factor: f) }
                     }
                 } else {
                     // FilmLab: the browser is a strip under each page's picture, never under its column
@@ -225,7 +225,7 @@ struct MainWindowLayout: View {
         .overlay(alignment: .top) {
             OwnReads { FilmLabDropNote() }.interfaceScaled(.macPoints).allowsHitTesting(false)
         }
-        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabModeProbe.startIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model) }
+        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabModeProbe.startIfAsked(model: model); FilmLabModeProbe.startProIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model) }
         // What a paste just did, over the picture while 冲洗/二级调色/导出 is in front (the library says it in its sidebar).
         .overlay(alignment: .bottom) {
             if develop != nil {
@@ -242,6 +242,9 @@ struct MainWindowLayout: View {
         }
         // FilmLab's home page and, the first time, its welcome tour: over the whole window, the shell kept under them.
         .overlay { OwnReads { filmLabCovers } }
+        .overlay { OwnReads { FilmLabProgressOverlays() } }
+        // FilmLab export (round 5, export5): the whole window dims and the enlarger works in its centre (`FilmLabExportCurtain`).
+        .overlay { OwnReads { FilmLabExportCurtain() } }
         // A key while the note is up: it belongs to no drag (a backstop; a drag's end is heard).
         .onKeyPress(phases: .down) { _ in
             if dropWatch.shown { dropWatch.apply { $0.interrupted() } }
@@ -307,7 +310,7 @@ struct MainWindowLayout: View {
         Color.clear.frame(width: 0, height: 0)
             // A frame made, developed or changed: the rows' develop column again. The library's frames are read here and
             // not in the window's body: every step on the develop page writes its frame's edit (2.4.0 A2).
-            .onChange(of: Self.signature(library.frames)) { _, _ in (store as? MacDevelopRefreshing)?.refreshDevelopInfo() }
+            .onChange(of: library.columnRevision) { _, _ in model.macLibrary.refreshDevelopInfoSoon() }
             // 冲洗/编辑: the open frame's row is the chosen one — unless others are chosen beside it (the batch).
             .onChange(of: bar.develop?.frameID, initial: true) { _, _ in markOpen(rows) }
             .onChange(of: rows.count) { _, _ in markOpen(rows) }
@@ -349,7 +352,7 @@ struct MainWindowLayout: View {
         MacShortcutButton(.lightTable, enabled: free && !FeatureFlags.simpleWindow) {
             MacLibraryGo.putOnLightTable(rows.filter { browser.selection.contains($0.id) }, model: model)
         }
-        MacShortcutButton(.selectAll, enabled: free && !rows.isEmpty) { browser.selectAll(rows) }
+        MacShortcutButton(.selectAll, enabled: free && !rows.isEmpty) { browser.selectAll(rows, store: store, library: library) }
         MacShortcutButton(.selectNone, enabled: free && !browser.selection.isEmpty) { browser.selectNone() }
         MacShortcutButton(.invert, enabled: free && !rows.isEmpty) {
             browser.selection = Set(rows.map(\.id)).subtracting(browser.selection)
@@ -365,7 +368,7 @@ struct MainWindowLayout: View {
         // ticked; ⇧⌘C asks on the sheet. ⌘V (⇧⌘V) pastes onto every chosen picture, or onto the open frame
         // when it is the only one or nothing is chosen (`pasteSettings`). Both arrive as Edit's Copy and
         // Paste, so a field being edited keeps its own (`MacKeySpec.standard`).
-        let source = dev?.frameID ?? browser.primary(rows)?.develop.map(\.frameID).flatMap { library.frame($0)?.id }
+        let source = dev?.frameID ?? browser.primary(rows)?.develop.map(\.frameID).flatMap { library.containsFrame($0) ? $0 : nil }
         MacShortcutButton(.copy, enabled: free && source != nil) {
             if let source { actions.copySettings(of: source, model: model) }
         }
@@ -390,7 +393,7 @@ struct MainWindowLayout: View {
             MacShortcutButton(key, enabled: free && WorkspaceMode.shown.contains(mode) && (mode == .library || !rows.isEmpty || dev != nil)) {
                 browser.fullGrid = false
                 if let dev {
-                    if mode == .library { router.toLibrary() } else if !dev.inCrop { dev.chooseSurface(mode) }
+                    if mode == .library { FilmLabMotionFlight.toLibrary(model: model) } else if !dev.inCrop { dev.chooseSurface(mode) }
                 } else if mode != .library {
                     MacLibraryGo.choose(mode, rows: rows, model: model)
                 }
@@ -433,7 +436,7 @@ struct MainWindowLayout: View {
         // ⌘V held down is one paste: AppKit fires a menu's key on every repeat (the review, 2026-11-05).
         if MacAppKitEdit.isKeyRepeat { return }
         let chosen = rows.filter { browser.selection.contains($0.id) }
-        if let dev, chosen.allSatisfy({ $0.develop?.frameID == dev.frameID }) { dev.paste(); return }
+        if let dev, !browser.allSelectionPending, chosen.allSatisfy({ $0.develop?.frameID == dev.frameID }) { dev.paste(); return }
         actions.pasteSettings(onto: chosen, store: store, model: model)
     }
 
@@ -452,7 +455,7 @@ struct MainWindowLayout: View {
                 Button(L("Cancel"), role: .cancel) { actions.pasteRequest = nil }
                 Button(L("Paste to All")) {
                     actions.pasteRequest = nil
-                    actions.pasteSettings(onto: rows, store: store, model: model)
+                    actions.pasteAll(store: store, model: model)
                 }
             } message: {
                 Text(L("Every picture shown in the browser takes the copied settings. Each one can be undone on its own page."))
@@ -486,12 +489,16 @@ struct MainWindowLayout: View {
                     .transition(.opacity.combined(with: .scale(scale: 1.02)))
             }
             if home.welcome {
-                FilmLabWelcome()
-                    .interfaceScaled(.macPoints)
-                    .transition(.opacity)
-            }
-            if let run = FilmLabImport.shared.run {
-                ImportProgressCard(run: run)
+                Group {
+                    if let greeting = FilmLabGreeting.run {
+                        FilmLabWelcome(firstArtReady: greeting.finished, firstArtCalm: greeting.calm,
+                                       firstPageStaged: !greeting.finished,
+                                       firstTitleHidden: !greeting.finished && (greeting.elapsed < greeting.moveStart || (!greeting.calm && greeting.hasTitleAnchor)),
+                                       firstTitleOpacity: greeting.calm ? greeting.revealing : 1)
+                    } else {
+                        FilmLabWelcome()
+                    }
+                }
                     .interfaceScaled(.macPoints)
                     .transition(.opacity)
             }
@@ -513,13 +520,13 @@ struct MainWindowLayout: View {
             return { browser.fullGrid = false; MacLibraryGo.choose(.export, rows: rows, model: model) }
         }()
         // What 复制 copies from: the open frame, or in 图库 the first chosen picture that is a frame already.
-        let copySource = dev?.frameID ?? browser.primary(rows)?.develop.map(\.frameID).flatMap { library.frame($0)?.id }
+        let copySource = dev?.frameID ?? browser.primary(rows)?.develop.map(\.frameID).flatMap { library.containsFrame($0) ? $0 : nil }
         // The bar's own change with the mode (导出's button comes and goes, the roll's name gives way in a narrow window)
         // moves with the switch's tab instead of jumping under it (2026-11-25, `FilmLabModeTransition.swift`).
         let mode: WorkspaceMode = inDevelop ? (dev?.surface ?? FilmLabModeMotion.wanted ?? .develop) : .library
         FilmLabMotionPhotoProbe.value("mode-value", mode.rawValue)
         return WindowToolbar(browser: browser, export: exportGo, stripToggle: inDevelop,
-                             hasCrop: dev != nil, hasClipboard: !(dev?.inCrop ?? false)) { compact, meter in
+                             hasCrop: true, hasClipboard: true) { compact, meter in
             rollName(store, compact: compact)
             sharedControls(store, rows, dev, compact: compact >= 3, meter: meter)
                 .background {
@@ -532,25 +539,33 @@ struct MainWindowLayout: View {
         } mode: {
             modeSwitch(rows, dev, inDevelop: inDevelop)
         } actions: { compact, meter in
-            HStack(spacing: 0) {
-                if let dev, !dev.inCrop { MacDevelopActions(bar: dev) }
+            ZStack(alignment: .trailing) {
+                // Same four 28 pt glyph slots and three 6 pt gaps as MacDevelopActions, even before dev publishes.
+                Color.clear.frame(width: MacDevelopActions.slotWidth, height: MacMetric.pt(24))
+                if let dev { MacDevelopActions(bar: dev).opacity(dev.inCrop ? 0 : 1)
+                    .allowsHitTesting(!dev.inCrop).accessibilityHidden(dev.inCrop)
+                    .transition(.opacity.animation(FilmLabSpring.select(reduce: reduceMotion))) }
                 // 图库 only: 合成, of the pictures chosen (the owner's decision 10).
-                else if !inDevelop, !FeatureFlags.simpleWindow {
-                    MacCombineMenu(chosen: browser.picked(in: rows),
+                    MacCombineMenu(chosen: model.macLibrary.pickedRows(browser),
                                    makeDouble: { images in actions.makeDouble(images, store: store, model: model) },
                                    makePair: { images in actions.makePair(images, store: store, model: model) })
-                }
+                        .opacity(!inDevelop && ProMode.shared.on ? 1 : 0)
+                        .allowsHitTesting(!inDevelop && ProMode.shared.on)
+                        .accessibilityHidden(inDevelop || !ProMode.shared.on)
+                        .animation(FilmLabSpring.select(reduce: reduceMotion), value: inDevelop)
+                        .animation(FilmLabSpring.select(reduce: reduceMotion), value: ProMode.shared.on)
             }
             .fixedSize()
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.actions, $0) }
             // 复制 ▾ and 粘贴 ▾, in every mode (the owner: "入口要看得见").
-            if !(dev?.inCrop ?? false) {
+            Group {
                 clipboardButton(copy: true, frameID: copySource, store: store, rows: rows, develop: dev, compact: compact >= 2, meter: meter)
                 clipboardButton(copy: false, frameID: copySource, store: store, rows: rows, develop: dev, compact: compact >= 2, meter: meter)
             }
+            .opacity(dev?.inCrop == true ? 0 : 1)
+            .allowsHitTesting(dev?.inCrop != true).accessibilityHidden(dev?.inCrop == true)
+            .animation(FilmLabSpring.select(reduce: reduceMotion), value: dev?.inCrop)
         }
-        // (Under Reduce Motion the bar is simply in its new places, as the tab is.)
-        .animation(FilmLabModeMotion.pill(reduce: reduceMotion), value: mode)
     }
 
     /// Level 0 uses the actual name up to the existing cap, not a reserved 160 pt for every project. The same
@@ -586,7 +601,7 @@ struct MainWindowLayout: View {
             clipboardLabel(symbol: copy ? "doc.on.doc" : "doc.on.clipboard", title: title,
                            open: copy ? ui.copyShown : ui.pasteShown, compact: compact)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .disabled(!enabled)
         .opacity(enabled ? 1 : Theme.disabledOpacity)
         .help(copy ? L("Copy settings (⌘C); choose which (⇧⌘C)")
@@ -641,6 +656,7 @@ struct MainWindowLayout: View {
             .overlay {
                 if open { RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous).strokeBorder(Theme.accent, lineWidth: 1.5) }
             }
+            .animation(FilmLabSpring.select(reduce: reduceMotion), value: open)
             .contentShape(Rectangle())
         } else {
             FilmLabBarLabel(symbol: symbol, title: title, chevron: true, open: open)
@@ -656,30 +672,33 @@ struct MainWindowLayout: View {
         .padding(.horizontal, MacMetric.pt(8))
         .frame(height: MacMetric.pt(22))
         .background(RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous).fill(cropping ? Theme.selection : Theme.card))
+        .animation(FilmLabSpring.select(reduce: reduceMotion), value: cropping)
         .contentShape(Rectangle())
     }
 
     @ViewBuilder private func sharedControls(_ store: any MacLibraryData, _ rows: [MacImage], _ dev: MacDevelopBar?,
                                             compact: Bool, meter: WindowBarMeter) -> some View {
-        if let dev {
             HStack(spacing: MacMetric.pt(8)) {
-                MacSharedControls(store: store, browser: browser, columnShown: dev.columnShown,
-                                  toggleColumn: dev.toggleColumn,
+                MacSharedControls(store: store, browser: browser, columnShown: dev?.columnShown ?? browser.sidebarShown,
+                                  toggleColumn: { if let dev { dev.toggleColumn() } else { browser.sidebarShown.toggle() } },
                                   lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
                                   fullGrid: { MacLibraryGo.fullGrid(model: model) },
-                                  crop: nil, cropping: dev.inCrop, cropEnabled: dev.cropEnabled, sort: false)
+                                  crop: nil, cropping: dev?.inCrop ?? false, cropEnabled: dev?.cropEnabled ?? false, sort: false)
                     .fixedSize()
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.sidebar, $0) }
                     .filmLabBarProbe("sidebar")
-                Button(action: dev.crop) {
-                    cropLabel(compact: compact, cropping: dev.inCrop)
+                Button(action: { dev?.crop() }) {
+                    cropLabel(compact: compact, cropping: dev?.inCrop ?? false)
                 }
-                .buttonStyle(.plain)
-                .disabled(!dev.cropEnabled)
-                .opacity(dev.cropEnabled ? 1 : 0.4)
+                .buttonStyle(PressStyle(scale: 0.97))
+                .disabled(dev?.cropEnabled != true)
+                .opacity(dev == nil ? 0 : dev?.cropEnabled == true ? 1 : 0.4)
+                .scaleEffect(dev == nil && !FilmLabSpring.reduced(reduceMotion) ? 0.9 : 1)
+                .allowsHitTesting(dev != nil).accessibilityHidden(dev == nil)
+                .animation(FilmLabSpring.select(reduce: reduceMotion), value: dev != nil)
                 .help(L("Crop"))
                 .accessibilityLabel(L("Crop"))
-                .accessibilityAddTraits(dev.inCrop ? .isSelected : [])
+                .accessibilityAddTraits(dev?.inCrop == true ? .isSelected : [])
                 .accessibilityIdentifier("mac.bar.crop")
                 .filmLabBarProbe("crop")
                 .background {
@@ -692,19 +711,6 @@ struct MainWindowLayout: View {
                     .fixedSize().opacity(0).allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
-        } else {
-            let picture = browser.primary(rows)
-            MacSharedControls(store: store, browser: browser, columnShown: browser.sidebarShown,
-                              toggleColumn: { browser.sidebarShown.toggle() },
-                              lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
-                              fullGrid: { MacLibraryGo.fullGrid(model: model) },
-                              // FilmLab 暗房 (design A): 图库's grid header has the sort, and Crop is C or the picture's
-                              // menu, so the bar keeps room for its own buttons.
-                              crop: nil, cropEnabled: picture != nil, sort: false)
-                .fixedSize()
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.sidebar, $0) }
-                .filmLabBarProbe("sidebar")
-        }
     }
 
     @ViewBuilder private func modeSwitch(_ rows: [MacImage], _ dev: MacDevelopBar?, inDevelop: Bool) -> some View {
@@ -722,7 +728,7 @@ struct MainWindowLayout: View {
                               browser.fullGrid = false
                               MacLibraryGo.choose(mode, rows: rows, model: model)
                           } else if mode == .library {
-                              router.toLibrary()
+                              FilmLabMotionFlight.toLibrary(model: model)
                           } else {
                               browser.fullGrid = false      // a surface wants the picture: the viewer comes back
                               dev?.chooseSurface(mode)
@@ -749,7 +755,7 @@ struct MainWindowLayout: View {
         // The whole room right of the column when the grid has the window; its kept width otherwise.
         let width = (browser.fullGrid ? room.width / f - column : min(MacMetric.pt(browser.browserWidth), limit)) + 8
         return FloatingBrowser(browser: browser, limit: limit, full: browser.fullGrid) {
-            ShellBrowserGrid(store: store, rows: rows, inDevelop: inDevelop,
+            ShellBrowserGrid(store: store, rows: rows, rowsRevision: model.macLibrary.rowsRevision, inDevelop: inDevelop,
                              open: { row in openRow(row, store: store) },
                              lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
                              makePair: { images in actions.makePair(images, store: store, model: model) },
@@ -899,6 +905,7 @@ private struct ShellContent: View, Equatable {
 private struct ShellBrowserGrid: View, Equatable {
     let store: any MacLibraryData
     let rows: [MacImage]
+    let rowsRevision: MacLibraryRowsRevision
     let inDevelop: Bool
     let open: (MacImage) -> Void
     let lightTable: ([MacImage]) -> Void
@@ -907,11 +914,11 @@ private struct ShellBrowserGrid: View, Equatable {
     let confirmRemoval: (Set<LibraryFrame.ID>) -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.store === b.store && a.inDevelop == b.inDevelop && a.rows == b.rows
+        a.store === b.store && a.inDevelop == b.inDevelop && a.rowsRevision == b.rowsRevision
     }
 
     var body: some View {
-        MacLibraryGrid(store: store, browser: MacLibraryBrowser.shared, rows: rows,
+        MacLibraryGrid(store: store, browser: MacLibraryBrowser.shared, rows: rows, rowsRevision: rowsRevision,
                        open: open, lightTable: lightTable, makePair: makePair, makeDouble: makeDouble,
                        confirmRemoval: confirmRemoval,
                        // The thumbnails' size in 冲洗/编辑 too (the owner, 2026-10-26: the cells are
@@ -924,6 +931,8 @@ private struct ShellBrowserGrid: View, Equatable {
 /// Undo, Redo, the actions menu (Reset, Copy Settings, Presets, Canvas Colour Space, Settings), Paste, Compare,
 /// then Export: the develop page's half of the bar, drawn from its `MacDevelopBar`.
 struct MacDevelopActions: View {
+    /// Four fixed glyphs plus their three gaps; reserved before the develop page publishes its closures.
+    static var slotWidth: CGFloat { MacMetric.pt(4 * 28 + 3 * 6) }
     let bar: MacDevelopBar
     @Environment(AppSettings.self) private var settings
 
@@ -969,6 +978,7 @@ struct MacDevelopActions: View {
                     .frame(width: MacMetric.pt(28), height: MacMetric.pt(24)).contentShape(Rectangle())
             }
                 .menuIndicator(.hidden)
+                .frame(width: MacMetric.pt(28), height: MacMetric.pt(24))
                 .accessibilityLabel(L("Edit actions"))
                 .accessibilityIdentifier("v5.edit-actions")
                 .filmLabBarProbe("more")

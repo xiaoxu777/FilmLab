@@ -75,6 +75,33 @@ private final class WindowBarWidths {
     }
 }
 
+/// One placement path for the mode view; changing centring interpolates its anchor, never its identity.
+private struct WindowBarLayout: Layout {
+    var centre: CGFloat
+    var gap: CGFloat
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(centre, gap) }
+        set { centre = newValue.first; gap = newValue.second }
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return CGSize(width: proposal.width ?? sizes.reduce(2 * gap) { $0 + $1.width },
+                      height: sizes.map(\.height).max() ?? 0)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let left = subviews[0].sizeThatFits(.unspecified)
+        let mode = subviews[1].sizeThatFits(.unspecified)
+        let right = subviews[2].sizeThatFits(.unspecified)
+        let following = bounds.minX + left.width + gap
+        let centred = bounds.midX - mode.width / 2
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+        subviews[1].place(at: CGPoint(x: following + (centred - following) * centre, y: bounds.midY),
+                          anchor: .leading, proposal: .unspecified)
+        subviews[2].place(at: CGPoint(x: bounds.maxX - right.width, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+    }
+}
+
 /// The window's top bar: `controls` at the leading edge, `actions` at the trailing one, then the
 /// browser's toggle.
 struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
@@ -94,6 +121,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
     @AppStorage(InterfaceScale.key) private var scaleChoice = InterfaceScale.standard.rawValue
     /// The page's factor round the bar (`interfaceScaled(.macPoints)`): window points per bar point.
     @Environment(\.interfaceFactor) private var factor
+    @Environment(\.accessibilityReduceMotion) private var reduce
     /// Whether the mode row stands in the window's centre (`centred(width:)`), kept as the answer and not as the
     /// width (2026-11-22): the bar read the window's size, so every step of a window resize re-made the bar and
     /// what it holds. Now a resize changes it only where it crosses the centre/measured-fit boundaries.
@@ -163,10 +191,9 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
         // Passing a reporter does not read the reference box's contents in body.
         let meter = WindowBarMeter(report: reportWidth)
         let gap = MacMetric.pt(compact == 4 ? 4 : 10)
-        ZStack {
+        WindowBarLayout(centre: centred ? 1 : 0, gap: gap) {
             // A project opening: the bar's groups arrive from the left, 35 ms apart (`FilmLabLibraryEntrance`); at any
             // other time they are simply there.
-            HStack(spacing: gap) {
                 HStack(spacing: gap) {
                     FilmLabHomeButton().fixedSize()
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.home, $0) }
@@ -177,8 +204,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
                 }
                 .filmLabBarProbe("left")
                 // MacModeSwitch keeps its labels' intrinsic widths at every compact level.
-                if !centred { measuredMode(meter).filmLabArrive(3) }
-                Spacer(minLength: MacMetric.pt(8))
+                measuredMode(meter).filmLabArrive(3)
                 HStack(spacing: gap) {
                     HStack(spacing: gap) { actions(compact, meter) }.fixedSize().filmLabArrive(5)
                         .filmLabBarProbe("actions")
@@ -186,23 +212,26 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.edition, $0) }
                         .filmLabArrive(6)
                         .filmLabBarProbe("edition")
-                    if let export {
-                        FilmLabExportButton(action: export).fixedSize()
+                        FilmLabExportButton(action: { export?() }).fixedSize()
+                            .opacity(export == nil ? 0 : 1)
+                            .allowsHitTesting(export != nil).accessibilityHidden(export == nil)
+                            .animation(FilmLabSpring.select(reduce: reduce), value: export != nil)
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.export, $0) }
                             .filmLabArrive(7)
                             .filmLabBarProbe("export")
-                    }
-                    if stripToggle {
                         browserToggle.fixedSize()
+                            .opacity(stripToggle ? 1 : 0)
+                            .allowsHitTesting(stripToggle).accessibilityHidden(!stripToggle)
+                            .animation(FilmLabSpring.select(reduce: reduce), value: stripToggle)
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.strip, $0) }
                             .filmLabArrive(8)
                             .filmLabBarProbe("strip")
-                    }
                 }.fixedSize()
                     .filmLabBarProbe("right")
-            }
-            if centred { measuredMode(meter).filmLabArrive(3) }
         }
+        .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: centred)
+        .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: compact)
+        .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: ProMode.shared.on)
         // Measure the room offered by the window, not an over-wide row's ideal size. Compaction must not feed
         // its own contents' width back into the next threshold decision; this frame does not clip the row.
         .frame(minWidth: 0, maxWidth: .infinity)
@@ -212,7 +241,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.wall).frame(height: 1) }
         .onGeometryChange(for: WindowBarInputs.self) { room in
             WindowBarInputs(width: room.size.width, hasCrop: hasCrop, hasClipboard: hasClipboard,
-                            hasExport: export != nil, hasStrip: stripToggle, centreAllowed: centred(width: room.size.width))
+                            hasExport: true, hasStrip: true, centreAllowed: centred(width: room.size.width))
         } action: { inputs in
             guard widths.inputs != inputs else { return }
             widths.inputs = inputs
@@ -231,7 +260,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
     /// The browser, there or not: its icon mirrors the column's (`sidebar.right`, as the old column
     /// toggle had it). ⌘B, with ⌥⌘B retained as an alias; ⌘T folds the column.
     private var browserToggle: some View {
-        Button { withAnimation(.smooth(duration: 0.2)) { browser.viewerShown.toggle() } } label: {
+        Button { withAnimation(FilmLabSpring.slide(reduce: reduce)) { browser.viewerShown.toggle() } } label: {
             // FilmLab: the browser is the strip along the bottom (`FilmStripBar`).
             Image(systemName: browser.viewerShown ? "rectangle.bottomthird.inset.filled" : "rectangle")
                 .font(MacMetric.font(14))
@@ -239,7 +268,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
                 .frame(width: MacMetric.pt(26), height: MacMetric.pt(22))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .help(browser.viewerShown ? L("Hide the filmstrip (⌘B)") : L("Show the filmstrip (⌘B)"))
         .accessibilityLabel(L("Browser"))
         .accessibilityIdentifier("mac.bar.browser")

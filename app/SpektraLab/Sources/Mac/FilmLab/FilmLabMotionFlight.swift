@@ -176,6 +176,19 @@ final class FilmLabMotionFlight {
         }
     }
 
+    /// Capture and commit while Develop is still stable. Clearing the route before this flush forces the new
+    /// library layout through it as well; the measured cell can retarget in that layout's normal CA commit.
+    static func toLibrary(model: AppServices) {
+        guard MacShellPath.develop(model.router.path) != nil else { return }
+        guard let flight = current, flight.beginOut(model: model) else { model.router.toLibrary(); return }
+        let ticket = flight.generation
+        let path = model.router.path
+        DispatchQueue.main.async { [weak flight] in
+            guard let flight, flight.generation == ticket, model.router.path == path else { return }
+            model.router.toLibrary()
+        }
+    }
+
     private func prepare(_ row: MacImage, model: AppServices) -> Bool {
         guard MacShellPath.develop(model.router.path) == nil else { return false }
         if MacDevelopWanted.surface == .edit || MacDevelopWanted.step == .format { if active { end() }; return false }
@@ -261,7 +274,8 @@ final class FilmLabMotionFlight {
             } else if previous != route, active { end() }
         } else if previous != nil {
             FilmLabColumnEntrance.pending = nil; FilmLabColumnEntrance.ownsPageVeil = false
-            beginOut(model: model)
+            if phase == .flyingOut, !inward { revealLibrary() }
+            else if beginOut(model: model) { revealLibrary() }
         }
     }
 
@@ -310,9 +324,9 @@ final class FilmLabMotionFlight {
         } else {
             surface?.move(to: rect, map: map, clip: clip, seconds: remaining)
         }
-        // Measured retargets can themselves be followed by a long render/page update. Send the replacement now;
-        // pre-navigation travel is already inside prepare's explicit transaction and is flushed by that caller.
-        if mounted { CATransaction.flush() }
+        // Entering retargets can precede a long render/page update: send those now. Return retargets join the
+        // library layout's normal commit; their old-page overlay was already flushed before navigation.
+        if mounted && !reverse { CATransaction.flush() }
         FilmLabMotionFlightProbe.destination(rect)
         guard FilmLabFlightOptions.hold == nil else { return }
         later(remaining) { flight in
@@ -335,10 +349,10 @@ final class FilmLabMotionFlight {
         }
     }
 
-    private func beginOut(model: AppServices) {
+    @discardableResult private func beginOut(model: AppServices) -> Bool {
         guard !FilmLabFlightOptions.off, let target, let asset = target.asset,
               let row = MacLibraryUI.store(model).images.first(where: { $0.develop?.frameID == target.id }) else {
-            end(); FilmLabMotionFlightProbe.baseline("out-fallback"); return
+            end(); FilmLabMotionFlightProbe.baseline("out-fallback"); return false
         }
         let rect = active ? (surface?.pictureRect ?? target.rect) : target.rect
         let kept = active ? surface?.capturedAsset : nil
@@ -355,10 +369,15 @@ final class FilmLabMotionFlight {
         FilmLabMotionFlightProbe.begin("out", source: rect, destination: nil)
         let browser = MacLibraryBrowser.shared
         browser.selection = [row.id]; browser.focus = row.id
+        return true
+    }
+
+    private func revealLibrary() {
+        let browser = MacLibraryBrowser.shared
         // The hidden grid may have been removed by the existing resize policy. Let its reader mount first.
         later(0) { flight in
             var still = Transaction(); still.disablesAnimations = true
-            withTransaction(still) { browser.scrollTarget = row.id }
+            withTransaction(still) { browser.scrollTarget = flight.rowID }
             flight.libraryOpacity = FilmLabFlightOptions.hold.map(FilmLabFlightOptions.eased) ?? 1
             flight.surface?.revealPage()
         }

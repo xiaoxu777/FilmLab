@@ -801,6 +801,18 @@ enum DateBackCorner: String, CaseIterable, Identifiable, Codable, Sendable {
     var id: String { rawValue }
     var isRight: Bool { self == .br || self == .tr }
     var isBottom: Bool { self == .br || self == .bl }
+
+    /// Classify the film corner after the layout's linear film → shown-canvas transform.
+    /// Translation cannot change a corner relative to the gate's centre. Do not apply the
+    /// photograph's flips here: HostCut makes those BEFORE the engine exposes the date.
+    func onScreen(a: Double, b: Double, c: Double, d: Double) -> DateBackCorner {
+        let x = isRight ? 1.0 : -1.0, y = isBottom ? 1.0 : -1.0
+        return Self.at(right: a * x + c * y > 0, bottom: b * x + d * y > 0)
+    }
+
+    static func at(right: Bool, bottom: Bool) -> DateBackCorner {
+        bottom ? (right ? .br : .bl) : (right ? .tr : .tl)
+    }
     var says: String {
         switch self {
         case .br: L("bottom right")
@@ -913,6 +925,18 @@ struct DateBackSettings: Codable, Equatable, Sendable {
         // Between frames and between the holes both need the film; the holes, an engine that draws the line there.
         if face == .perfs { return filmEdge.effective && EngineFeatures.knows(.ledGlow) }
         return face == .data ? filmEdge.effective : true
+    }
+
+    /// A single camera capability line under the face cards, never under Position.
+    /// Derive it from the same predicate that gates their taps (including bare frames).
+    func faceAvailability(filmEdge: FilmEdgeSettings) -> String? {
+        let faces = DateBackFace.offered.filter { prints($0, filmEdge: filmEdge) }
+        if faces.isEmpty { return L("This camera prints no date") }
+        if faces.count == 1, let face = faces.first {
+            return L("\(camera(filmEdge: filmEdge).label) prints only \(face.label)")
+        }
+        if faces.count != DateBackFace.offered.count { return L("More faces with Film Edge") }
+        return nil
     }
 
     /// Why a face cannot be chosen, for the page to say; nil when it can.

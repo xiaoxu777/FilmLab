@@ -2,7 +2,8 @@
 """gen_project.py -- write SpektraLab.xcodeproj (and its shared scheme) from this file.
 
     gen_project.py [--team TEAMID] [--bundle-id ID] [--no-engine] [--version 2.5.0] [--build N]
-                   [--mac-idiom pad|mac] [--unhardened]
+                   [--mac-idiom pad|mac] [--unhardened] [--greeting-name NAME] [--greeting-style A|B]
+                   [--greeting-font PATH] [--greeting-font-name POSTSCRIPT_NAME]
 
 The project is generated rather than kept, so what it builds is readable here and
 adding a source file needs no project edit:
@@ -107,11 +108,37 @@ def logs_endpoint() -> tuple[str, str]:
     return url, key
 
 
-def logs_info_plist(logs: bool) -> str:
+def greeting_name(value: str) -> str:
+    """A literal plist string, never XML or a build-setting substitution."""
+    if any(c in value for c in "\"'<>&$\\\r\n"):
+        raise argparse.ArgumentTypeError("the greeting name may hold no quote, <, >, &, dollar, backslash or newline")
+    if not value.strip():
+        raise argparse.ArgumentTypeError("the greeting name must not be empty")
+    return value.strip()
+
+
+def prepare_greeting_font(source: str, font_name: str | None = None) -> tuple[str, str]:
+    """Stage the owner's private font only in ignored build/, never under tracked Resources/."""
+    path = Path(source).expanduser()
+    greeting_name(path.name)  # Validate the literal basename without changing it.
+    name = greeting_name(font_name if font_name is not None else path.stem)
+    if not path.is_file():
+        raise SystemExit(f"greeting font is not a file: {path}")
+    relative = Path("build/greeting-font") / path.name
+    out = HERE / relative
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if path.resolve() != out.resolve():
+        shutil.copyfile(path, out)
+    return relative.as_posix(), name
+
+
+def logs_info_plist(logs: bool, greeting: str | None = None, greeting_style: str = "A",
+                    font_file: str | None = None, font_name: str | None = None) -> str:
     """The Info.plist this build reads: `Info.plist` itself, or where the build has a log server
     `build/Info-logs.plist`, the same with the log's address and key (the build settings
-    `SPK_LOGS_URL`, `SPK_LOGS_KEY`) added."""
-    if not logs:
+    `SPK_LOGS_URL`, `SPK_LOGS_KEY`) added. A greeting uses `Info-greeting.plist`, including
+    those same log keys when both are present. Without a greeting the old output is unchanged."""
+    if not logs and greeting is None:
         return "Info.plist"
     text = (HERE / "Info.plist").read_text()
     end = text.rstrip().rfind("</dict>")
@@ -119,13 +146,20 @@ def logs_info_plist(logs: bool) -> str:
         raise SystemExit("Info.plist has no closing </dict>")
     keys = ("\t<!-- Where the log is sent, and the key that server asks for (logs.local). -->\n"
             "\t<key>SPKLogsURL</key>\n\t<string>$(SPK_LOGS_URL)</string>\n"
-            "\t<key>SPKLogsKey</key>\n\t<string>$(SPK_LOGS_KEY)</string>\n")
-    out = HERE / "build" / "Info-logs.plist"
+            "\t<key>SPKLogsKey</key>\n\t<string>$(SPK_LOGS_KEY)</string>\n") if logs else ""
+    if greeting is not None:
+        keys += f"\t<key>FilmLabGreetingName</key>\n\t<string>{greeting}</string>\n"
+        keys += f"\t<key>FilmLabGreetingStyle</key>\n\t<string>{greeting_style}</string>\n"
+        if font_file is not None:
+            keys += f"\t<key>FilmLabGreetingFontFile</key>\n\t<string>{font_file}</string>\n"
+            keys += f"\t<key>FilmLabGreetingFontName</key>\n\t<string>{font_name}</string>\n"
+    relative = "build/Info-greeting.plist" if greeting is not None else "build/Info-logs.plist"
+    out = HERE / relative
     out.parent.mkdir(parents=True, exist_ok=True)
     made = text[:end] + keys + text[end:]
     if not out.exists() or out.read_text() != made:
         out.write_text(made)
-    return "build/Info-logs.plist"
+    return relative
 
 
 def commit() -> str:
@@ -146,6 +180,14 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--team", default=None, help="development team id; omit to sign to run locally")
     ap.add_argument("--bundle-id", default=None)
+    ap.add_argument("--greeting-name", type=greeting_name, default=None,
+                    help="a personal first-launch greeting and home-page salutation; omit for the ordinary app")
+    ap.add_argument("--greeting-style", choices=("A", "B"), default="A",
+                    help="A: system serif italic; B: Snell Roundhand (only with --greeting-name)")
+    ap.add_argument("--greeting-font", default=None,
+                    help="private font file, staged in ignored build/ and bundled only with --greeting-name")
+    ap.add_argument("--greeting-font-name", type=greeting_name, default=None,
+                    help="font's PostScript name; default: --greeting-font basename without its extension")
     ap.add_argument("--no-engine", action="store_true",
                     help="do not link the engine even where tools/build_engine_mac.sh has built it")
     ap.add_argument("--version", default="2.5.0", help="the app's version (CFBundleShortVersionString)")
@@ -161,6 +203,10 @@ def main() -> None:
                          "and scheduler can be read and debugged. The shipped build (default) strips it. See "
                          "tools/harden.sh")
     args = ap.parse_args()
+    if args.greeting_font is not None and args.greeting_name is None:
+        ap.error("--greeting-font requires --greeting-name")
+    if args.greeting_font_name is not None and args.greeting_font is None:
+        ap.error("--greeting-font-name requires --greeting-font")
     logs_url, logs_key = logs_endpoint()
     # The engine, where `tools/build_engine_mac.sh` has left one (`build/engine-macosx`).
     def engine_built() -> bool:
@@ -198,6 +244,11 @@ def main() -> None:
         ("build/SampleFrames", "folder"),
     ]
     resources = [(p, k) for p, k in resources if (HERE / p).exists()]
+    greeting_font = None
+    greeting_font_name = None
+    if args.greeting_font is not None:
+        greeting_font, greeting_font_name = prepare_greeting_font(args.greeting_font, args.greeting_font_name)
+        resources.append((greeting_font, "file"))
 
     objects = []   # (id, comment, body)
 
@@ -335,8 +386,10 @@ def main() -> None:
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "GENERATE_INFOPLIST_FILE": "YES",
-        # A build with a log server has the log's two keys besides (`logs_info_plist`).
-        "INFOPLIST_FILE": logs_info_plist(bool(logs_url)),
+        # The optional log keys and personal greeting share one derived plist (`logs_info_plist`).
+        "INFOPLIST_FILE": logs_info_plist(bool(logs_url), args.greeting_name, args.greeting_style,
+                                         Path(greeting_font).name if greeting_font is not None else None,
+                                         greeting_font_name),
         # One name in every language (the owner, 2026-10-22: "The initial name is unified as
         # SpektraLab for all languages as this is the only trademark we hold"); InfoPlist.xcstrings
         # says it again per language, and tools/app_name_check.py holds both.
@@ -463,7 +516,8 @@ def main() -> None:
     host = (logs_url.split("//", 1)[-1].split("/", 1)[0] if logs_url
             else "none: no logs.local, so the release build has no sending compiled (only a debug build's checks do)")
     print(f"wrote {out} ({len(sources)} sources, bundle id {bundle}, team {args.team or 'none: signed to run locally'}, "
-          f"engine {'macosx' if engine else 'not linked'}, version {args.version} ({args.build}), log server {host})")
+          f"engine {'macosx' if engine else 'not linked'}, version {args.version} ({args.build}), log server {host}"
+          f"{', greeting ' + args.greeting_name + ' (style ' + args.greeting_style + ')' if args.greeting_name is not None else ''})")
 
 
 if __name__ == "__main__":

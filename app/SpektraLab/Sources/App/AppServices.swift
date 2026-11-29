@@ -42,6 +42,9 @@ final class AppServices {
     /// `MAC-LIBRARY-DATA.md`): sources, collections, rows and facets for the Mac's library views.
     /// Nothing runs — no helper, no file read — until a view calls `start()`.
     @ObservationIgnored private(set) lazy var macLibrary = CatalogSourcesStore(model: self)
+    #if targetEnvironment(macCatalyst) && SPK_ENGINE
+    @ObservationIgnored private(set) lazy var developProxyPrefetch = MacDevelopProxyPrefetch(model: self)
+    #endif
     #if SPK_ENGINE
     /// The Mac's full-size renders around what is looked at (2026-10-24, `Sources/Mac/Render/`): the develop
     /// page's neighbours made ahead, and the Light Table's films made where nothing of them is kept.
@@ -189,7 +192,9 @@ final class AppServices {
             if let self, snapshot.job.kind == .importDevelop, snapshot.job.tier != .full {
                 switch snapshot.state {
                 case .done, .cancelled, .failed:
-                    if self.scheduler.snapshot(frameID: snapshot.job.frameID, where: { $0.kind == .importDevelop && $0.tier != .full }) != nil {
+                    var writing = false
+                    if case .done = snapshot.state { writing = self.darkroom.previewWritePending(snapshot.id) }
+                    if writing || self.scheduler.snapshot(frameID: snapshot.job.frameID, where: { $0.kind == .importDevelop && $0.tier != .full }) != nil {
                         library?.update(snapshot.job.frameID) { $0.develop = .queued }
                     }
                 default: break
@@ -214,7 +219,12 @@ final class AppServices {
         }
         // What the engine hands back: a develop page's picture, a frame's kept
         // develop, a RAW's own white balance.
-        darkroom.onCanvas = { [weak self] frame, image, stamp in self?.sessions[frame]?.session?.landed(image, stamp: stamp) }
+        darkroom.onCanvas = { [weak self] frame, image, stamp in
+            self?.sessions[frame]?.session?.landed(image, stamp: stamp)
+            #if targetEnvironment(macCatalyst) && SPK_ENGINE
+            self?.developProxyPrefetch.landed(frame)
+            #endif
+        }
         // Enable HDR's curve of that picture's session: the page's to draw its HDR with (`OpenFrameSession.hdr`).
         darkroom.onHDRCurve = { [weak self] frame, answer, stamp in self?.sessions[frame]?.session?.hdrLanded(answer, stamp: stamp) }
         darkroom.onKept = { [weak self] frame, picture in self?.kept(frame, picture) }
@@ -983,7 +993,7 @@ final class AppServices {
     /// Develop — whose page develops it and leaves its picture behind as the frame's (`OpenFrameSession.close`)
     /// — or exported, which develops from the original anyway. Until 2026-10-24 exporting or carrying 500
     /// pictures also queued 500 develops nobody asked for. The window and the reference device are as they were.
-    func develop(_ frameID: LibraryFrame.ID, kind: JobKind = .importDevelop, cause: DevelopCause = .asked) {
+    func develop(_ frameID: LibraryFrame.ID, kind: JobKind = .importDevelop, cause: DevelopCause = .asked, previewLongEdge: Int? = nil) {
         guard cause == .asked else { return }
         guard let frame = library.frame(frameID) else { return }
         // A develop that reads an original which stays in Photos takes its turn
@@ -991,14 +1001,17 @@ final class AppServices {
         if darkroom.makesPictures, darkroom.sources(of: frame).contains(where: { $0.readsFromPhotos && $0.original.isAvailable }) {
             awaitOriginal(frameID, kind: kind)
         } else {
-            queueDevelop(frame, kind: kind)
+            queueDevelop(frame, kind: kind, previewLongEdge: previewLongEdge)
         }
     }
 
     /// The frame's own develop, queued: its job's id, or nil when there is
     /// nothing to develop it from and nothing was queued.
     @discardableResult
-    private func queueDevelop(_ frame: LibraryFrame, kind: JobKind) -> UUID? {
+    private func queueDevelop(_ original: LibraryFrame, kind: JobKind, previewLongEdge: Int? = nil) -> UUID? {
+        var frame = original
+        // A grid-only develop is temporary input sizing, never a change to the frame's full canvas.
+        if let edge = previewLongEdge { frame.previewSize = frame.previewSize.scaled(toLongEdge: edge) }
         let job = RenderJob(frameID: frame.id, kind: kind, tier: .preview, canvas: frame.canvas(frame.edit),
                             what: StockCatalog.shared.pairText(frame.edit.params),
                             decodesOriginal: true, original: darkroom.openSize(frame, edit: frame.edit),
@@ -1011,13 +1024,29 @@ final class AppServices {
         // The frame's file, its decode and its whole wire, as they are now. A
         // frame the engine has nothing to develop from — a demo picture, an
         // original that is away — is not queued: it keeps the picture it has.
+        var encoding: ExportEncodingAdmission?
+        if kind == .importDevelop, !frame.isComposite, !frame.readsFromPhotos {
+            var reserve = scheduler.costModel.estimate(job, mode: .whole)
+            reserve.peakBytes *= 2; reserve.phoneBytes *= 2
+            encoding = ExportEncodingAdmission(reserve: reserve, frontend: scheduler.frontend, tuning: scheduler.tuning)
+        }
         guard darkroom.prepare(job, frame: frame, edit: frame.edit, purpose: .keep,
-                               longEdge: frame.previewDevelopLongEdge(frame.edit)) else { return nil }
+                               longEdge: frame.previewDevelopLongEdge(frame.edit), encoding: encoding) else { return nil }
         library.update(frame.id) { $0.develop = .queued }
         let id = scheduler.submit(job)
         Task { [weak self] in
-            _ = await self?.scheduler.outcome(of: id)
-            self?.darkroom.forget(id)
+            guard let self else { return }
+            let outcome = await self.scheduler.outcome(of: id)
+            if case .finished = outcome {
+                let written = await self.darkroom.awaitPreviewWrite(id)
+                if self.darkroom.acceptsKeep(id, frame: frame.id), self.scheduler.snapshot(frameID: frame.id, where: { $0.kind == .importDevelop && $0.tier == .preview }) == nil {
+                    self.library.update(frame.id) {
+                        if case .failure(let error)? = written { $0.develop = .failed("\(error)") }
+                        else { $0.develop = .developed }
+                    }
+                }
+            }
+            self.darkroom.forget(id)
         }
         return id
     }
@@ -1048,7 +1077,7 @@ final class AppServices {
     /// scheduler's own list and the line of Photos originals, not from the tiles' states, which a develop
     /// asked again while it ran can show done. The page's and its neighbours' full-size renders stay.
     func stopPreviewDevelops() {
-        let waiting = queuedDevelops.map(\.id)
+        let waiting = queuedDevelops.map(\.id) + Array(darkroom.stopPreviewWrites())
         queuedDevelops.removeAll()
         let ids = Set(scheduler.snapshots.filter { $0.job.kind == .importDevelop && $0.job.tier != .full }.map(\.job.frameID)).union(waiting)
         for id in ids {
@@ -1352,8 +1381,11 @@ final class AppServices {
         }
         let old = frame.developed
         library.update(frameID) { $0.developed = picture }
+        #if targetEnvironment(macCatalyst)
+        MacLibraryActions.shared.previewWritten(frameID, model: self)
+        #endif
         if let old, old.picture != picture.picture {
-            Task.detached(priority: .utility) { ImportService.discard(old) }
+            library.retirePreview(old, replacedBy: picture)
         }
         library.measureStorage()
     }

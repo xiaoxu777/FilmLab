@@ -236,6 +236,7 @@ final class MacLibraryActions {
     /// Their tiles keep their old develop until each is opened or exported (the Mac's rule, below), so
     /// without it a paste of Light alone onto nine frames changes nothing on screen (the review, 2026-11-05).
     private(set) var notice: Notice?
+    private(set) var pasteProgress: FilmLabPasteBatch?
     /// A notice: what was done, and what to expect of it, which a narrow strip leaves off whole.
     struct Notice: Equatable {
         var said: String
@@ -246,6 +247,7 @@ final class MacLibraryActions {
     /// A paste that is making frames, until it has pasted onto them. Another paste waits behind it for the
     /// pictures that still have no frame (`pasteSettings`).
     private var making: Task<Void, Never>?
+    @ObservationIgnored private var pasteTasks: [UUID: Task<Void, Never>] = [:]
     /// How many pictures the pastes in flight are making frames for (the notice's "Pasting…" line).
     private var makingCount = 0
 
@@ -253,7 +255,7 @@ final class MacLibraryActions {
     /// pasting would mean pasting the copied setting to all selected images"), from a cell's menu or ⌘V,
     /// in 图库, 冲洗 and 编辑 alike. The clip is the one held at the press, whenever the paste lands.
     ///
-    /// - The pictures that have a frame are pasted onto at once, in this event.
+    /// - Pictures that have a frame are pasted in small main-actor slices, after the progress card appears.
     /// - A picture SpektraLab has never opened has no frame to hold an edit: one is made for it, as
     ///   Develop and Export make theirs (`MacLibraryData.frames(for:focus:)`, one arrival, nothing
     ///   queued), `CatalogSourcesStore.carryLimit` at a time — a carry's limit, so ⌘A ⌘V over a catalog of
@@ -272,8 +274,24 @@ final class MacLibraryActions {
     ///   page's edits, Edit's render, an export and the cards; one at a time, each yielding to a page
     ///   edit (`RenderQueue`). Opening one cancels its own (`OpenFrameSession.open`); a second paste
     ///   replaces the queued ones; Stop on the activity line takes them out (`stopPreviews`).
-    func pasteSettings(onto images: [MacImage], store: any MacLibraryData, model: AppServices) {
-        guard let clip = model.library.clipboard, !images.isEmpty else { return }
+    func pasteSettings(onto images: [MacImage], store: any MacLibraryData, model: AppServices, clip held: SettingsClip? = nil) {
+        guard let clip = held ?? model.library.clipboard else { return }
+        if MacLibraryBrowser.shared.allSelectionPending {
+            let generation = stops
+            let source = store.selectedSourceID, collection = store.selectedCollectionID, query = store.query
+            let filters = FilmLabRollFilterState.shared
+            let filter = filters.current, label = filters.label, hides = filters.hideRejected
+            Task {
+                guard await MacLibraryBrowser.shared.selectionLanded() else { return }
+                guard generation == self.stops, !Task.isCancelled,
+                      source == store.selectedSourceID, collection == store.selectedCollectionID, query == store.query,
+                      filters.current == filter, filters.label == label, filters.hideRejected == hides else { return }
+                let rows = store.images.filter { MacLibraryBrowser.shared.selection.contains($0.id) }
+                self.pasteSettings(onto: rows, store: store, model: model, clip: clip)
+            }
+            return
+        }
+        guard !images.isEmpty else { return }
         if let line = clip.missingMaterialsLine {
             refusalTitle = L("Settings cannot be pasted")
             refusal = line
@@ -284,31 +302,103 @@ final class MacLibraryActions {
         for image in images {
             if let id = image.develop?.frameID, model.library.frame(id) != nil { known.append(id) } else { frameless.append(image) }
         }
-        // The ones that have their frame (every one, the usual case in 冲洗/编辑): now.
-        let generation = stops
-        let pasted = paste(clip, onto: known, model: model, stops: generation)
-        guard !frameless.isEmpty else { tell(pasted); return }
-        let before = making
-        makingCount += frameless.count
+        let generation = stops, before = making
+        makingCount += images.count
+        let progress = images.count > 1 ? FilmLabPasteBatch(total: images.count) : nil
+        if let progress {
+            pasteProgress = progress
+            MacPerfProbe.shared?.pasteProgressEvent("pasteBatchStarted", batch: progress)
+        }
         say(Notice(said: L("Pasting settings onto \(makingCount) pictures…")), for: nil)
+        let ticket = UUID()
         making = Task { [weak self] in
+            guard let self else { return }
+            var landed: Pasted?
+            defer {
+                makingCount -= images.count
+                pasteTasks[ticket] = nil
+                if generation == stops, !Task.isCancelled, let landed { tell(landed) }
+                finishPasteProgress()
+            }
             await before?.value
-            await self?.make(frameless, clip: clip, pasted: pasted, store: store, model: model, stops: generation)
+            guard generation == stops, !Task.isCancelled else { return }
+            // Let the progress card commit before bulk mutation; keep subsequent slices below a frame.
+            try? await Task.sleep(for: .milliseconds(20))
+            var pasted = Pasted()
+            for start in stride(from: 0, to: known.count, by: 64) {
+                guard generation == stops, !Task.isCancelled else { break }
+                pasted += self.paste(clip, onto: Array(known[start..<min(start + 64, known.count)]), model: model, stops: generation, progress: progress)
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            let result = await self.make(frameless, clip: clip, pasted: pasted, store: store, model: model, stops: generation, progress: progress)
+            // Checkpoint even a stopped paste's applied prefix. The probe waits for this task too.
+            do { try await model.library.checkpoint() }
+            catch {
+                guard generation == stops, !Task.isCancelled else { return }
+                MacPerfProbe.shared?.pasteProgressEvent("pasteCheckpointFailed", batch: progress, reason: error.localizedDescription)
+                refusalTitle = L("Settings cannot be pasted"); refusal = error.localizedDescription
+                say(nil, for: nil)
+                return
+            }
+            guard generation == stops, !Task.isCancelled else { return }
+            progress?.editsSaved = true
+            if progress?.isFinished == true { model.macLibrary.refreshDevelopInfo(changedOnly: true) }
+            landed = result.pasted
+            if !result.problems.isEmpty {
+                refusalTitle = L("Settings cannot be pasted")
+                refusal = result.problems.joined(separator: "\n")
+            }
+        }
+        if let making { pasteTasks[ticket] = making }
+    }
+
+    /// Every page is loaded before All is resolved; keep the clip from the button press.
+    func pasteAll(store: any MacLibraryData, model: AppServices) {
+        guard let clip = model.library.clipboard else { return }
+        let generation = stops
+        let source = store.selectedSourceID, collection = store.selectedCollectionID, query = store.query
+        let filters = FilmLabRollFilterState.shared
+        let filter = filters.current, label = filters.label, hides = filters.hideRejected
+        Task {
+            await store.loadAll()
+            guard generation == self.stops, !Task.isCancelled,
+                  source == store.selectedSourceID, collection == store.selectedCollectionID, query == store.query,
+                  filters.current == filter, filters.label == label, filters.hideRejected == hides else { return }
+            guard self.requireCompleteSelection(store) else { return }
+            self.pasteSettings(onto: FilmLabRollFilterState.shared.apply(store.images, library: model.library), store: store, model: model, clip: clip)
         }
     }
 
+    /// All never silently means the pages loaded before a refresh or helper failure.
+    func requireCompleteSelection(_ store: any MacLibraryData) -> Bool {
+        guard !store.hasMore, store.activity.problem == nil else {
+            refusalTitle = L("This library cannot be shown")
+            refusal = store.activity.problem ?? L("This library cannot be shown")
+            return false
+        }
+        return true
+    }
+
     /// The frames of `images`, made `carryLimit` at a time, each batch pasted onto as it arrives.
-    private func make(_ images: [MacImage], clip: SettingsClip, pasted: Pasted, store: any MacLibraryData, model: AppServices, stops generation: Int) async {
+    private func make(_ images: [MacImage], clip: SettingsClip, pasted: Pasted, store: any MacLibraryData, model: AppServices, stops generation: Int, progress: FilmLabPasteBatch?) async -> (pasted: Pasted, problems: [String]) {
         var total = pasted
         var offline = 0, unreadable = 0
         var failure: String?
         var start = 0
         while start < images.count {
+            guard generation == stops, !Task.isCancelled else { break }
             let batch = Array(images[start..<min(start + CatalogSourcesStore.carryLimit, images.count)])
             start += batch.count
             do {
                 let made = try await store.frames(for: batch.map(\.id), focus: nil).frames
-                total += paste(clip, onto: batch.compactMap { made[$0.id] }, model: model, stops: generation)
+                guard generation == stops, !Task.isCancelled else { break }
+                let ids = batch.compactMap { made[$0.id] }
+                // Header probing is off-main; history/edit application also yields between small slices.
+                for offset in stride(from: 0, to: ids.count, by: 64) {
+                    guard generation == stops, !Task.isCancelled else { break }
+                    total += paste(clip, onto: Array(ids[offset..<min(offset + 64, ids.count)]), model: model, stops: generation, progress: progress)
+                    try? await Task.sleep(for: .milliseconds(1))
+                }
                 // Left out: offline when its file is not there, unreadable when it is (`adoptLibraryFiles`
                 // makes no frame of a file it cannot probe).
                 for image in batch where made[image.id] == nil {
@@ -319,16 +409,11 @@ final class MacLibraryActions {
                 break
             }
         }
-        makingCount -= images.count
-        tell(total)
         let lines = [failure,
                      offline > 0 ? L("\(offline) of the pictures are offline: they kept their settings.") : nil,
                      unreadable > 0 ? L("\(unreadable) of the pictures could not be read: they kept their settings.") : nil]
             .compactMap { $0 }
-        if !lines.isEmpty {
-            refusalTitle = L("Settings cannot be pasted")
-            refusal = lines.joined(separator: "\n")
-        }
+        return (total, lines)
     }
 
     /// How many frames one paste reached, how many of them through their open page, and how many previews
@@ -338,9 +423,7 @@ final class MacLibraryActions {
         static func += (a: inout Pasted, b: Pasted) { a.frames += b.frames; a.paged += b.paged; a.developing += b.developing }
     }
 
-    /// `stops`: how many Stops there had been when the paste was pressed. A Stop since leaves the rest of
-    /// it undeveloped (a paste of 800 making its frames 500 at a time fed its second batch after a Stop):
-    /// those frames are pasted, and marked out of date (`MacPreviewStaleness`) for Develop Previews.
+    /// `stops`: the paste's generation. Stop leaves the unprocessed frames and their history alone.
     /// 导出's "这次导出的 N 张都用这套片边" (design A, 2026-11-23): the film edge and the date back of `frame` as `edit`
     /// has them, onto the other pictures being exported — pasted as a paste is (one step of history on each, a page's
     /// own when it is open), without touching what the clipboard holds. A film edge is each picture's own setting.
@@ -350,8 +433,8 @@ final class MacLibraryActions {
         tell(paste(clip, onto: ids.filter { $0 != frame.id }, model: model, stops: stops))
     }
 
-    private func paste(_ clip: SettingsClip, onto frames: [LibraryFrame.ID], model: AppServices, stops generation: Int) -> Pasted {
-        guard !frames.isEmpty else { return Pasted() }
+    private func paste(_ clip: SettingsClip, onto frames: [LibraryFrame.ID], model: AppServices, stops generation: Int, progress: FilmLabPasteBatch? = nil) -> Pasted {
+        guard generation == stops, !Task.isCancelled, !frames.isEmpty else { return Pasted() }
         var library: Set<LibraryFrame.ID> = []
         for id in frames {
             if let session = model.openSession(id) {
@@ -374,6 +457,8 @@ final class MacLibraryActions {
             if redo.contains(id) || (changed && f.shownDevelop == nil) { owed.append(id) }
         }
         if generation != stops { owed = [] }
+        progress?.applied += Set(frames).count
+        progress?.register(owed)
         feed(owed, model: model)
         #if DEBUG
         NSLog("[clipboard] pasted onto %ld frames (%ld through a page), %ld previews owed", frames.count, frames.count - library.count, owed.count)
@@ -383,44 +468,84 @@ final class MacLibraryActions {
 
     /// Previews owed by pastes, not yet handed to the queue, in order.
     private var owedPreviews: [LibraryFrame.ID] = []
+    @ObservationIgnored private var owedCursor = 0
+    @ObservationIgnored private var owedSet: Set<UUID> = []
     private var feeding: Task<Void, Never>?
     /// Owed previews the queue could not take (the original away or unreadable), since the feed began.
     private var feedRefused = 0
 
-    /// The owed previews into the queue, `chunk` at a time with the main thread let go between: preparing
-    /// one develop (its wire, its decode, its stamp) takes about 2.4 ms here (measured 2026-11-05, 500 in
-    /// 1.2 s), so ⌘A ⌘V over 2,000 pictures handed over at once held the window for some 5 s.
+    /// Keep pending intent here and only a small window in the scheduler. Preparation and snapshot
+    /// publication stay bounded even while frame adoption continues; Stop discards the remaining intent.
     private func feed(_ ids: [LibraryFrame.ID], model: AppServices) {
         guard !ids.isEmpty else { return }
-        owedPreviews.removeAll { ids.contains($0) }
+        let replacing = Set(ids)
+        owedPreviews = Array(owedPreviews.dropFirst(owedCursor)).filter { !replacing.contains($0) }
+        owedCursor = 0
         owedPreviews.append(contentsOf: ids)
+        owedSet = Set(owedPreviews)
         guard feeding == nil else { return }
         feedRefused = 0
+        let generation = stops
         feeding = Task { [weak self] in
-            let chunk = 16
-            while let self, !self.owedPreviews.isEmpty {
-                let next = Array(self.owedPreviews.prefix(chunk))
-                self.owedPreviews.removeFirst(next.count)
-                for id in next {
-                    // Opened meanwhile: its page develops it (and cancels the library's, `OpenFrameSession.open`);
-                    // opened and closed meanwhile, its page may have left a picture of this edit already.
-                    guard let f = model.library.frame(id), model.openSession(id) == nil, model.darkroom.needsDevelop(f) else { continue }
-                    model.develop(id)
-                    if model.library.frame(id)?.develop.isBusy != true { self.feedRefused += 1 }
-                }
-                try? await Task.sleep(for: .milliseconds(4))
-            }
             guard let self else { return }
-            self.feeding = nil
-            let refused = self.feedRefused
-            #if DEBUG
-            NSLog("[clipboard] previews fed, %ld could not be developed", refused)
-            #endif
-            if refused > 0 {
-                self.say(Notice(said: refused == 1 ? L("1 could not be developed now: it keeps its earlier preview.")
-                                                   : L("\(refused) could not be developed now: they keep their earlier preview.")),
-                         for: .seconds(8))
+            // Five library previews total (running + four waiting), with completion-driven refill.
+            await withTaskGroup(of: UUID.self) { group in
+                var active = 0
+                while self.owedCursor < self.owedPreviews.count || active > 0 {
+                    while self.owedCursor < self.owedPreviews.count, active < 5,
+                          model.scheduler.libraryPreviewCount < 5 {
+                        let id = self.owedPreviews[self.owedCursor]; self.owedCursor += 1; self.owedSet.remove(id)
+                        guard let f = model.library.frame(id), model.openSession(id) == nil, model.darkroom.needsDevelop(f) else {
+                            self.previewWritten(id, model: model); continue
+                        }
+                        model.develop(id, previewLongEdge: model.darkroom.batchPreviewLongEdge(f))
+                        let job = model.scheduler.latestSnapshot(frameID: id, where: { $0.kind == .importDevelop && $0.tier == .preview })?.id
+                        guard job != nil || model.library.frame(id)?.develop.isBusy == true else {
+                            self.feedRefused += 1; continue
+                        }
+                        active += 1
+                        group.addTask {
+                            await Self.waitForPreview(id, submitted: job, model: model)
+                            return id
+                        }
+                    }
+                    if active > 0, let id = await group.next() {
+                        // A second paste can owe this frame again while its earlier render finishes.
+                        if !self.owedSet.contains(id), !model.darkroom.previewWritePending(frame: id), model.scheduler.snapshot(frameID: id, where: { $0.kind == .importDevelop && $0.tier == .preview }) == nil {
+                            self.previewWritten(id, model: model)
+                        }
+                        active -= 1
+                    }
+                    else if let other = model.scheduler.snapshots.first(where: { $0.job.kind == .importDevelop && $0.job.tier == .preview }) {
+                        _ = await model.scheduler.outcome(of: other.id)
+                    }
+                }
             }
+            self.owedPreviews.removeAll(keepingCapacity: true); self.owedCursor = 0; self.owedSet.removeAll()
+            self.feeding = nil
+            self.finishPasteProgress()
+            let refused = self.feedRefused
+            if refused > 0, self.stops == generation {
+                self.say(Notice(said: refused == 1 ? L("1 could not be developed now: it keeps its earlier preview.")
+                                                   : L("\(refused) could not be developed now: they keep their earlier preview.")), for: .seconds(8))
+            }
+        }
+    }
+
+    private static func waitForPreview(_ id: UUID, submitted: UUID?, model: AppServices) async {
+        if let submitted {
+            _ = await model.scheduler.outcome(of: submitted)
+            _ = await model.darkroom.awaitPreviewWrite(submitted)
+            return
+        }
+        // Photos first brings its original on a serial line. That wait occupies a feed slot too.
+        while !Task.isCancelled, model.library.frame(id)?.develop.isBusy == true {
+            if let job = model.scheduler.latestSnapshot(frameID: id, where: { $0.kind == .importDevelop && $0.tier == .preview }) {
+                _ = await model.scheduler.outcome(of: job.id)
+                _ = await model.darkroom.awaitPreviewWrite(job.id)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(60))
         }
     }
 
@@ -429,8 +554,14 @@ final class MacLibraryActions {
     /// preview they had, marked out of date (`MacPreviewStaleness`).
     func stopPreviews(model: AppServices) {
         stops += 1
-        owedPreviews.removeAll()
+        for task in pasteTasks.values { task.cancel() }
+        MacPerfProbe.shared?.pasteProgressEvent("pasteBatchStopped", batch: pasteProgress)
+        pasteProgress = nil
+        told = Pasted()
+        say(nil, for: nil)
+        owedPreviews.removeAll(); owedCursor = 0; owedSet.removeAll()
         model.stopPreviewDevelops()
+        model.macLibrary.refreshDevelopInfo(changedOnly: true)
         // The notice no longer says they are developing.
         if let n = notice, n.more != nil { say(Notice(said: n.said, more: L("Stopped: their previews keep the earlier picture.")), for: .seconds(8)) }
     }
@@ -488,9 +619,39 @@ final class MacLibraryActions {
         }
     }
 
+    /// A scheduler outcome is only render completion. Count a target after its accepted file
+    /// lands (or is already current), including a page that took the job over from the batch.
+    func previewWritten(_ id: UUID, model: AppServices) {
+        guard let batch = pasteProgress, batch.owes(id), let frame = model.library.frame(id),
+              !model.darkroom.needsDevelop(frame) else { return }
+        batch.complete(id)
+        // The last accepted preview publishes exact sidebar/column state before the card leaves.
+        if batch.isFinished { model.macLibrary.refreshDevelopInfo(changedOnly: true) }
+        finishPasteProgress()
+    }
+
+    private func finishPasteProgress() {
+        guard makingCount == 0, let shown = pasteProgress, shown.isFinished else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            // A feed can end between slices or be taken over by a page. Its lifetime is not
+            // proof that this paste's files are written; recheck the batch at the actual dismissal.
+            guard let self, self.makingCount == 0, self.pasteProgress?.id == shown.id, shown.isFinished else { return }
+            MacPerfProbe.shared?.pasteProgressEvent("pasteBatchFinished", batch: shown)
+            self.pasteProgress = nil
+        }
+    }
+
+    func perfPasteLanded() async { await making?.value }
+    var perfPastePending: Bool { makingCount > 0 || feeding != nil || owedCursor < owedPreviews.count || (pasteProgress?.previewsPending ?? 0) > 0 }
+
     #if DEBUG
-    /// A check waits for the pastes in flight (`--clipboard-check`).
-    func pastesLanded() async { await making?.value; await feeding?.value }
+    /// A check waits for edits and the initial feed window, never the entire background develop.
+    func pastesLanded() async {
+        await making?.value
+        while feeding != nil, owedCursor == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+    func previewIsOwed(_ id: UUID) -> Bool { owedSet.contains(id) }
     #endif
 }
 

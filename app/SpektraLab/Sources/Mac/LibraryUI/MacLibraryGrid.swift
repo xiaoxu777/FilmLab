@@ -17,13 +17,21 @@ import UIKit
 /// What the browser's own bar shows. `.full` is the library's header — sidebar, viewer, loupe, sort,
 /// size, search, the count. `.slim` is the develop page's (the owner, 2026-10-26: the shared bar above
 /// the window holds those controls there): the count and the search alone.
-enum MacBrowserHeader { case full, slim, none }
+enum MacBrowserHeader: Equatable { case full, slim, none }
 
-struct MacLibraryGrid: View {
+struct MacLibraryGrid: View, Equatable {
+    // Actions keep the same page/model owner; row metadata is stable across preview-column refreshes.
+    // Internal observation still updates selection, size and each cell independently of this boundary.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.store === b.store && a.browser === b.browser && a.rowsRevision == b.rowsRevision && a.bar == b.bar &&
+        a.sizeSlider == b.sizeSlider && a.viewer == b.viewer && a.previewToggle == b.previewToggle
+    }
+
     let store: any MacLibraryData
     let browser: MacLibraryBrowser
     /// The rows the store has loaded, in the query's order.
     let rows: [MacImage]
+    let rowsRevision: MacLibraryRowsRevision
     let open: (MacImage) -> Void
     /// The Light Table, with these pictures laid on it (none: as it is).
     let lightTable: ([MacImage]) -> Void
@@ -54,6 +62,8 @@ struct MacLibraryGrid: View {
     @Environment(AppServices.self) private var model
     @FocusState private var searching: Bool
     /// The last click, for a double click: which cell, and when.
+    @State private var geometryCache = MacLibraryGeometryCache()
+    @State private var menuCache = MacLibraryMenuCache()
     @State private var lastClick: (id: MacImage.ID, at: Date)?
     /// A marquee being drawn, in the grid's own space.
     @State private var marquee: MacMarquee?
@@ -61,6 +71,7 @@ struct MacLibraryGrid: View {
     @State private var notMade: String?
 
     var body: some View {
+        let _ = menuCache.rowsChanged(rows, revision: rowsRevision)
         VStack(spacing: 0) {
             switch bar {
             case .full: header
@@ -239,49 +250,51 @@ struct MacLibraryGrid: View {
 
     // MARK: the grid
 
-    @ViewBuilder private var content: some View {
-        if rows.isEmpty {
-            VStack(spacing: MacMetric.pt(8)) {
-                if let working = store.activity.working {
-                    ProgressView().controlSize(.small)
-                    Text(L(shown: working)).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
-                } else if let problem = store.activity.problem {
-                    Text(L("This library cannot be shown")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.text)
-                    Text(L(shown: problem)).font(MacMetric.font(12)).foregroundStyle(Theme.dim)
-                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                } else if store.sources.isEmpty {
-                    // No catalog yet (2026-10-24: the SpektraLab Library is the person's catalogs).
-                    // FilmLab: a folder first. It is read where it is (nothing is copied or moved), so a card's
-                    // or a disk's folder of 3FR files is open in one step; a catalog stays the second way in.
-                    Text(L("Import your first photos")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.text)
-                    Text(L("Put the camera's card in this Mac and choose its folder of photos. Each import becomes a project here, like a roll of film."))
-                        .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
-                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    // FilmLab's import: copied to the photo folder, or opened where it is (`FilmLabImport`).
-                    Button(L("Import Photos…")) {
-                        FilmLabImport.shared.importPhotos(store: store, router: router)
-                    }
-                    .font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.accent).buttonStyle(.plain)
-                    Button(L("New Catalog…")) { Task { notMade = await MacCatalogActions.newCatalog(store) } }
-                        .font(MacMetric.font(12)).foregroundStyle(Theme.dim).buttonStyle(.plain)
-                    if let notMade {
-                        Text(L(shown: notMade)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
-                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    }
-                } else if store.query.isFiltered {
-                    Text(L("No image matches the filters.")).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
-                    Button(L("Clear Filters")) { browser.search = ""; change { $0 = $0.cleared } }
-                        .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.accent).buttonStyle(.plain)
-                } else {
-                    Text(L("No images in this collection.")).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
-                }
-            }
-            .padding(MacMetric.pt(24))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            grid
-        }
+    private var content: some View {
+        // Empty/loading is an overlay: row refreshes never replace the native scroll view.
+        grid.overlay { if rows.isEmpty { emptyContent } }
     }
+
+    @ViewBuilder private var emptyContent: some View {
+        VStack(spacing: MacMetric.pt(8)) {
+            if let working = store.activity.working {
+                ProgressView().controlSize(.small)
+                Text(L(shown: working)).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
+            } else if let problem = store.activity.problem {
+                Text(L("This library cannot be shown")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.text)
+                Text(L(shown: problem)).font(MacMetric.font(12)).foregroundStyle(Theme.dim)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            } else if store.sources.isEmpty {
+                // No catalog yet (2026-10-24: the SpektraLab Library is the person's catalogs).
+                // FilmLab: a folder first. It is read where it is (nothing is copied or moved), so a card's
+                // or a disk's folder of 3FR files is open in one step; a catalog stays the second way in.
+                Text(L("Import your first photos")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.text)
+                Text(L("Put the camera's card in this Mac and choose its folder of photos. Each import becomes a project here, like a roll of film."))
+                    .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                // FilmLab's import: copied to the photo folder, or opened where it is (`FilmLabImport`).
+                Button(L("Import Photos…")) {
+                    FilmLabImport.shared.importPhotos(store: store, router: router)
+                }
+                .font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.accent).buttonStyle(.plain)
+                Button(L("New Catalog…")) { Task { notMade = await MacCatalogActions.newCatalog(store) } }
+                    .font(MacMetric.font(12)).foregroundStyle(Theme.dim).buttonStyle(.plain)
+                if let notMade {
+                    Text(L(shown: notMade)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                }
+            } else if store.query.isFiltered {
+                Text(L("No image matches the filters.")).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
+                Button(L("Clear Filters")) { browser.search = ""; change { $0 = $0.cleared } }
+                    .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.accent).buttonStyle(.plain)
+            } else {
+                Text(L("No images in this collection.")).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
+            }
+        }
+        .padding(MacMetric.pt(24))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
 
     /// The browser's cells (the owner, 2026-10-26: "each image, no matter what its aspect ratio is,
     /// occupies one square space and is always centred in that square, and its size is adjusted using the
@@ -291,18 +304,20 @@ struct MacLibraryGrid: View {
     /// landscape. The arithmetic, not hit-testing, answers the marquee and the empty click.
     private var grid: some View {
         GeometryReader { geo in
-            let aspects = rows.map { MacRowLayout.aspect(of: $0, library: library, model: model) }
-            let layout = MacRowLayout(width: geo.size.width, cell: browser.cell, aspects: aspects)
+            let layout = geometryCache.layout(width: geo.size.width, cell: browser.cell, rows: rows, revision: rowsRevision, library: library, model: model)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: layout.spacing) {
                         ForEach(0..<layout.rowCount, id: \.self) { r in
-                            HStack(alignment: .top, spacing: layout.spacing) {
+                            MacGridRow(cell: CGSize(width: layout.cellWidth, height: layout.cellHeight), spacing: layout.spacing) {
                                 ForEach(layout.indices(ofRow: r), id: \.self) { i in
                                     cell(rows[i], i, layout)
                                 }
                             }
-                            .frame(height: layout.cellHeight, alignment: .top)
+                            // Both sides fixed: the lazy stack sizes a row from these numbers alone and never measures its
+                            // cells' content (badge lines, chips) — it did, for rows above the view too, on every placement
+                            // pass, which stuttered scrolling through a previewed folder of 2,053 (perf5, item 37).
+                            .frame(width: layout.rowWidth, height: layout.cellHeight, alignment: .topLeading)
                             .id(MacRowLayout.RowID(r))
                         }
                     }
@@ -316,15 +331,24 @@ struct MacLibraryGrid: View {
                     }
                     .modifier(MacEmptyClick(layout: layout) { searching = false; browser.selectNone() })
                     .overlay(alignment: .topLeading) { MacMarquee.drawn(marquee) }
+                    .overlay(alignment: .top) { Color.clear.frame(height: 0).id("library.scroll.top") }
                     .padding(.bottom, MacMetric.pt(24))
+                    .background { if MacPerfProbe.enabled { MacPerfGridAnchor() } }
                 }
                 .scrollIndicators(.automatic)
                 .background(Theme.well)
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { rect in
+                    if bar == .slim, previewToggle { FilmLabPhotosArea.shared.set(rect) }
+                }
                 .onChange(of: browser.scrollTarget) { _, id in
                     guard let id else { return }
                     if let i = rows.firstIndex(where: { $0.id == id }) { proxy.scrollTo(MacRowLayout.RowID(i / layout.columns)) }
                     browser.scrollTarget = nil
                 }
+                // Only an actual source/query change resets scrolling; preview refreshes retain it.
+                .onChange(of: store.selectedSourceID) { _, _ in proxy.scrollTo("library.scroll.top", anchor: .top) }
+                .onChange(of: store.selectedCollectionID) { _, _ in proxy.scrollTo("library.scroll.top", anchor: .top) }
+                .onChange(of: store.query) { _, _ in proxy.scrollTo("library.scroll.top", anchor: .top) }
                 .onAppear {
                     browser.columns = layout.columns
                     // FilmLab (2026-11-24): a grid made again (the hidden page under 冲洗 is taken out while the window
@@ -336,20 +360,22 @@ struct MacLibraryGrid: View {
                 .onChange(of: layout.columns) { _, n in browser.columns = n }
             }
         }
+        .onAppear { MacPerfProbe.shared?.gridLifecycle("gridMounted") }
+        .onDisappear { MacPerfProbe.shared?.gridLifecycle("gridUnmounted") }
     }
 
     /// One picture of a row: its square, the picture fitted and centred in it, and the line under it.
     private func cell(_ image: MacImage, _ i: Int, _ layout: MacRowLayout) -> some View {
-        MacBrowserCell(image: image, side: layout.side, picture: layout.pictureSize(i), pad: layout.pad,
-                       line: layout.line, selected: browser.selection.contains(image.id),
+        MacLibraryMeasuredCell(image: image, index: i, layout: layout, selected: browser.selection.contains(image.id),
                        focused: browser.focus == image.id && browser.selection.count > 1,
-                       flagTargets: { FilmLabFlagTargets.of(image, in: rows) })
+                       flagTargets: { FilmLabFlagTargets.of(image, in: FilmLabRollFilterState.shared.apply(store.images, library: library)) })
+            .equatable()
             // A project opening: the photos float in one by one (`FilmLabLibraryEntrance`); at any other time, nothing.
             .filmLabArrive(cell: i)
             // The store pages its rows: the next page when the last one shows.
             .onAppear { if image.id == rows.last?.id, store.hasMore { Task { await store.loadMore() } } }
             .modifier(MacClick { flags in click(image, flags) })
-            .contextMenu { menu(image) }
+            .contextMenu { MacLibraryMenuContents { menu(image) } }
             #if DEBUG
             .modifier(MacCellFrameProbe(id: image.id))
             #endif
@@ -358,7 +384,7 @@ struct MacLibraryGrid: View {
             .accessibilityAddTraits(browser.selection.contains(image.id) ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { open(image) }
             .accessibilityIdentifier("mac.library.cell")
-            .frame(width: layout.cellWidth, alignment: .center)
+            .frame(width: layout.cellWidth, height: layout.cellHeight, alignment: .top)
     }
 
     private func click(_ image: MacImage, _ flags: UIKeyModifierFlags) {
@@ -386,8 +412,8 @@ struct MacLibraryGrid: View {
     /// Export, Favourite and Remove are for all the chosen frames.
     @ViewBuilder private func menu(_ image: MacImage) -> some View {
         let many = browser.selection.contains(image.id) && browser.selection.count > 1
-        let chosen = many ? rows.filter { browser.selection.contains($0.id) } : [image]
-        let frames = chosen.compactMap { $0.develop?.frameID }
+        let context = menuCache.context(image, many: many, browser: browser, library: library, model: model, store: store)
+        let chosen = context.chosen, frames = context.frames
         Button { open(image) } label: { Label(L("Open in Develop"), systemImage: "slider.horizontal.3") }
         Button { lightTable(chosen) } label: { Label(L("Put on Light Table"), systemImage: "rectangle.on.rectangle") }
         // 旗标: 留用 · 不要 · 取消旗标, for the chosen pictures (`FilmLabFlags`).
@@ -398,12 +424,12 @@ struct MacLibraryGrid: View {
         if let makePair {
             // 合成 (PRD-D §3.6): the double exposure and the pair under one name, of the pictures in the order
             // they were picked (`MacLibraryBrowser.picked`).
-            let picked = many ? browser.picked(in: rows) : [image]
+            let picked = context.picked
             Menu {
                 MacCombineItems(chosen: picked, makeDouble: makeDouble, makePair: makePair)
             } label: { Label(L("Combine"), systemImage: "square.2.layers.3d") }
         }
-        if let id = image.develop?.frameID, library.frame(id) != nil {
+        if let id = image.develop?.frameID, library.containsFrame(id) {
             Button { router.present(.info(id)) } label: { Label(L("Info"), systemImage: "info.circle") }
             Divider()
             Button { router.present(.export(frames)) } label: {
@@ -419,12 +445,12 @@ struct MacLibraryGrid: View {
             // Previews of an edit they no longer have, made again (a Stop, or the app quit mid-way). Which
             // of them are owed is asked when it is pressed (`developPreviews`): a menu is built with its cell,
             // on every render, and a stamp per chosen frame there was hundreds per render after ⌘A.
-            if frames.contains(where: { f in library.frame(f).map { !$0.develop.isBusy && model.openSession($0.id) == nil } ?? false }) {
+            if context.canDevelop {
                 Button { MacLibraryActions.shared.developPreviews(of: frames, model: model) } label: {
                     Label(frames.count > 1 ? L("Develop Previews") : L("Develop Preview"), systemImage: "arrow.triangle.2.circlepath")
                 }
             }
-            let favourite = frames.compactMap { library.frame($0) }.allSatisfy(\.isFavourite)
+            let favourite = context.favourite
             Button {
                 for f in frames { library.update(f) { $0.isFavourite = !favourite } }
             } label: {
@@ -438,7 +464,7 @@ struct MacLibraryGrid: View {
         // 新建变体 · 克隆变体, then 删除变体 where the image has more than one (PRD-G §3): on a cell among several chosen,
         // one new variant per chosen image. A pair's or a double's are greyed with the reason (§7.5), not left out.
         Divider()
-        MacVariantItems(chosen: chosen)
+        MacVariantItems(chosen: chosen, availability: context.variants)
         // 从 SpektraLab 中移除 for every picture, edited or not: it goes into its source's 回收站 (an edited
         // one's frame asked about first, `MacLibraryActions.removeFromSpektraLab`). In 回收站, and only
         // there, 放回 and 移到废纸篓 instead. Offered where the page has the library's dialogs.
@@ -452,8 +478,8 @@ struct MacLibraryGrid: View {
                 }
             } else {
                 // Capture One's own pictures with nothing of SpektraLab's: greyed, the reason under it (2026-11-16).
-                let made = Set(frames.filter { library.frame($0) != nil })
-                let refused = MacLibraryActions.removeRefusal(chosen, frames: made, store: store)
+                let made = context.existing
+                let refused = context.removeRefusal
                 Button(role: .destructive) {
                     actions.removeFromSpektraLab(chosen, frames: made, store: store)
                 } label: { Label(L("Remove from SpektraLab"), systemImage: "trash") }
@@ -533,6 +559,7 @@ struct MacBadgeLine: View {
     let image: MacImage
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         // The variant's number where the image has more than one (PRD-G §3: "2 / 3", from `variantNumber` and
@@ -550,14 +577,16 @@ struct MacBadgeLine: View {
     }
 
     private func row(spaced: Bool, compactStars: Bool) -> some View {
-        MacBadgeRow(gap: MacMetric.pt(4)) {
+        let stale = image.develop.flatMap { library.presentationFrame($0.frameID) }
+            .map { MacPreviewStaleness.outOfDate($0, model: model) } ?? false
+        let variant = image.variantCount > 1 ? (spaced ? "\(image.variantNumber) / \(image.variantCount)" : "\(image.variantNumber)/\(image.variantCount)") : ""
+        let stars = compactStars ? (image.rating > 0 ? "★\(image.rating)" : "") : "five separate stars"
+        let keys = ["left|\(stale)|\(variant)", "stars|\(stars)", "right|\(image.colorLabel?.rawValue ?? 0)|\(image.isOffline)"]
+            .map { MacBadgeIntrinsicKey(text: $0, fontSize: 9 / MacMetric.scale, displayScale: displayScale) }
+        return MacBadgeRow(gap: MacMetric.pt(4), intrinsicKeys: keys) {
             HStack(spacing: MacMetric.pt(4)) {
-                if let id = image.develop?.frameID, let frame = library.frame(id) {
-                    // The film is named on the picture's chip (`MacBrowserCell.filmChip`); the dot is gone.
-                    // Its preview is of an edit it no longer has (`MacPreviewStaleness`): Develop Previews.
-                    if MacPreviewStaleness.outOfDate(frame, model: model) {
-                        Image(systemName: "arrow.triangle.2.circlepath").font(MacMetric.font(9)).foregroundStyle(Theme.secondaryText)
-                    }
+                if stale {
+                    Image(systemName: "arrow.triangle.2.circlepath").font(MacMetric.font(9)).foregroundStyle(Theme.secondaryText)
                 }
                 if image.variantCount > 1 {
                     Text(spaced ? "\(image.variantNumber) / \(image.variantCount)" : "\(image.variantNumber)/\(image.variantCount)")
@@ -596,23 +625,79 @@ struct MacBadgeLine: View {
 /// another: the rating in the middle of the line where it clears both sides (as it always was), else in the middle of
 /// the room between them. Its ideal width is the least that holds all three apart, so `ViewThatFits` can tell when a
 /// line does not hold them and take a shorter form.
+/// A grid row: its cells side by side, each offered exactly its fixed square-and-line size, once, and the row as wide
+/// and tall as the arithmetic says. An `HStack` here asked every cell several sizes on each pass (its flexible sharing),
+/// so no cell's measurement stayed cached and each pass re-measured every badge line — on a previewed folder of 2,053
+/// that froze scrolling for a second at a time (perf5, item 37).
+struct MacGridRow: Layout {
+    let cell: CGSize
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let n = CGFloat(subviews.count)
+        return CGSize(width: proposal.width ?? (n * cell.width + max(n - 1, 0) * spacing), height: cell.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let offer = ProposedViewSize(cell)
+        for (i, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX + CGFloat(i) * (cell.width + spacing), y: bounds.minY),
+                          anchor: .topLeading, proposal: offer)
+        }
+    }
+}
+
+struct MacBadgeIntrinsicKey: Hashable, Sendable {
+    var text: String
+    var fontSize: CGFloat
+    var displayScale: CGFloat
+}
+
+/// Layout can rebuild its local cache without remeasuring identical badge text. Keep SwiftUI's
+/// exact intrinsic sizes, including symbol/HStack spacing; the lock protects this bounded dictionary.
+private final class MacBadgeIntrinsicSizes: @unchecked Sendable {
+    static let shared = MacBadgeIntrinsicSizes()
+    private let lock = NSLock()
+    private var sizes: [MacBadgeIntrinsicKey: CGSize] = [:]
+    func size(_ key: MacBadgeIntrinsicKey, measure: () -> CGSize) -> CGSize {
+        lock.lock(); let kept = sizes[key]; lock.unlock()
+        if let kept { return kept }
+        let size = measure() // Never enter SwiftUI layout with the cache lock held.
+        lock.lock()
+        if sizes.count >= 2048 { sizes.removeAll(keepingCapacity: true) }
+        sizes[key] = size
+        lock.unlock()
+        return size
+    }
+}
+
 struct MacBadgeRow: Layout {
     /// The least room between two parts (`MacMetric.pt(4)`, the line's own spacing).
     let gap: CGFloat
+    let intrinsicKeys: [MacBadgeIntrinsicKey]
 
-    private func widths(_ subviews: Subviews) -> [CGFloat] { subviews.map { $0.sizeThatFits(.unspecified).width } }
+    struct Cache { var keys: [MacBadgeIntrinsicKey]; var sizes: [CGSize] }
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(keys: intrinsicKeys, sizes: subviews.enumerated().map { i, subview in
+            guard intrinsicKeys.indices.contains(i) else { return subview.sizeThatFits(.unspecified) }
+            return MacBadgeIntrinsicSizes.shared.size(intrinsicKeys[i]) { subview.sizeThatFits(.unspecified) }
+        })
+    }
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = makeCache(subviews: subviews) }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let w = widths(subviews)
-        let height = subviews.map { $0.sizeThatFits(.unspecified).height }.max() ?? 0
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        if cache.keys != intrinsicKeys { cache = makeCache(subviews: subviews) }
+        let w = cache.sizes.map(\.width)
+        let height = cache.sizes.map(\.height).max() ?? 0
         let middle = w.count > 1 ? w[1] : 0
         let least = w.reduce(0, +) + (middle > 0 ? gap * 2 : gap)
         return CGSize(width: proposal.width ?? least, height: proposal.height ?? height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard subviews.count == 3 else { return }
-        let w = widths(subviews)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        if cache.keys != intrinsicKeys { cache = makeCache(subviews: subviews) }
+        guard subviews.count == 3, cache.sizes.count == 3 else { return }
+        let w = cache.sizes.map(\.width)
         subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
         subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
         let left = bounds.minX + w[0] + (w[0] > 0 ? gap : 0), right = bounds.maxX - w[2] - (w[2] > 0 ? gap : 0)
@@ -822,11 +907,13 @@ struct MacRowLayout: MacGridGeometry {
     let pad: CGFloat
     let line: CGFloat
     /// Each picture's drawn size — its aspect fitted in the square, centred in it.
-    let sizes: [CGSize]
-
-    var count: Int { sizes.count }
+    let count: Int
+    private let aspectAt: @MainActor (Int) -> CGFloat
+    @MainActor var sizes: [CGSize] { (0..<count).map { pictureSize($0) } }
     var cellWidth: CGFloat { side + pad * 2 }
     var cellHeight: CGFloat { side + line + pad * 2 }
+    /// A full row's width: `columns` cells and the spacing between them (the last row is left-aligned in it).
+    var rowWidth: CGFloat { CGFloat(columns) * cellWidth + CGFloat(max(columns - 1, 0)) * spacing }
     var rowCount: Int { (count + columns - 1) / columns }
     var rowTops: [CGFloat] { (0..<rowCount).map { edge + CGFloat($0) * (cellHeight + spacing) } }
     var rowHeights: [CGFloat] { Array(repeating: cellHeight, count: rowCount) }
@@ -834,6 +921,12 @@ struct MacRowLayout: MacGridGeometry {
     /// `cell`: the asked square, Mac points (`MacLibraryBrowser.cell`); `aspects`: width ÷ height.
     @MainActor
     init(width: CGFloat, cell: Double, aspects: [CGFloat]) {
+        self.init(width: width, cell: cell, count: aspects.count, aspectAt: { aspects[$0] })
+    }
+
+    @MainActor
+    init(width: CGFloat, cell: Double, count: Int, aspectAt: @escaping @MainActor (Int) -> CGFloat) {
+        self.count = count; self.aspectAt = aspectAt
         spacing = MacMetric.pt(3)
         pad = MacMetric.pt(4)
         edge = MacMetric.pt(5)
@@ -842,15 +935,14 @@ struct MacRowLayout: MacGridGeometry {
         columns = max(1, Int(((width - edge * 2 + spacing) / (asked + spacing)).rounded(.down)))
         let square = max(((width - edge * 2 + spacing) / CGFloat(columns) - spacing - pad * 2).rounded(.down), 1)
         side = square
-        self.sizes = aspects.map { a -> CGSize in
-            let a = max(a, 0.05)
-            return a >= 1 ? CGSize(width: square, height: (square / a).rounded())
-                          : CGSize(width: (square * a).rounded(), height: square)
-        }
     }
 
     func indices(ofRow r: Int) -> [Int] { Array((r * columns)..<min((r + 1) * columns, count)) }
-    func pictureSize(_ i: Int) -> CGSize { sizes[i] }
+    @MainActor func pictureSize(_ i: Int) -> CGSize {
+        let a = max(aspectAt(i), 0.05)
+        return a >= 1 ? CGSize(width: side, height: (side / a).rounded())
+                      : CGSize(width: (side * a).rounded(), height: side)
+    }
 
     /// The cell's frame — its square, the line under it, `pad` round both — in the grid's space.
     func hug(_ i: Int) -> CGRect {
@@ -861,8 +953,8 @@ struct MacRowLayout: MacGridGeometry {
     }
 
     /// The picture alone: its size, centred in the square both ways.
-    func picture(_ i: Int) -> CGRect {
-        let f = hug(i), s = sizes[i]
+    @MainActor func picture(_ i: Int) -> CGRect {
+        let f = hug(i), s = pictureSize(i)
         return CGRect(x: f.minX + pad + (side - s.width) / 2, y: f.minY + pad + (side - s.height) / 2,
                       width: s.width, height: s.height)
     }
@@ -902,7 +994,7 @@ struct MacRowLayout: MacGridGeometry {
         if let id = image.develop?.frameID, let kept = library.frame(id) {
             return MacShownFrame.aspect(MacShownFrame.of(kept, model: model))
         }
-        if let seen = MacThumbAspects.shared.seen[image.url] { return seen }
+        if let seen = MacThumbAspects.shared.aspect(image.url) { return seen }
         if let p = image.pixelSize, p.width > 0, p.height > 0 { return CGFloat(p.aspect) }
         return 1.5
     }
@@ -915,11 +1007,18 @@ struct MacRowLayout: MacGridGeometry {
 final class MacThumbAspects {
     static let shared = MacThumbAspects()
     private(set) var seen: [URL: CGFloat] = [:]
+    @MainActor @Observable fileprivate final class Cell { var value: CGFloat? }
+    @ObservationIgnored fileprivate var cells: [URL: Cell] = [:]
+    func aspect(_ url: URL) -> CGFloat? {
+        if let cell = cells[url] { return cell.value }
+        let cell = Cell(); cell.value = seen[url]; cells[url] = cell; return cell.value
+    }
     func learn(_ url: URL, _ size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         let a = size.width / size.height
         if let old = seen[url], abs(old - a) < 0.01 { return }
         seen[url] = a
+        if let cell = cells[url] { cell.value = a }
     }
 }
 
@@ -985,7 +1084,7 @@ struct MacBrowserCell: View {
 
     /// The film's short name, where the picture was developed with one and the cell has room for it.
     @ViewBuilder private var filmChip: some View {
-        if picture.width >= MacMetric.pt(90), let id = image.develop?.frameID, let frame = library.frame(id),
+        if picture.width >= MacMetric.pt(90), let id = image.develop?.frameID, let frame = library.presentationFrame(id),
            frame.edit.appliesFilm, let stock = StockCatalog.shared.stock(frame.edit.params.filmStock) {
             Text(stock.shortName)
                 .font(MacMetric.font(9, .medium)).foregroundStyle(Color.white.opacity(0.92)).lineLimit(1)
@@ -996,14 +1095,76 @@ struct MacBrowserCell: View {
         }
     }
 
-    @ViewBuilder private var shown: some View {
-        if let id = image.develop?.frameID, let kept = library.frame(id) {
-            let frame = MacShownFrame.of(kept, model: model)
-            FrameView(frame: frame, pointSize: max(picture.width, picture.height), contentMode: .fit)
-                .overlay { MacDevelopVeil(frame: frame, ring: MacMetric.pt(18)) }
-        } else {
-            MacFileThumb(url: image.url, box: picture, fades: true)
+    private var shown: some View {
+        let frame = image.develop.flatMap { library.presentationFrame($0.frameID) }.map { MacShownFrame.of($0, model: model) }
+        return MacStableLibraryPicture(image: image, frame: frame, box: picture)
+            .id(image.id)
+            .overlay { if let id = image.develop?.frameID { MacLibraryPreviewVeil(frameID: id) } }
+    }
+
+}
+
+/// Progress is this overlay's dependency, not the picture, its badge line or the lazy row builder's.
+private struct MacLibraryPreviewVeil: View {
+    let frameID: UUID
+    @Environment(FrameCatalog.self) private var library
+    @Environment(AppServices.self) private var model
+    var body: some View {
+        if let frame = library.frame(frameID) {
+            MacDevelopVeil(frame: MacShownFrame.of(frame, model: model), ring: MacMetric.pt(18))
         }
+    }
+}
+
+/// Keep the camera thumbnail mounted through frame adoption, and the previous developed picture
+/// through a paste. Only replace it after the new thumbnail has decoded off-main into the cache.
+struct MacStableLibraryPicture: View {
+    private struct DisplayKey: Equatable {
+        var row: MacImage.ID
+        var picture: PictureRef?
+        var pixels: Int?
+        var plainStrip: Bool
+        var edit: FrameEdit?
+    }
+    let image: MacImage
+    let frame: LibraryFrame?
+    let box: CGSize
+    var plainStrip = false
+    @Environment(AppServices.self) private var model
+    @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var shown: LibraryFrame?
+    @State private var usesCamera: Bool
+    init(image: MacImage, frame: LibraryFrame?, box: CGSize, plainStrip: Bool = false) {
+        self.image = image; self.frame = frame; self.box = box; self.plainStrip = plainStrip
+        let hasFramePicture = frame?.shownDevelop != nil || frame?.isDemo == true || frame?.isComposite == true
+        _shown = State(initialValue: hasFramePicture ? frame : nil)
+        _usesCamera = State(initialValue: !hasFramePicture)
+    }
+    var body: some View {
+        let clean = frame.flatMap { plainStrip ? Layer2Copies.shared.stripThumbnail($0, model: model) : nil }
+        let ref = clean?.picture ?? frame.flatMap { Layer2Copies.shared.served($0) ?? $0.shownDevelop?.picture }
+        let px = PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale)
+        ZStack {
+            // Already-developed cells never pay for a second RAW/file thumbnail while scrolling.
+            if usesCamera { MacFileThumb(url: image.url, box: box, fades: true) }
+            if let shown {
+                if plainStrip, let source = Layer2Copies.shared.stripThumbnail(shown, model: model) {
+                    FrameThumbnail(source: source, pointSize: max(box.width, box.height))
+                } else {
+                    FrameView(frame: shown, pointSize: max(box.width, box.height), contentMode: .fit)
+                }
+            }
+        }
+        .frame(width: box.width, height: box.height)
+        // Display-only edits (notably printCrop) must refresh the held frame even with the same pixels.
+        .task(id: DisplayKey(row: image.id, picture: ref, pixels: px, plainStrip: plainStrip, edit: frame?.edit)) {
+            guard let frame, frame.shownDevelop != nil, let ref, let px else { return }
+            if shown?.developed?.picture == frame.developed?.picture, shown?.edit == frame.edit { return }
+            guard await PictureLoading.picture(ref, maxPixel: px) != nil, !Task.isCancelled else { return }
+            withAnimation(reduce ? nil : .easeOut(duration: 0.16)) { shown = frame; usesCamera = false }
+        }
+        .onChange(of: image.id) { _, _ in shown = frame?.shownDevelop == nil ? nil : frame; usesCamera = shown == nil }
     }
 }
 
@@ -1131,5 +1292,125 @@ struct MacClickRecognizer: UIGestureRecognizerRepresentable {
     func makeUIGestureRecognizer(context: Context) -> UITapGestureRecognizer { UITapGestureRecognizer() }
     func handleUIGestureRecognizerAction(_ recognizer: UITapGestureRecognizer, context: Context) {
         if recognizer.state == .ended { action(recognizer.modifierFlags) }
+    }
+}
+
+
+/// Geometry depends on width, cell size and row identity, not anyone's render progress. Aspect reads
+/// are deferred into a mounted cell (or a hit test), so the parent never subscribes to all frame cells.
+@MainActor private final class MacLibraryGeometryCache {
+    private var rows: [MacImage] = []
+    private var width: CGFloat = -1, cell: Double = -1
+    private var cached: MacRowLayout?
+    private var rowsRevision: MacLibraryRowsRevision?
+    private var aspects: [MacImage.ID: (LibraryFrame?, CGFloat?, CGFloat)] = [:]
+    func layout(width: CGFloat, cell: Double, rows: [MacImage], revision: MacLibraryRowsRevision, library: FrameCatalog, model: AppServices) -> MacRowLayout {
+        let identitiesChanged = rowsRevision?.identities != revision.identities || rowsRevision?.filter != revision.filter
+        if rowsRevision != revision { self.rows = rows; rowsRevision = revision }
+        if identitiesChanged { aspects.removeAll(keepingCapacity: true) }
+        if cached == nil || self.width != width || self.cell != cell || identitiesChanged {
+            self.width = width; self.cell = cell
+            cached = MacRowLayout(width: width, cell: cell, count: rows.count) { [weak self] i in
+                guard let self, self.rows.indices.contains(i) else { return 1.5 }
+                let image = self.rows[i]
+                var frame = image.develop.flatMap { library.presentationFrame($0.frameID) }.map { MacShownFrame.of($0, model: model) }
+                frame?.develop = .developed // A changing progress fraction never changes a picture's shape.
+                let fileAspect = frame == nil ? MacThumbAspects.shared.aspect(image.url) : nil
+                if let kept = self.aspects[image.id], kept.0 == frame, kept.1 == fileAspect { return kept.2 }
+                let a = frame.map { MacShownFrame.aspect($0) } ?? fileAspect ?? image.pixelSize.map { CGFloat($0.aspect) } ?? 1.5
+                self.aspects[image.id] = (frame, fileAspect, a)
+                return a
+            }
+        }
+        return cached!
+    }
+}
+
+private struct MacLibraryMeasuredCell: View, Equatable {
+    let image: MacImage
+    let index: Int
+    let layout: MacRowLayout
+    let selected: Bool
+    let focused: Bool
+    let flagTargets: () -> [MacImage]
+    // Store column refreshes can replace `rows`; unchanged cells keep their bodies and own observations.
+    // The flag action reads the live store, so omitting its closure from equality cannot retain old rows.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.image == b.image && a.index == b.index && a.selected == b.selected && a.focused == b.focused &&
+        a.layout.side == b.layout.side && a.layout.pad == b.layout.pad && a.layout.line == b.layout.line
+    }
+    var body: some View {
+        MacBrowserCell(image: image, side: layout.side, picture: layout.pictureSize(index), pad: layout.pad,
+                       line: layout.line, selected: selected, focused: focused, flagTargets: flagTargets)
+    }
+}
+
+private struct MacLibraryMenuContents<Content: View>: View {
+    let content: () -> Content
+    var body: some View { content() }
+}
+
+/// SwiftUI can build context menus during cell evaluation. Selection-sized work belongs here once,
+/// including eligibility checks; copying the resulting arrays into each menu is copy-on-write.
+@MainActor private final class MacLibraryMenuCache {
+    struct Context {
+        var chosen: [MacImage], picked: [MacImage]
+        var frames: [UUID], existing: Set<UUID>
+        var canDevelop: Bool, favourite: Bool
+        var removeRefusal: String?
+        var variants: MacVariantItems.Availability
+    }
+    private struct Key: Equatable {
+        var rows: Int, selection: Int, structure: Int
+        var language: AppLanguage
+        var sources: [MacSource]
+        var batch: UUID, exporting: Bool
+        var open: UUID?
+    }
+    private var rows: [MacImage] = []
+    private var rowsRevision = 0, selectedRowsRevision = -1, selectedRevision = -1, orderedRevision = -1
+    private var rowStamp: MacLibraryRowsRevision?
+    private var orderedIDs: [MacImage.ID] = []
+    private var selected: [MacImage] = [], picked: [MacImage] = []
+    private var selectedFrames: [UUID] = []
+    private var key: Key?
+    private var entries: [MacImage.ID?: Context] = [:]
+    func rowsChanged(_ rows: [MacImage], revision: MacLibraryRowsRevision) {
+        guard rowStamp != revision else { return }
+        if rowStamp?.identities != revision.identities || rowStamp?.filter != revision.filter { orderedRevision = -1 }
+        rowStamp = revision; self.rows = rows; rowsRevision &+= 1
+    }
+    func context(_ image: MacImage, many: Bool, browser: MacLibraryBrowser, library: FrameCatalog,
+                 model: AppServices, store: any MacLibraryData) -> Context {
+        if many, selectedRowsRevision != rowsRevision || selectedRevision != browser.selectionRevision {
+            selected = rows.filter { browser.selection.contains($0.id) }
+            selectedFrames = selected.compactMap { $0.develop?.frameID }
+            if orderedRevision != browser.selectionRevision {
+                orderedIDs = browser.picked(in: rows).map(\.id)
+                orderedRevision = browser.selectionRevision
+            }
+            let byID = Dictionary(selected.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            picked = orderedIDs.compactMap { byID[$0] }
+            selectedRowsRevision = rowsRevision; selectedRevision = browser.selectionRevision
+        }
+        let now = Key(rows: rowsRevision, selection: browser.selectionRevision, structure: library.structureRevision,
+                      language: Language.shared.current, sources: store.sources,
+                      batch: model.exporter.batchIdentity, exporting: model.exporter.isExporting,
+                      open: MacShellBar.shared.develop?.frameID)
+        if now != key { entries.removeAll(keepingCapacity: true); key = now }
+        let id: MacImage.ID? = many ? nil : image.id
+        let chosen = many ? selected : [image]
+        let frames = many ? selectedFrames : image.develop.map { [$0.frameID] } ?? []
+        // Short-circuit on narrow availability flags: a pixel landing/progress fraction is not menu news.
+        let canDevelop = frames.contains { library.containsFrame($0) && !library.isBusyFrame($0) && model.openSession($0) == nil }
+        let favourite = frames.allSatisfy { !library.containsFrame($0) || library.isFavouriteFrame($0) }
+        if let cached = entries[id], cached.canDevelop == canDevelop, cached.favourite == favourite { return cached }
+        let existing = Set(frames.filter { library.containsFrame($0) })
+        let ready = Context(chosen: chosen, picked: many ? picked : [image], frames: frames, existing: existing,
+                            canDevelop: canDevelop, favourite: favourite,
+                            removeRefusal: MacLibraryActions.removeRefusal(chosen, frames: existing, store: store),
+                            variants: MacVariantItems.Availability.read(chosen, model: model))
+        entries[id] = ready
+        return ready
     }
 }

@@ -4,7 +4,8 @@
 //
 //  1. **Extended Dynamic Range (EDR)**, the 1.x print switch restored (`FilmParams.extendedDynamicRange`, on the
 //     wire as `effectiveExtendedDynamicRange`; 1.x 57bf22c6's checked item in the Paper pill). It changes the
-//     **print**: the paper's range past its white is kept while a print profile renders. It stands down, with
+//     **print**: the paper's calibrated luminance curve deepens shadows and brightens highlights within SDR,
+//     preserving the middle exactly. It is visible on any screen. It stands down, with
 //     its reason under it, where nothing is printed: a scanned film (No Print Profile) and a Digital
 //     Intermediate, as in 1.x. **Not the screen's EDR** (the canvas past SDR white): that is item 2's, and the
 //     two are kept apart here, in the model and in the strings.
@@ -61,12 +62,18 @@ struct HighDynamicRangeGroup: View {
     var body: some View {
         VStack(spacing: 0) {
             title
-            if !prefs.hdrCollapsed {
-                toggleRow(L("Extended Dynamic Range (EDR)"), note: edrReason ?? L("The print keeps its range past paper white"),
+            FilmLabFoldBody(open: !prefs.hdrCollapsed) {
+                toggleRow(L("Extended Dynamic Range (EDR)"),
+                          note: edrReason ?? L("Brighter highlights, deeper shadows; midtones unchanged"),
                           isOn: Binding(get: { params.extendedDynamicRange },
                                         set: { on in session.switchEDR(on) }),
-                          id: "v5.develop.edr")
-                    .rowEnabled(edrReason == nil)
+                          id: "v5.develop.edr", enabled: edrReason == nil) {
+                    FilmLabHelpButton(id: "edr", title: L("Extended Dynamic Range (EDR)"),
+                                      text: L("When on, highlights are brighter, shadows are deeper and midtones stay unchanged. Cannot be used with HDR."),
+                                      note: L("Unavailable with film emulation off, scanned film or a Digital Intermediate.")) {
+                        FilmLabEDRDemo()
+                    }
+                }
                 // EDR 应用多少 (API-SPEC §26; the owner, 2026-11-25): 0 % is the print without EDR, 100 % today's EDR.
                 ValueSlider(title: L("EDR Amount"), value: session.binding(\.params.edrAmount),
                             range: 0...1, rest: 1,
@@ -92,6 +99,7 @@ struct HighDynamicRangeGroup: View {
                     .rowEnabled(hdrEnabled && edit.hdr)
             }
         }
+        .filmLabAdjustmentCard(nested: true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("v5.develop.hdr-group")
     }
@@ -105,24 +113,32 @@ struct HighDynamicRangeGroup: View {
 
     /// The group's own fold: Decode's folding header, a step in, as 放大机's.
     private var title: some View {
-        ColumnSectionHeader(title: L("High Dynamic Range"), folded: prefs.hdrCollapsed, id: "hdr",
-                            rule: false, indent: Self.indent, value: ClipboardGroup.hdr.summary(of: edit),
+        FilmLabSectionHeader(title: L("High Dynamic Range"), folded: prefs.hdrCollapsed, id: "hdr",
+                            rule: false, value: ClipboardGroup.hdr.summary(of: edit),
                             toggleFold: { prefs.hdrCollapsed.toggle() })
     }
 
     /// A switch row as Apply Film Emulation's, with a line under its name that wraps (never "…").
-    private func toggleRow(_ name: String, note: String?, isOn: Binding<Bool>, id: String) -> some View {
+    private func toggleRow<TitleAccessory: View>(_ name: String, note: String?, isOn: Binding<Bool>, id: String,
+                                                enabled: Bool = true,
+                                                @ViewBuilder titleAccessory: () -> TitleAccessory = { EmptyView() }) -> some View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 2) {
+                    Text(name).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .rowEnabled(enabled)
+                    titleAccessory()
+                }
                 if let note {
                     Text(note).font(Theme.Font.ui(10.5)).foregroundStyle(Theme.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
+                        .rowEnabled(enabled)
                 }
             }
             Spacer(minLength: 8)
             SpkToggle(isOn: isOn, size: .compact)
+                .rowEnabled(enabled)
                 .accessibilityLabel(name)
                 .accessibilityIdentifier(id)
         }

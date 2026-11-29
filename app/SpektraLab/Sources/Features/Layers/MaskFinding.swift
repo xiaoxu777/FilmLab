@@ -55,7 +55,12 @@ final class MaskFinding {
     /// The menu's squares of each person, from the photograph (key: the person's number).
     private(set) var thumbnails: [Int: UIImage] = [:]
     /// The row under the pointer in 人's menu: 0 全部人物, n 人物 n; the picture shows it in the overlay.
-    var hovered: Int?
+    private var pointerRow: Int?
+    private var checkHeldRow: Int?
+    var hovered: Int? {
+        get { checkHeldRow ?? pointerRow }
+        set { pointerRow = newValue }
+    }
     /// Layers whose found parts have no whole file, by layer (`FoundMaskKeeping.missing`): their rows are marked and
     /// their page says so.
     private(set) var missing: [UUID: Set<String>] = [:]
@@ -65,6 +70,32 @@ final class MaskFinding {
     /// The finder: Vision; `UnavailableDetector` for a check (`useFinder`).
     @ObservationIgnored private(set) var finder = SubjectFinder()
     @ObservationIgnored private var missingTask: Task<Void, Never>?
+    @ObservationIgnored private var checkFindTask: Task<Void, Never>?
+    @ObservationIgnored private var checkAsked: Set<UUID> = []
+
+    /// Check-only launch arguments are available in Release too. No settings or library choices are changed.
+    private static func checkValue(_ name: String) -> String? {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    private func findForCheck(_ session: OpenFrameSession) {
+        guard !checkAsked.contains(session.frameID),
+              let delay = Self.checkValue("--filmlab-find-people").flatMap(Double.init), delay.isFinite, delay >= 0 else { return }
+        let id = session.frameID
+        checkAsked.insert(id)
+        checkFindTask = Task {
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, self.frame == id, session.frameID == id else { return }
+            self.openPeople(session)
+        }
+    }
+    private func showForCheck() {
+        guard let n = Self.checkValue("--filmlab-people-show").flatMap(Int.init), n >= 0 else { return }
+        guard peopleParts[n] != nil else { NSLog("[masks] people: requested row %d is absent", n); return }
+        // The pointer/menu may send nil on exit. A held check row remains the preview until the page changes.
+        checkHeldRow = n
+    }
 
     /// A check's stand-in (`--masks-check`: the unavailable path).
     func useFinder(_ f: SubjectFinder) {
@@ -91,12 +122,14 @@ final class MaskFinding {
             guard self.frame == id else { return }
             self.missing = missing
         }
+        findForCheck(session)
     }
 
     /// 镜头校正 switched (or the decode's geometry otherwise): a find under way is dropped, the memo goes, the people's
     /// menu looks again.
     func refocus(_ session: OpenFrameSession) {
         guard let source = session.findSource, source.frame == frame else { return }
+        checkHeldRow = nil
         people = nil; peopleParts = [:]; thumbnails = [:]; hovered = nil
         let finder = finder
         Task { await finder.focus(source.tag) }
@@ -121,6 +154,7 @@ final class MaskFinding {
     }
 
     private func reset() {
+        checkFindTask?.cancel(); checkFindTask = nil; checkHeldRow = nil
         finding = nil; peopleOpen = false; people = nil; peopleParts = [:]; thumbnails = [:]; hovered = nil; missing = [:]
     }
 
@@ -167,7 +201,7 @@ final class MaskFinding {
 
     /// 人: the first click looks, then opens the menu; later clicks open it at once (the finder's memo, and this).
     func openPeople(_ session: OpenFrameSession, opensMenu: Bool = true) {
-        if people != nil { if opensMenu { peopleOpen = true }; return }
+        if people != nil { if opensMenu { peopleOpen = true }; showForCheck(); return }
         guard takes(.people), let source = session.findSource else {
             if session.findSource == nil { session.maskNote = L("The photograph’s original is not here to find in.") }
             return
@@ -177,15 +211,28 @@ final class MaskFinding {
         Task {
             defer { if self.finding == .people { self.finding = nil } }
             do {
+                let began = Date()
                 let found = try await finder.people(source)
+                let milliseconds = Date().timeIntervalSince(began) * 1000
+                let proxyUsed = await finder.renditionProxyUsed
                 var parts: [Int: MaskPart] = [:]
                 if let all = found.all { parts[0] = try await finder.part(all) }
                 for p in found.people { parts[p.number] = try await finder.part(p.found) }
-                guard self.frame == source.frame else { return }
+                guard self.frame == source.frame, session.findSource?.tag == source.tag else { return }
                 self.people = found
                 self.peopleParts = parts
                 if opensMenu { self.peopleOpen = true }
                 self.makeThumbnails(found, source: source)
+                self.showForCheck()
+                if Self.checkValue("--filmlab-find-people") != nil || Self.checkValue("--filmlab-people-show") != nil {
+                    func box(_ r: MaskRect?) -> String {
+                        guard let r else { return "nil" }
+                        return String(format: "(%.4f,%.4f,%.4f,%.4f)", r.x,r.y,r.width,r.height)
+                    }
+                    let boxes = found.people.map { "\($0.number):" + box($0.found.box) }.joined(separator: ";")
+                    NSLog("[masks] people: frame=%@ proxy=%@ rows=%d allBox=%@ ms=%.1f boxes=%@",
+                          source.frame.uuidString, proxyUsed ? "used" : "none", found.count, box(found.all?.box), milliseconds, boxes)
+                }
             } catch {
                 self.failed(error, request: .people, session: session)
             }
@@ -307,11 +354,32 @@ final class MaskFinding {
             for (n, r) in squares {
                 let rect = CGRect(x: r.x * Double(image.width), y: r.y * Double(image.height),
                                   width: r.width * Double(image.width), height: r.height * Double(image.height)).integral
-                if let cut = image.cropping(to: rect) { out[n] = UIImage(cgImage: cut) }
+                if let cut = image.cropping(to: rect) { out[n] = UIImage(cgImage: Self.menuThumbnail(cut)) }
             }
             let made = out
             await MainActor.run { if self.frame == source.frame { self.thumbnails = made } }
         }
+    }
+
+    /// Display only: evaluate and lift at 3x the menu's 28 pt. Bright crops keep their original pixels/profile.
+    nonisolated private static func menuThumbnail(_ image: CGImage) -> CGImage {
+        let side = 84
+        guard let c = CGContext(data:nil,width:side,height:side,bitsPerComponent:8,bytesPerRow:side*4,
+                                space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = c.data else { return image }
+        c.interpolationQuality = .high
+        c.draw(image,in:CGRect(x:0,y:0,width:side,height:side))
+        let bytes = data.assumingMemoryBound(to:UInt8.self)
+        let mean = (0..<(side*side)).reduce(0.0) { sum,i in
+            sum + 0.2126*Double(bytes[i*4]) + 0.7152*Double(bytes[i*4+1]) + 0.0722*Double(bytes[i*4+2])
+        }/Double(side*side)
+        guard mean < 61 else { return image }
+        let gamma = 0.70 + 0.30*mean/61 // Fade to no lift at the threshold; at most 2x each encoded channel.
+        for i in 0..<(side*side) { for channel in 0..<3 {
+            let j = i*4+channel, v = Double(bytes[j])
+            bytes[j] = UInt8(min(Double(bytes[i*4+3]),v*2,pow(v/255,gamma)*255).rounded())
+        }}
+        return c.makeImage() ?? image
     }
 
     // MARK: the overlay of a row under the pointer

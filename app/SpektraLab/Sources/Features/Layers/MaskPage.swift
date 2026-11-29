@@ -34,13 +34,14 @@ struct MaskPage: View {
     private var state: MaskPageState { .shared }
 
     var body: some View {
+        ScrollViewReader { reader in
         ScrollView(.vertical) {
             VStack(spacing: 0) {
                 stageRow
                 FoldRule()
-                maskSection
+                maskSection.filmLabAdjustmentCard()
                 FoldRule()
-                adjustSection
+                adjustSection.filmLabAdjustmentCard()
                 FoldRule()
                 foot
                 FoldRule()
@@ -50,6 +51,8 @@ struct MaskPage: View {
         }
         .scrollIndicators(.hidden)
         .accessibilityIdentifier("layers.page")
+        .task { await FilmLabSectionChecks.focus(in: reader) }
+        }
     }
 
     // MARK: 作用于
@@ -108,8 +111,8 @@ struct MaskPage: View {
 
     private var maskSection: some View {
         VStack(spacing: 0) {
-            FoldHeader(open: state.maskOpen, toggle: { withAnimation(.easeOut(duration: 0.18)) { state.maskOpen.toggle() } }) {
-                FoldTitle(L("Mask"), open: state.maskOpen)
+            FilmLabAdjustmentHeader(open: state.maskOpen, symbol: "circle.lefthalf.filled", toggle: { state.maskOpen.toggle() }) {
+                FilmLabSectionTitle(L("Mask"), open: state.maskOpen)
             } accessory: {
                 if !state.maskOpen, !layer.parts.isEmpty {
                     Text(MaskRules.summary(layer)).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.dim).lineLimit(1)
@@ -128,7 +131,9 @@ struct MaskPage: View {
                 .accessibilityIdentifier("mask.overlay")
             }
             .accessibilityIdentifier("layers.page.mask")
-            if state.maskOpen {
+            .id("filmlab.section.mask.mask")
+            .modifier(FilmLabSectionCheck(id: "mask.mask", open: state.maskOpen, toggle: { state.maskOpen.toggle() }))
+            FilmLabFoldBody(open: state.maskOpen) {
                 VStack(spacing: 0) {
                     markNotice
                     if layer.parts.isEmpty {
@@ -286,8 +291,8 @@ struct MaskPage: View {
 
     private var adjustSection: some View {
         VStack(spacing: 0) {
-            FoldHeader(open: state.adjustOpen, toggle: { withAnimation(.easeOut(duration: 0.18)) { state.adjustOpen.toggle() } }) {
-                FoldTitle(L("Adjust"), open: state.adjustOpen)
+            FilmLabAdjustmentHeader(open: state.adjustOpen, symbol: "slider.horizontal.3", toggle: { state.adjustOpen.toggle() }) {
+                FilmLabSectionTitle(L("Adjust"), open: state.adjustOpen)
             } accessory: {
                 let zero = layer.stage == .scene ? (layer.scene?.isZero ?? true) : (layer.finished?.isZero ?? true)
                 Button { session.resetLayerAdjustments(layer.id) } label: {
@@ -302,7 +307,9 @@ struct MaskPage: View {
                 .accessibilityIdentifier("layers.page.adjust.reset")
             }
             .accessibilityIdentifier("layers.page.adjust")
-            if state.adjustOpen {
+            .id("filmlab.section.mask.adjust")
+            .modifier(FilmLabSectionCheck(id: "mask.adjust", open: state.adjustOpen, toggle: { state.adjustOpen.toggle() }))
+            FilmLabFoldBody(open: state.adjustOpen) {
                 if layer.stage == .finished { finishedTools } else { sceneSliders }
             }
         }
@@ -333,8 +340,8 @@ struct MaskPage: View {
         return VStack(spacing: 0) {
             ForEach(tools) { t in
                 let open = layout.isOpen(t)
-                FoldRule()
-                FoldHeader(open: open, symbol: t.symbol, toggle: { withAnimation(.easeOut(duration: 0.18)) { layout.toggle(t) } }) {
+                VStack(spacing: 0) {
+                FilmLabAdjustmentHeader(open: open, symbol: t.symbol, toggle: { layout.toggle(t) }) {
                     if t == .tone, open {
                         Menu {
                             Picker(L("Tone"), selection: Binding(get: { state.tone }, set: { state.tone = $0 })) {
@@ -349,17 +356,21 @@ struct MaskPage: View {
                         }
                         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                     } else {
-                        FoldTitle(t.title, open: open)
+                        FilmLabSectionTitle(t.title, open: open)
                     }
                     if !isAtRest(t) { Circle().fill(Theme.accent).frame(width: 5, height: 5).accessibilityHidden(true) }
                 }
                 .accessibilityIdentifier("layers.page.finished.\(t.rawValue)")
-                if open {
+                .id("filmlab.section.mask." + t.rawValue)
+                .modifier(FilmLabSectionCheck(id: "mask." + t.rawValue, open: open, toggle: { layout.toggle(t) }))
+                FilmLabFoldBody(open: open) {
                     VStack(spacing: 2) {
                         ForEach(t == .tone ? state.tone.controls : t.controls) { control in finishedSlider(control, tool: t) }
                     }
                     .padding(.horizontal, 16).padding(.bottom, 10)
                 }
+                }
+                .filmLabAdjustmentCard(nested: true)
             }
         }
         .onDisappear { session.endedLayer() }

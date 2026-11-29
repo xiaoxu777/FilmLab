@@ -99,6 +99,11 @@ struct ExportModeSection: View {
 
     private var ui: FilmLabExportUI { .shared }
 
+    private var checkingFolder: Bool {
+        CommandLine.arguments.contains("--filmlab-export-newfolder")
+            || FilmLabCheckArgs.value("--filmlab-export-newfolder-make") != nil
+    }
+
     /// The sizes offered here: the original's own, two pixel counts and three long edges; a custom size a recipe
     /// already has stays in the list.
     private func sizes(_ current: ExportRecipe.Size) -> [ExportRecipe.Size] {
@@ -189,38 +194,21 @@ struct ExportModeSection: View {
                 VStack(alignment: .leading, spacing: 8) {
                     SegmentedSwitch(options: ExportRecipe.Destination.allCases, selection: recipe.destination,
                                     title: \.shownTitle, height: 28, track: Theme.card)
-                    if r.destination == .files { folderField }
+                    // A folder check stays visible even if the kept recipe happens to be Share.
+                    if r.destination == .files || checkingFolder { folderField }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
             }
         }
-    }
-
-    /// 存到: the folder in a well-coloured field, 更改 beside it.
-    private var folderField: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "folder").font(Theme.Font.ui(12)).foregroundStyle(Theme.dim)
-                Text(ui.folder.map { MacExportFolder.place($0) } ?? L("No folder yet"))
-                    .font(Theme.Font.ui(12)).foregroundStyle(ui.folder == nil ? Theme.dim : Theme.text)
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 28)
-            .background(Theme.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.rule, lineWidth: 1))
-            Button { ui.startsAfterPicking = false; ui.picking = true } label: {
-                Text(ui.folder == nil ? L("Choose…") : L("Change…")).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.text)
-                    .padding(.horizontal, 10).frame(height: 28)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("filmlab.export.folder")
+        .onAppear {
+            if checkingFolder { saveFolded = false }
         }
     }
+
+    /// The inline editor owns only the folder UI; the footer keeps the existing system picker.
+    private var folderField: some View { FilmLabExportFolderField() }
+
 }
 
 /// The 导出 column's foot, pinned under its scroll (the owner: "导出按钮应该在最下面"): what will be made and where, how many,
@@ -235,7 +223,7 @@ struct FilmLabExportFooter: View {
 
     private var ui: FilmLabExportUI { .shared }
     private var run: MacExportRun { .shared }
-    private var busy: Bool { run.isRunning || exporter.isExporting || FilmLabExportShow.shared.running }
+    private var busy: Bool { run.isRunning || exporter.isExporting || (FilmLabExportShow.shared.hasRun && !FilmLabExportShow.shared.ready) }
 
     var body: some View {
         @Bindable var ui = ui
@@ -280,9 +268,10 @@ struct FilmLabExportFooter: View {
         .fileImporter(isPresented: $ui.picking, allowedContentTypes: [.folder]) { result in
             let begins = ui.startsAfterPicking
             ui.startsAfterPicking = false
-            guard case .success(let url) = result else { return }
+            guard case .success(let url) = result else { FilmLabExportFolderEditor.shared.pickerCancelled(); return }
             ui.folder = url
             MacExportFolder.remember(url)
+            FilmLabExportFolderEditor.shared.picked(url)
             if begins { start(r, folder: url) }
         }
         .accessibilityElement(children: .contain)

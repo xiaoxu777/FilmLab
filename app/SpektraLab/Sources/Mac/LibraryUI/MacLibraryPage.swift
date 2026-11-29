@@ -39,15 +39,15 @@ struct MacLibraryPage: View {
         let store = MacLibraryUI.store(model)
         // The flags' files are found through the store's sources (`FilmLabFlags`).
         FilmLabFlags.shared.attach(store)
-        // FilmLab: the roll's quick filter in front narrows what the page shows and walks (`FilmLabRollFilterState`).
-        let rows = FilmLabRollFilterState.shared.apply(store.images, library: library)
-        return presentations(window(store, rows), store)
+        // Stable row metadata keeps preview-column refreshes out of the lazy grid; the filter reads live membership flags.
+        let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: library)
+        return presentations(window(store, visible.rows, revision: visible.revision), store)
     }
 
     /// The page's part of the window (`MainWindowLayout`, 2026-10-27): the column and the viewer. The bar,
     /// the browser panel and what they keep (the search, the store's start, the rows' develop column)
     /// are the shell's, mounted once for every mode.
-    @ViewBuilder private func window(_ store: any MacLibraryData, _ rows: [MacImage]) -> some View {
+    @ViewBuilder private func window(_ store: any MacLibraryData, _ rows: [MacImage], revision: MacLibraryRowsRevision) -> some View {
         HStack(spacing: 0) {
             // The sidebar slides away and back (边栏, ⌘T); the grid beside it is not animated: it takes its new
             // width at once, under the sidebar as it goes (a grid re-laid out at every frame of a slide would stutter).
@@ -57,7 +57,7 @@ struct MacLibraryPage: View {
                     .transition(.move(edge: .leading))
             }
             // The grid has the window (`MacLibraryBrowser.fullGrid`): the viewer steps aside for it.
-            if !browser.fullGrid { centrePane(rows) }
+            if !browser.fullGrid { centrePane(rows, revision: revision) }
         }
         // `ShellContent` clears the transaction's animation above this page, so the slide is asked for here.
         .animation(.smooth(duration: 0.24), value: browser.sidebarShown)
@@ -142,17 +142,18 @@ struct MacLibraryPage: View {
     /// FilmLab (2026-11-25, the owner: "选择图像后右侧可以阅览照片"): with a photo chosen it is drawn large at the grid's right
     /// (`FilmLabLibraryPreview`), a line between them that is dragged; with none chosen the grid has the width. The
     /// split is a layout over a kept share, so a window resize writes no state here.
-    private func centrePane(_ rows: [MacImage]) -> some View {
+    private func centrePane(_ rows: [MacImage], revision: MacLibraryRowsRevision) -> some View {
         let store = MacLibraryUI.store(model)
         let layout = FilmLabLibraryLayout.shared
         let previews = layout.previewShown && browser.primary(rows) != nil
         return FilmLabLibrarySplit(share: layout.previewShare) {
-            MacLibraryGrid(store: store, browser: browser, rows: rows, open: open,
+            MacLibraryGrid(store: store, browser: browser, rows: rows, rowsRevision: revision, open: open,
                            lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
                            makePair: makePair,
                            makeDouble: { actions.makeDouble($0, store: store, model: model) },
                            confirmRemoval: confirmRemoval,
                            bar: .slim, sizeSlider: true, viewer: false, crop: crop, previewToggle: true)
+                .equatable()
                 .background(Theme.well)
                 // The grid takes its width at once: its cells are not flown to their new places.
                 .transaction { $0.animation = nil }

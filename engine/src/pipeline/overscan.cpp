@@ -1751,13 +1751,21 @@ void dx_bits(int dx_extract, int frame, bool half, int bits[23]) {
 // half-frame bit match the numbers printed beside it, and its parity holds):
 // Gold 200 (GB 200-7) 1548 = 96/12, not 1250; Portra 160 1534 = 95/14, not
 // 1275; C200 1550 = 96/14, not 625 (Gold 200's part 1: Kodak makes it now);
-// X-Tra 400 628 = 39/4, not 626. The rest are the database's, unverified.
+// X-Tra 400 628 = 39/4, not 626. Except as noted below, the rest are the
+// database's, unverified.
 int dx_extract_for(const std::string& stock) {
     static const struct { const char* id; int dx; } kDx[] = {
         {"kodak_portra_400", 1277}, {"kodak_portra_800", 1278}, {"kodak_portra_800_push1", 1278},
         {"kodak_portra_800_push2", 1278}, {"kodak_portra_160", 1534}, {"kodak_gold_200", 1548},
         {"kodak_ektar_100", 1307}, {"kodak_ultramax_400", 1313}, {"kodak_ektachrome_100", 382},
         {"fujifilm_c200", 1550}, {"fujifilm_xtra_400", 628}, {"fujifilm_pro_400h", 584},
+        // Fujifilm 400 (US-made): inferred, not read back off a Fujifilm strip.
+        // Ben Kepka (culturedkiwi.com/fuji-superia-400-review) reports UltraMax
+        // rebate DX codes, without a number. El Grafo's Commons "File:Kodak
+        // Ultramax 400 135 film cartridge.jpg" records a 2017 GC 400 cartridge
+        // as 915373: middle four digits 1537 = 96/1, listed as Kodak Gold 400
+        // gen 9 by the Pakon F135 table. UltraMax's 1313 above stays the database's.
+        {"fujifilm_400", 1537},
         {"fujifilm_provia_100f", 557}, {"fujifilm_velvia_100", 523},
         // HP5 Plus: 109/9, from its cartridge code 017534 (the middle four
         // digits are the DX number). The strip shows the code's clock track;

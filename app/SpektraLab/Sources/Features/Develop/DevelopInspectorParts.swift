@@ -58,33 +58,34 @@ extension DevelopWorkspace {
     }
 
     /// Develop › Format under 片边 and 日期后背 (2026-11-11): Remove anti-halation layer as a 32 pt row with the
-    /// small switch, then the effects under their own folding header, the fold kept (`DevelopPanelPrefs`).
+    /// small switch inside Effects, sharing its card and kept fold (`DevelopPanelPrefs`).
     var wideFormatTail: some View {
         let prefs = DevelopPanelPrefs.shared
         return VStack(spacing: 0) {
-            FoldRule()
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(L("Remove anti-halation layer")).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(L("Experimental simulation for all stocks")).font(Theme.Font.ui(10.5)).foregroundStyle(Theme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                SpkToggle(isOn: session.binding(\.params.antihalationRemoved), size: .compact)
-                    .accessibilityLabel(L("Remove anti-halation layer"))
-                    .accessibilityIdentifier("v5.develop.antihalation")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 5)
-            .frame(minHeight: FoldHeader<EmptyView, EmptyView>.height)
-            ColumnSectionHeader(title: L("Effects"), folded: prefs.effectsCollapsed, id: "effects",
+            FilmLabSectionHeader(title: L("Effects"), folded: prefs.effectsCollapsed, id: "effects",
+                                value: ClipboardGroup.filmEffects.summary(of: session.edit),
                                 toggleFold: { prefs.effectsCollapsed.toggle() })
-            if !prefs.effectsCollapsed {
+            FilmLabFoldBody(open: !prefs.effectsCollapsed) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(L("Remove anti-halation layer")).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L("Experimental simulation for all stocks")).font(Theme.Font.ui(10.5)).foregroundStyle(Theme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    SpkToggle(isOn: session.binding(\.params.antihalationRemoved), size: .compact)
+                        .accessibilityLabel(L("Remove anti-halation layer"))
+                        .accessibilityIdentifier("v5.develop.antihalation")
+                }
+                .padding(.horizontal, 16).padding(.vertical, 5)
+                .frame(minHeight: FoldHeader<EmptyView, EmptyView>.height)
                 wideEffects
                 // 漏光 (PRD-D §3.3): light on the film, beside its other effects; a single frame's, on an engine that has it.
                 if pair == nil, frame.pair == nil, EngineFeatures.offers(.leaks) { LeakSection(session: session) }
             }
         }
+        .filmLabAdjustmentCard()
     }
 
     /// What Film & Paper's Reset puts back: Decode (`decodeScopes`), and the retired Enlarger and

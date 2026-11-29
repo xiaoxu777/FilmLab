@@ -46,10 +46,15 @@ struct MacModeSwitch: View {
     @State private var segmentWidths: [WorkspaceMode: CGFloat] = [:]
 
     var body: some View {
-        let modes: [WorkspaceMode] = showAdvanced ? WorkspaceMode.allCases : [.library, .develop, .personalize, .export]
+        let modes = WorkspaceMode.allCases
+        let fullWidth: CGFloat? = modes.allSatisfy { segmentWidths[$0] != nil }
+            ? modes.reduce(CGFloat(2)) { $0 + (segmentWidths[$1] ?? 0) } : nil
+        let calm = FilmLabSpring.reduced(reduceMotion)
+        // The page publishes its bar a turn later. Collapse and retarget on the same edition change.
+        let selected: WorkspaceMode = !showAdvanced && current == .edit ? .develop : current
         HStack(spacing: 0) {
             ForEach(modes, id: \.self) { mode in
-                let on = current == mode
+                let on = selected == mode
                 let allowed = enabled(mode)
                 Button { choose(mode) } label: {
                     Text(mode.title)
@@ -57,22 +62,38 @@ struct MacModeSwitch: View {
                         .lineLimit(1).fixedSize()
                         .foregroundStyle(on ? Theme.onSelection : allowed ? Theme.secondaryText : Theme.faint)
                         .frame(height: MacMetric.pt(22))
+                        .background {
+                            if calm {
+                                RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous)
+                                    .fill(Theme.selection).padding(.horizontal, -MacMetric.pt(11))
+                                    .opacity(on ? 1 : 0)
+                            }
+                        }
                         // Equal air round every title: 二级调色 and Personalize keep their natural font size.
                         .padding(.horizontal, MacMetric.pt(12))
                         .frame(minWidth: MacMetric.pt(48))
                         .frame(height: MacMetric.pt(30))
                         .contentShape(Rectangle())
                         // The title's colour turns as the tab slides under it (`FilmLabModePill`).
-                        .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: on)
+                        .animation(FilmLabSpring.select(reduce: reduceMotion), value: on)
                 }
                 .disabled(!allowed)
                 .help(allowed ? "" : (unavailable(mode) ?? ""))
                 .accessibilityHint(allowed ? "" : (unavailable(mode) ?? ""))
                 .accessibilityAddTraits(on ? .isSelected : [])
                 .accessibilityIdentifier("mac.mode.\(mode.rawValue)")
+                .fixedSize()
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                     segmentWidths[mode] = width
                 }
+                // Measure the intrinsic button BEFORE collapsing its slot, including in 普通版.
+                .frame(width: mode == .edit ? (showAdvanced ? (segmentWidths[mode] ?? MacMetric.pt(72)) : 0) : nil,
+                       alignment: .leading)
+                .clipped()
+                .opacity(mode == .edit && !showAdvanced ? 0 : 1)
+                .allowsHitTesting(mode != .edit || showAdvanced)
+                .accessibilityHidden(mode == .edit && !showAdvanced)
+                .buttonStyle(PressStyle(scale: 0.97))
                 .filmLabBarProbe("mode.\(mode.rawValue)")
             }
         }
@@ -80,21 +101,28 @@ struct MacModeSwitch: View {
         // Design A: a rounded tab inside a rounded tray, not a capsule (2026-11-24). The tab is one shape for the row,
         // so it slides from the mode left to the mode pressed (2026-11-25, `FilmLabModeTransition.swift`).
         .background {
-            if let index = modes.firstIndex(of: current), let width = segmentWidths[current],
+            if !calm, let index = modes.firstIndex(of: selected), let width = segmentWidths[selected],
                modes.allSatisfy({ segmentWidths[$0] != nil }) {
-                let leading = modes.prefix(index).reduce(CGFloat.zero) { $0 + (segmentWidths[$1] ?? 0) }
+                let leading = modes.prefix(index).reduce(CGFloat.zero) {
+                    $0 + ($1 == .edit && !showAdvanced ? 0 : (segmentWidths[$1] ?? 0))
+                }
                 // Give the existing pill one measured segment's room, plus its two tray insets. Its own 1 pt
                 // tab insets, shape and Reduce Motion stay intact; the outer frame and padding slide together.
                 FilmLabModePill(count: 1, index: 0)
                     .frame(width: width + 2)
                     .padding(.leading, leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .animation(FilmLabModeMotion.pill(reduce: reduceMotion), value: current)
+                    .animation(FilmLabModeMotion.pill(reduce: reduceMotion), value: selected)
+                    .animation(calm ? nil : FilmLabSpring.slide(reduce: false), value: showAdvanced)
             }
         }
         .background { RoundedRectangle(cornerRadius: MacMetric.pt(8), style: .continuous).fill(Theme.card).frame(height: MacMetric.pt(26)) }
         // The project name gives way first in the narrow bar; the mode labels never compress.
         .fixedSize()
+        .animation(calm ? nil : FilmLabSpring.slide(reduce: false), value: showAdvanced)
+        // The tray collapses inside a permanent five-tab slot. WindowToolbar measures this outer width, so
+        // neither fitting nor centring can change during a Pro flip; the freed space stays at the trailing edge.
+        .frame(width: fullWidth, alignment: .leading)
     }
 }
 

@@ -24,6 +24,7 @@ struct SegmentedSwitch<Option: Hashable>: View {
     /// away: 12 MP and Full).
     var disabled: Set<Option> = []
     @Namespace private var thumb
+    @Environment(\.accessibilityReduceMotion) private var reduce
 
     var body: some View {
         HStack(spacing: 0) {
@@ -41,17 +42,18 @@ struct SegmentedSwitch<Option: Hashable>: View {
                     .background {
                         if on {
                             Capsule().fill(Theme.selection).padding(2)
-                                .matchedGeometryEffect(id: "thumb", in: thumb)
+                                .matchedGeometryEffect(id: "thumb", in: thumb, properties: FilmLabSpring.reduced(reduce) ? [] : .frame)
                         }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
                         guard !on, !off else { return }
-                        withAnimation(.easeOut(duration: 0.15)) { selection = option }
+                        selection = option
                     }
                     .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
             }
         }
         .background(Capsule().fill(track))
+        .animation(FilmLabSpring.select(reduce: reduce), value: selection)
     }
 }

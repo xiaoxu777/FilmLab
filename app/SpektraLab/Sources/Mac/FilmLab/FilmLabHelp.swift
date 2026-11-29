@@ -16,6 +16,8 @@ struct FilmLabHelpButton<Demo: View>: View {
     let text: String
     /// When the section does nothing, said last and smaller. Nil for none.
     var note: String? = nil
+    /// Unscaled diagram height; the popover still measures the complete localized card.
+    var demoHeight: CGFloat = 188
     @ViewBuilder var demo: () -> Demo
 
     @State private var shown = false
@@ -41,7 +43,7 @@ struct FilmLabHelpButton<Demo: View>: View {
         }
         // Beside the button, over the picture (the arrow on the popover's leading edge).
         .popover(isPresented: $shown, arrowEdge: .leading) {
-            FilmLabHelpPopover(title: title, text: text, note: note, demo: demo)
+            FilmLabHelpPopover(title: title, text: text, note: note, demoHeight: demoHeight, demo: demo)
         }
     }
 }
@@ -55,13 +57,14 @@ private struct FilmLabHelpPopover<Demo: View>: View {
     let title: String
     let text: String
     let note: String?
+    var demoHeight: CGFloat = 188
     @ViewBuilder var demo: () -> Demo
     /// The card's height in its own points, once drawn; a likely one until then.
     @State private var height: CGFloat = MacMetric.pt(340)
 
     var body: some View {
         let f = InterfaceScale.current(.macPoints)
-        FilmLabHelpCard(title: title, text: text, note: note, demo: demo)
+        FilmLabHelpCard(title: title, text: text, note: note, demoHeight: demoHeight, demo: demo)
             .fixedSize(horizontal: true, vertical: true)
             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -83,6 +86,7 @@ struct FilmLabHelpCard<Demo: View>: View {
     let title: String
     let text: String
     var note: String? = nil
+    var demoHeight: CGFloat = 188
     @ViewBuilder var demo: () -> Demo
 
     static var width: CGFloat { MacMetric.pt(300) }
@@ -91,7 +95,7 @@ struct FilmLabHelpCard<Demo: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: MacMetric.pt(10)) {
             demo()
-                .frame(width: Self.width, height: MacMetric.pt(188))
+                .frame(width: Self.width, height: MacMetric.pt(demoHeight))
                 .background(Theme.wall.opacity(0.45), in: RoundedRectangle(cornerRadius: MacMetric.pt(8), style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: MacMetric.pt(8), style: .continuous))
                 .accessibilityHidden(true)

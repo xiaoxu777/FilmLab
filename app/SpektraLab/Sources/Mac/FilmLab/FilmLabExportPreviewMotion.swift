@@ -12,6 +12,9 @@ enum FilmLabExportPreviewMotion {
     static let duration: Double = 0.35 * slow
     static let fade: Double = 0.2 * slow
     static var move: Animation { .easeOut(duration: duration) }
+    static var near: Animation { .spring(response: 0.6 * slow, dampingFraction: 0.86) }
+    // A bounded, soft landing: a spring's settling tail must not hold the canvas handoff past 0.6 s.
+    static var returning: Animation { .timingCurve(0.2, 0.85, 0.25, 1, duration: 0.5 * slow) }
     static var crossfade: Animation { .easeInOut(duration: fade) }
 
     // DevelopCanvas.fitSize(in:), including its Mac-point inset and rounding. This overlay is in that canvas's
@@ -28,18 +31,21 @@ enum FilmLabExportPreviewMotion {
     }
 }
 
-/// Also the identity of the screen's opacity transition. The hardware is outside this identity.
+/// Border is geometry, never the identity of a screen. Replacing that screen fades both opaque feeds through
+/// the black hardware and destroys the picture's retained decode, which made every border change flash.
 struct FilmLabExportPreviewChoice: Equatable {
     var kind: FilmLabExportPurpose.Kind
     var second: Bool
     var dark: Bool
     var border: FilmLabExportBorder
     var id: String { "\(kind.rawValue)-\(second)-\(dark)-\(border.rawValue)" }
+    var screenID: String { "\(kind.rawValue)-\(second)" }
     var purpose: FilmLabExportPurpose { FilmLabExportPurpose(kind: kind) }
 }
 
 struct FilmLabExportPreviewPhotoAnchor {
     let bounds: Anchor<CGRect>
+    let frameID: LibraryFrame.ID
     let radius: CGFloat
     let bottomRadius: CGFloat
 }
@@ -51,9 +57,52 @@ struct FilmLabExportPreviewPhotoKey: PreferenceKey {
     }
 }
 
+struct FilmLabExportPreviewFocusKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+struct FilmLabExportPreviewFocus: Equatable {
+    let choice: String
+    let rect: CGRect
+}
+
+/// Both poses are derived from today's geometry. No screen-space rectangle survives a resize in the near view.
+struct FilmLabExportPreviewPose {
+    let whole: CGRect
+    let near: CGRect
+
+    init(whole: CGRect, focus: CGRect?, viewport: CGRect, fittingSize: CGSize) {
+        self.whole = whole
+        guard let focus, focus.width > 0, focus.height > 0 else { near = whole; return }
+        let scale = 0.9 * min(fittingSize.width / focus.width, fittingSize.height / focus.height)
+        near = CGRect(x: viewport.midX - (FilmLabPhoneMetrics.bezel + focus.midX) * scale,
+                      y: viewport.midY - (FilmLabPhoneMetrics.bezel + focus.midY) * scale,
+                      width: FilmLabPhoneMetrics.width * scale, height: FilmLabPhoneMetrics.height * scale)
+    }
+
+    func rect(at zoom: CGFloat) -> CGRect {
+        CGRect(x: whole.minX + (near.minX - whole.minX) * zoom,
+               y: whole.minY + (near.minY - whole.minY) * zoom,
+               width: whole.width + (near.width - whole.width) * zoom,
+               height: whole.height + (near.height - whole.height) * zoom)
+    }
+
+    func transform(_ rect: CGRect, at zoom: CGFloat) -> CGRect {
+        let phone = self.rect(at: zoom)
+        let scale = phone.width / max(whole.width, 0.0001)
+        return CGRect(x: phone.minX + (rect.minX - whole.minX) * scale,
+                      y: phone.minY + (rect.minY - whole.minY) * scale,
+                      width: rect.width * scale, height: rect.height * scale)
+    }
+}
+
 /// Resolved inside the unscaled feed. Neither the phone's animated offset nor its scale can feed back into this.
 struct FilmLabExportPreviewSlot: Equatable {
     let choice: String
+    let frameID: LibraryFrame.ID
     let rect: CGRect
     let radius: CGFloat
     let bottomRadius: CGFloat
@@ -102,37 +151,48 @@ struct FilmLabExportPreviewFlight {
 
 /// A fixed-size plane and a separately transformed crop window. Crop/sheet changes therefore preserve the photo's
 /// aspect, including when a square tile is the endpoint. The square part of the mask fades away to the post's corners.
-struct FilmLabExportPreviewMovingPhoto: View {
-    let flight: FilmLabExportPreviewFlight
-    let progress: CGFloat
+struct FilmLabExportPreviewMovingPhoto: View, Animatable {
+    let flight: FilmLabExportPreviewFlight?
+    let pose: FilmLabExportPreviewPose
+    var progress: CGFloat
+    var zoom: CGFloat
+
+    nonisolated var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, zoom) }
+        set { progress = newValue.first; zoom = newValue.second }
+    }
 
     var body: some View {
-        let f = flight
-        let x = f.start.midX + (f.end.midX - f.start.midX) * progress - f.area.width / 2
-        let y = f.start.midY + (f.end.midY - f.start.midY) * progress - f.area.height / 2
-        let sx = f.start.width / max(f.end.width, 1)
-        let sy = f.start.height / max(f.end.height, 1)
-        ZStack {
-            f.sheetColour
-            f.pixels
-                .frame(width: f.start.width, height: f.start.height)
-                .scaleEffect(1 + (f.endPictureScale - 1) * progress)
-                .offset(x: x, y: y)
-        }
-        .frame(width: f.area.width, height: f.area.height)
-        .mask {
+        if let f = flight {
+            // The reverse morph and pulling the phone away share the same presentation zoom. At progress one the
+            // copy exactly covers the near post; at zero its position, scale and mask exactly match the canvas.
+            let end = pose.transform(f.end, at: zoom)
+            let magnification = end.width / max(f.end.width, 0.0001)
+            let x = f.start.midX + (end.midX - f.start.midX) * progress - f.area.width / 2
+            let y = f.start.midY + (end.midY - f.start.midY) * progress - f.area.height / 2
+            let sx = f.start.width / max(end.width, 1)
+            let sy = f.start.height / max(end.height, 1)
             ZStack {
-                UnevenRoundedRectangle(topLeadingRadius: f.radius, bottomLeadingRadius: f.bottomRadius,
-                                       bottomTrailingRadius: f.bottomRadius, topTrailingRadius: f.radius,
-                                       style: .continuous)
-                Rectangle().opacity(1 - progress)
+                f.sheetColour
+                f.pixels
+                    .frame(width: f.start.width, height: f.start.height)
+                    .scaleEffect(1 + (f.endPictureScale * magnification - 1) * progress)
+                    .offset(x: x, y: y)
             }
-            .frame(width: f.end.width, height: f.end.height)
-            .scaleEffect(x: sx + (1 - sx) * progress, y: sy + (1 - sy) * progress)
-            .offset(x: x, y: y)
+            .frame(width: f.area.width, height: f.area.height)
+            .mask {
+                ZStack {
+                    UnevenRoundedRectangle(topLeadingRadius: f.radius * magnification, bottomLeadingRadius: f.bottomRadius * magnification,
+                                           bottomTrailingRadius: f.bottomRadius * magnification, topTrailingRadius: f.radius * magnification,
+                                           style: .continuous)
+                    Rectangle().opacity(1 - progress)
+                }
+                .frame(width: end.width, height: end.height)
+                .scaleEffect(x: sx + (1 - sx) * progress, y: sy + (1 - sy) * progress)
+                .offset(x: x, y: y)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .animation(FilmLabExportPreviewMotion.move, value: progress)
     }
 }

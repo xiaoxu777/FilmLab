@@ -48,8 +48,8 @@ enum FilmLabRollFilter: String, CaseIterable, Identifiable {
         case .flagged: return FilmLabFlags.shared.flag(row) == .pick
         case .rejected: return FilmLabFlags.shared.flag(row) == .reject
         case .undeveloped:
-            guard let id = row.develop?.frameID, let frame = library.frame(id) else { return true }
-            return frame.developed == nil
+            guard let id = row.develop?.frameID else { return true }
+            return !library.hasDeveloped(id)
         case .exported:
             guard let id = row.develop?.frameID else { return false }
             return FilmLabExportLog.shared.wasExported(id)
@@ -74,12 +74,80 @@ final class FilmLabRollFilterState {
         didSet { if hideRejected != oldValue { UserDefaults.standard.set(hideRejected, forKey: Self.hideRejectedKey) } }
     }
 
+    struct VisibleRows {
+        var rows: [MacImage]
+        var revision: MacLibraryRowsRevision
+    }
+    private struct FilterKey: Equatable {
+        var store: ObjectIdentifier
+        var rows: MacLibraryRowsRevision
+        var filter: FilmLabRollFilter
+        var label: MacColorLabel?
+        var hideRejected: Bool
+        var flags: Int, columns: Int, exports: Int
+    }
+    @ObservationIgnored private var filterKey: FilterKey?
+    @ObservationIgnored private var filtered: [MacImage] = []
+    @ObservationIgnored private var filteredIDs: [MacImage.ID] = []
+    @ObservationIgnored private var filteredRevision = 0
+
+    /// The common All case reads only O(1) revisions and returns the shared action-row buffer.
+    func visibleRows(_ store: CatalogSourcesStore, library: FrameCatalog) -> VisibleRows {
+        let revision = store.rowsRevision
+        guard current != .all || label != nil || hideRejected else {
+            return VisibleRows(rows: store.actionRows, revision: revision)
+        }
+        let flags = hideRejected || current == .flagged || current == .rejected ? FilmLabFlags.shared.revision : 0
+        let key = FilterKey(store: ObjectIdentifier(store), rows: revision, filter: current, label: label,
+                            hideRejected: hideRejected, flags: flags,
+                            columns: current == .undeveloped ? store.rowColumnsRevision : 0,
+                            exports: current == .exported ? FilmLabExportLog.shared.exported.count : 0)
+        if key != filterKey {
+            filtered = apply(store.actionRows, library: library)
+            let ids = filtered.map(\.id)
+            if ids != filteredIDs { filteredIDs = ids; filteredRevision &+= 1 }
+            filterKey = key
+        }
+        var visibleRevision = revision; visibleRevision.filter = filteredRevision + 1
+        return VisibleRows(rows: filtered, revision: visibleRevision)
+    }
+
+    private struct CountKey: Equatable {
+        var store: ObjectIdentifier
+        var rows: MacLibraryRowsRevision
+        var flags: Int, exports: Int
+    }
+    @ObservationIgnored private var countKey: CountKey?
+    @ObservationIgnored private var rollCounts: [FilmLabRollFilter: Int] = [:]
+    func counts(_ store: CatalogSourcesStore) -> [FilmLabRollFilter: Int] {
+        let key = CountKey(store: ObjectIdentifier(store), rows: store.rowsRevision,
+                           flags: FilmLabFlags.shared.revision, exports: FilmLabExportLog.shared.exported.count)
+        if key != countKey {
+            var counts: [FilmLabRollFilter: Int] = [:]
+            for row in store.actionRows {
+                if row.rating > 0 { counts[.rated, default: 0] += 1 }
+                if row.rating >= 4 { counts[.picks, default: 0] += 1 }
+                switch FilmLabFlags.shared.flag(row) {
+                case .pick?: counts[.flagged, default: 0] += 1
+                case .reject?: counts[.rejected, default: 0] += 1
+                case nil: break
+                }
+                if let id = row.develop?.frameID, FilmLabExportLog.shared.wasExported(id) { counts[.exported, default: 0] += 1 }
+            }
+            rollCounts = counts; countKey = key
+        }
+        // Develop arrivals change this one counter, not the rating/flag/export scans.
+        var result = rollCounts
+        result[.all] = store.total; result[.undeveloped] = store.undevelopedCount
+        return result
+    }
+
     /// `rows` as the filter in front leaves them.
     func apply(_ rows: [MacImage], library: FrameCatalog) -> [MacImage] {
-        let hides = hideRejected && current != .rejected && FilmLabFlags.shared.count(.reject, in: rows) > 0
+        let hides = hideRejected && current != .rejected
         guard current != .all || label != nil || hides else { return rows }
         let f = current, label = label
-        _ = FilmLabExportLog.shared.exported   // read: an export landing narrows 已导出 again
+        if f == .exported { _ = FilmLabExportLog.shared.exported } // Only 已导出 depends on exports.
         let flags = FilmLabFlags.shared
         return rows.filter {
             f.matches($0, library: library) && (label == nil || $0.colorLabel == label) && !(hides && flags.flag($0) == .reject)
@@ -89,12 +157,13 @@ final class FilmLabRollFilterState {
 
 /// The sidebar's 这一卷 block: one row per filter, its count at the trailing edge, the one in front on the card.
 struct FilmLabRollFilters: View {
-    let rows: [MacImage]
     @Environment(FrameCatalog.self) private var library
+    @Environment(AppServices.self) private var model
 
     var body: some View {
         let state = FilmLabRollFilterState.shared
-        let _ = FilmLabExportLog.shared.exported
+        let store = model.macLibrary
+        let counts = state.counts(store)
         VStack(alignment: .leading, spacing: 0) {
         VStack(alignment: .leading, spacing: MacMetric.pt(1)) {
             Text(L("This Roll")).font(MacMetric.font(11, .semibold)).foregroundStyle(Theme.dim)
@@ -108,7 +177,7 @@ struct FilmLabRollFilters: View {
                             .frame(width: MacMetric.pt(16))
                         Text(f.title).font(MacMetric.font(12.5)).foregroundStyle(on ? Theme.text : Theme.secondaryText)
                         Spacer(minLength: MacMetric.pt(6))
-                        Text("\(rows.filter { f.matches($0, library: library) }.count)")
+                        Text(f != .all && store.hasMore ? "…" : (counts[f] ?? 0).formatted())
                             .font(MacMetric.font(11)).monospacedDigit().foregroundStyle(Theme.dim)
                     }
                     .padding(.horizontal, MacMetric.pt(8))
@@ -127,12 +196,14 @@ struct FilmLabRollFilters: View {
         .padding(.top, MacMetric.pt(6))
         labelDots.filmLabArrive(11)
         }
+        // Facet filters need the whole collection; paging is asynchronous and the grid stays lazy.
+        .task(id: "\(store.selectedSourceID?.uuidString ?? "")|\(store.selectedCollectionID ?? "")|\(store.query)|\(store.total)|\(store.hasMore)") { await store.loadAll() }
     }
 
     /// "隐藏不要的": a tick under the filters, there once the roll has a photo flagged 不要 (or while it is on).
     @ViewBuilder private var hideRejectedRow: some View {
         let state = FilmLabRollFilterState.shared
-        if state.hideRejected || FilmLabFlags.shared.count(.reject, in: rows) > 0 {
+        if state.hideRejected || (state.counts(model.macLibrary)[.rejected] ?? 0) > 0 {
             Button { state.hideRejected.toggle() } label: {
                 HStack(spacing: MacMetric.pt(7)) {
                     FilmLabCheckMark(on: state.hideRejected, size: 12).frame(width: MacMetric.pt(16))

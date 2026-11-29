@@ -144,6 +144,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         /// What the picture is made from (`DevelopStamp`).
         var stamp: String
         var purpose: Purpose
+        var keepAdmission: ExportEncodingAdmission? = nil
         /// App-side scan captured with this request, never looked up from a photo that may have
         /// changed while its job waited. Nil means no scan finish (cards and edge-less renders).
         var scanFinish: FilmEdgeScan? = nil
@@ -237,6 +238,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         case canvas(job: UUID, frame: UUID, image: CGImage, stamp: String)
         /// A frame's own develop, written.
         case kept(job: UUID, frame: UUID, picture: DevelopedPicture)
+        case previewWritten(job: UUID, seconds: Double, outcome: String)
         /// The camera's own white balance, read from a RAW at its decode.
         case asShot(frame: UUID, temperature: Double, tint: Double)
         case rawExposure(frame: UUID, facts: RawExposureFacts)
@@ -269,7 +271,13 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [UUID: Request] = [:]
     private var exports: [UUID: ExportOutcome] = [:]
+    private var exportErrors: [UUID: String] = [:]
     private var cards: [UUID: CGImage] = [:]
+    private var encoding: [UUID: ExportEncodingWork] = [:]
+    private var previewWrites: [UUID: PreviewEncodingWork] = [:]
+    private var latestKeep: [UUID: UUID] = [:]
+    private let exportEncoder: ExportEncodingQueue
+    private let previewEncoder: ExportEncodingQueue
     private var feeds: [UUID: Feed] = [:]
     /// A slide's export's map, made of its two renditions (`takeHDRRendition`), until the export takes it.
     enum SlideMap: @unchecked Sendable {
@@ -280,7 +288,6 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         case failed(String)
     }
     private var slideMaps: [UUID: SlideMap] = [:]
-    private let decoder: FrameDecoder
     private var transformer: OutputTransformer?
     /// The export's Layer 2 pass, made when an export first carries an edit.
     private var layer2: Layer2Export?
@@ -292,7 +299,9 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     init(device: MTLDevice) {
         self.device = device
-        decoder = FrameDecoder(device: device)
+        let reservations = ImageEncodingReservations()
+        exportEncoder = ExportEncodingQueue(name: "com.spektralab.export.encode", reservations: reservations)
+        previewEncoder = ExportEncodingQueue(name: "com.spektralab.preview.encode", reservations: reservations)
     }
 
     // MARK: the requests (any thread)
@@ -302,6 +311,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         var prepared = request
         prepared.sourceGeneration = request.strip?.generation ?? feeds[request.frameID]?.source.generation
         requests[jobID] = prepared
+        if case .keep = prepared.purpose { latestKeep[prepared.frameID] = jobID }
         lock.unlock()
         #if DEBUG
         Self.registered?(request)
@@ -329,7 +339,37 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     /// The job has ended, however: its answers are no longer needed.
     func forget(_ jobID: UUID) {
-        lock.lock(); requests[jobID] = nil; slideMaps[jobID] = nil; lock.unlock()
+        lock.lock(); requests[jobID] = nil; slideMaps[jobID] = nil; exportErrors[jobID] = nil
+        let work = encoding.removeValue(forKey: jobID)
+        let preview = previewWrites.removeValue(forKey: jobID); lock.unlock()
+        work?.cancel()
+        if preview?.result == nil { preview?.cancel() }
+    }
+
+    func acceptsKeep(_ job: UUID, frame: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }; return latestKeep[frame] == job
+    }
+    func previewWritePending(_ job: UUID) -> Bool {
+        lock.lock(); let work = previewWrites[job]; lock.unlock()
+        return work != nil && work?.result == nil
+    }
+    func previewWritePending(frame: UUID) -> Bool {
+        lock.lock(); let work = latestKeep[frame].flatMap { previewWrites[$0] }; lock.unlock()
+        return work != nil && work?.result == nil
+    }
+    private func previewWrite(_ job: UUID) -> PreviewEncodingWork? {
+        lock.lock(); defer { lock.unlock() }; return previewWrites[job]
+    }
+    func awaitPreviewWrite(_ job: UUID) async -> Result<DevelopedPicture, EngineError>? {
+        guard let work = previewWrite(job) else { return nil }; return await work.value()
+    }
+    func stopPreviewWrites() -> Set<UUID> {
+        lock.lock()
+        let work = previewWrites.values.filter { $0.result == nil }
+        for w in work where latestKeep[w.frameID] == w.jobID { latestKeep[w.frameID] = nil }
+        lock.unlock()
+        for w in work { w.cancel() }
+        return Set(work.map(\.frameID))
     }
 
     private func request(_ jobID: UUID) -> Request? {
@@ -339,11 +379,40 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     /// What became of an export job's file, once: nil for a job that never
     /// reached its delivery (cancelled, failed in the engine), or was not an
-    /// export. Set before the job's `run` returns, so whoever waited for the
-    /// job's end finds it here.
+    /// export. Pipeline callers use `awaitExport` to wait for the encoder too; ordinary orders
+    /// still encode before the job's `run` returns.
     func takeExport(_ jobID: UUID) -> ExportOutcome? {
         lock.lock(); defer { lock.unlock() }
-        return exports.removeValue(forKey: jobID)
+        if let result = exports.removeValue(forKey: jobID) { return result }
+        guard let work = encoding[jobID], let result = work.result else { return nil }
+        encoding[jobID] = nil
+        return result
+    }
+
+    func awaitExport(_ jobID: UUID) async -> ExportOutcome? {
+        guard let work = encodingWork(jobID) else { return takeExport(jobID) }
+        var result = await work.value()
+        if work.needsSerialRetry, let engine {
+            result = await engine.serialDelivery { [self, work] in
+                exportEncoder.waitUntilIdle()
+                Log.warn(.export, "retrying file write on serial lane", ["job": jobID.uuidString])
+                return work.retrySerial()
+            }
+        }
+        retireEncoding(jobID, work: work)
+        // Return the ticket we awaited, rather than doing a second, destructive registry lookup.
+        return result
+    }
+    private func retireEncoding(_ jobID: UUID, work: ExportEncodingWork) {
+        lock.lock(); defer { lock.unlock() }
+        if encoding[jobID] === work { encoding[jobID] = nil; exportErrors[jobID] = work.failureDetail }
+    }
+    func exportFailureDetail(_ jobID: UUID) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return encoding[jobID]?.failureDetail ?? exportErrors[jobID]
+    }
+    private func encodingWork(_ jobID: UUID) -> ExportEncodingWork? {
+        lock.lock(); defer { lock.unlock() }; return encoding[jobID]
     }
 
     private func exported(_ jobID: UUID, _ outcome: ExportOutcome) {
@@ -396,13 +465,25 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     /// 20 ms of LibRaw's helper, which is then ended). A decode was the one part of a job that could not be stopped:
     /// stepping through RAWs, each frame left behind ran its decode to the end (0.3-0.5 s at preview size, 1.3-2.5 s
     /// at full size) before the frame stepped to could start (measured 2026-11-22, X1D II 3FR).
-    private func cancelled(_ job: RenderJob) -> () -> Bool {
+    private func cancelled(_ job: RenderJob) -> @Sendable () -> Bool {
         let id = job.id
         return { [weak self] in self?.engine?.isCancelled(id) ?? false }
     }
 
     func decode(_ job: RenderJob, device: MTLDevice) throws -> DecodedFrame {
+        try decodeAhead(job, device: device, cancelled: { false })
+    }
+
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled asked: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
+        // Each ahead slot cancels its own helper without marking a still-queued job cancelled.
+        let cancelledJob = cancelled(job)
+        let stop: @Sendable () -> Bool = { asked() || cancelledJob() }
+        // Decode-ahead may overlap this call; each invocation owns its mutable CIContext/cache.
+        let decoder = FrameDecoder(device: device)
         guard let r = request(job.id) else { throw EngineError.failed("no frame was handed over for this job") }
+        #if targetEnvironment(macCatalyst)
+        if job.kind.isCanvas { try ProxyPrefetchTicket.wait(for: r.proxy?.url, foreground: true, frame: job.frameID, cancelled: stop) }
+        #endif
         let generation = r.sourceGeneration ?? feed(for: r.frameID)?.source.generation
         if let piece = r.piece {
             if let strip = r.strip {
@@ -415,7 +496,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
             let (frame, report) = try decoder.decode(piece, meter: { picture, asked in
                 guard let engine = self.engine else { throw EngineError.failed("the engine has gone") }
                 return try engine.meterOnQueue(picture, wire: asked.meterWire)
-            }, cancelled: cancelled(job))
+            }, cancelled: stop)
             for reading in report.readings {
                 onDelivery?(.metered(pair: r.frameID, index: reading.index, ev: reading.ev, key: reading.key))
             }
@@ -446,7 +527,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
             }
             let (frame, report) = try decoder.decode(DecodeAsk(url: r.source, isRAW: r.isRAW, settings: r.decode,
                                                                longEdge: r.longEdge, cut: r.cut, proxy: r.proxy, lens: r.lens),
-                                                     cancelled: cancelled(job))
+                                                     cancelled: stop)
             if let facts = report.rawExposure { onDelivery?(.rawExposure(frame: r.frameID, facts: facts)) }
             if let event = report.proxy { onDelivery?(.proxy(frame: r.frameID, event: event)) }
             if let generation {
@@ -474,7 +555,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         }
         let (frame, report) = try decoder.decode(DecodeAsk(url: r.source, isRAW: r.isRAW, settings: r.decode, longEdge: r.longEdge,
                                                            cut: r.cut, proxy: r.proxy, lens: r.lens),
-                                                 cancelled: cancelled(job))
+                                                 cancelled: stop)
         if let facts = report.rawExposure { onDelivery?(.rawExposure(frame: r.frameID, facts: facts)) }
         if let event = report.proxy { onDelivery?(.proxy(frame: r.frameID, event: event)) }
         if let wb = report.asShot, r.decode.readsCamera {
@@ -618,6 +699,9 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     func digital(_ job: RenderJob, device: MTLDevice) throws -> RenderedPixels? {
         guard let r = request(job.id), let geometry = r.digital, r.piece == nil, r.strip == nil else { return nil }
+        #if targetEnvironment(macCatalyst)
+        if job.kind.isCanvas { try ProxyPrefetchTicket.wait(for: nil, foreground: true, frame: job.frameID, cancelled: cancelled(job)) }
+        #endif
         let started = DispatchTime.now().uptimeNanoseconds
         // Its 场景 layers on the linear decode, by the engine node's expression (`SceneLayerHost`, RFC-052 §6.5).
         var layers: DigitalDecode.Layers?
@@ -644,6 +728,11 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         let h = try SceneLayerHost(device: device)
         hosts[ObjectIdentifier(device)] = h
         return h
+    }
+
+    func canDecodeAhead(_ job: RenderJob) -> Bool {
+        guard let r = request(job.id) else { return false }
+        return r.base == nil && r.piece == nil && r.strip == nil && r.digital == nil
     }
 
     func sourceKey(_ job: RenderJob) -> String {
@@ -883,8 +972,35 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                 if let answer = pixels.hdrCurve { onDelivery?(.hdrCurve(frame: r.frameID, stamp: r.stamp, answer: answer)) }
                 onDelivery?(.canvas(job: job.id, frame: r.frameID, image: image, stamp: r.stamp))
             case .keep:
-                let picture = try Self.write(image, frameID: r.frameID, stamp: r.stamp)
-                onDelivery?(.kept(job: job.id, frame: r.frameID, picture: picture))
+                if let admission = r.keepAdmission {
+                    // Transforms own their output buffers. Encoding retains those pixels while the
+                    // engine starts the next render; the feeder still waits for the completed file.
+                    let work = PreviewEncodingWork(image: image, jobID: job.id, frameID: r.frameID, stamp: r.stamp) { [weak self] result, seconds in
+                        guard let self else { return }
+                        let outcome: String
+                        switch result { case .success: outcome = "written"; case .failure(.cancelled): outcome = "cancelled"; case .failure: outcome = "failed" }
+                        self.onDelivery?(.previewWritten(job: job.id, seconds: seconds, outcome: outcome))
+                        guard self.acceptsKeep(job.id, frame: r.frameID) else {
+                            if case .success(let p) = result, let url = p.picture.fileURL { try? FileManager.default.removeItem(at: url) }; return
+                        }
+                        switch result {
+                        case .success(let picture): self.onDelivery?(.kept(job: job.id, frame: r.frameID, picture: picture))
+                        case .failure(.cancelled): break
+                        case .failure(let error): self.onDelivery?(.failed(job: job.id, frame: r.frameID, message: "\(error)"))
+                        }
+                    }
+                    lock.lock(); let wanted = requests[job.id] != nil
+                    if wanted { previewWrites[job.id] = work }; lock.unlock()
+                    if !wanted { work.cancel() }
+                    if !previewEncoder.submit(work, admission: admission) { previewEncoder.waitUntilIdle(); work.perform() }
+                } else {
+                    let began = DispatchTime.now().uptimeNanoseconds
+                    let picture = try Self.write(image, frameID: r.frameID, stamp: r.stamp)
+                    if job.kind == .importDevelop, job.tier == .preview {
+                        onDelivery?(.previewWritten(job: job.id, seconds: Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9, outcome: "written"))
+                    }
+                    onDelivery?(.kept(job: job.id, frame: r.frameID, picture: picture))
+                }
             case .export(let order):
                 // The frame's Enable HDR (`order.gainMap`): a gain map beside the unchanged picture, JPEG and HEIF
                 // only, of the curve this render's own session gave (`pixels.hdrCurve`). A slide's map is the ratio
@@ -892,27 +1008,15 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                 // where that rendition was not made. The map is never the export's failure: one that cannot be
                 // made or written leaves today's file, and the log says why.
                 let gainMap = order.gainMap ? exportMap(job, order, pixels, image: image, turns: r.turnsAfter) : nil
-                let written: ExportWriter.Written
-                do {
-                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
-                                                     metadataFrom: order.metadataFrom, gainMap: gainMap, layout: order.hdrLayout)
-                } catch where gainMap != nil {
-                    log.error("the file with its gain map was not written (\(String(describing: error), privacy: .public)); written again without it")
-                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
-                                                     metadataFrom: order.metadataFrom)
-                }
-                if gainMap != nil {
-                    Log.note(.export, "written with a gain map", ["hdr": written.hdr ?? "dropped", "write_s": (written.seconds * 100).rounded() / 100,
-                                                                  "phases": written.phases, "picture": "\(image.bitsPerComponent)/\(image.bitsPerPixel) bpc/bpp, info \(image.bitmapInfo.rawValue), \((image.colorSpace?.name as String?) ?? "?")"])
-                }
-                #if DEBUG
-                if let gainMap, written.hdr != nil { HDRGainMap.exportWitness?(written.url, gainMap) }
-                #endif
-                let layered = order.layers.map { ", \($0.layers.count) finished-stage mask layer\($0.layers.count == 1 ? "" : "s")" } ?? ""
-                let edited = (order.adjustments.map { $0.isActive ? ", edited after the print (" + $0.changedTools.map(\.rawValue).joined(separator: ", ") + ")" : "" } ?? "") + layered
-                let hdr = written.hdr.map { ", HDR " + $0 } ?? ""
-                log.info("exported \(order.url.lastPathComponent, privacy: .public): \(written.size.width) x \(written.size.height), \(order.format.rawValue, privacy: .public) \(order.format.bitDepth)-bit in \(order.colour.engineName, privacy: .public)\(edited, privacy: .public)\(hdr, privacy: .public), \(Double(written.bytes) / 1_048_576, format: .fixed(precision: 1)) MB, written in \(written.seconds, format: .fixed(precision: 2)) s")
-                exported(job.id, .written(written))
+                let work = ExportEncodingWork(image: image, order: order, map: gainMap)
+                // Publish ownership BEFORE dispatch. Both admission and serial fallback complete this
+                // same ticket; preview traffic cannot take an export's slot or its result.
+                lock.lock(); let wanted = requests[job.id] != nil
+                if wanted { encoding[job.id] = work }; lock.unlock()
+                if !wanted { work.cancel() }
+                let admitted = order.encodingAdmission.map { exportEncoder.submit(work, admission: $0) } ?? false
+                if !admitted { _ = exportEncoder.serial(work) }
+
             case .card:
                 // Kept for the service to take when the job has ended (`takeCard`), as an export's file is.
                 let made = try Self.card(image, size: StockPreviewSize.cover(PixelSize(width: image.width, height: image.height)))
@@ -926,12 +1030,16 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         } catch {
             // Stopped by an edit (the zoom's write): nothing to say, the job ends as cancelled.
             if let e = error as? EngineError, e == .cancelled { return }
+            if job.kind == .importDevelop, job.tier == .preview {
+                onDelivery?(.previewWritten(job: job.id, seconds: 0, outcome: "failed"))
+            }
             let message: String
             if let e = error as? EngineError, case .failed(let m) = e { message = m }
             else if let e = error as? EngineError, case .resource(let m) = e { message = m }
             else { message = "\(error)" }
             log.error("the picture of \(job.kind.rawValue, privacy: .public) could not be made: \(message, privacy: .public)")
             if case .export = r.purpose {
+                lock.lock(); exportErrors[job.id] = message; lock.unlock()
                 // The page's own words; the engine's and the encoder's are in the log.
                 exported(job.id, .failed((error as? ExportWriter.Failure)?.text ?? "The picture could not be made into a file"))
             }
@@ -1081,21 +1189,72 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     /// folder, and making it, are `LibraryPreviews.write`'s (held to its rules
     /// by `tools/storage_selftest.swift`): a library's folder is never made
     /// where the library is not.
-    static func write(_ image: CGImage, frameID: UUID, stamp: String) throws -> DevelopedPicture {
+    static func write(_ image: CGImage, frameID: UUID, stamp: String, version: UUID? = nil) throws -> DevelopedPicture {
         let kept = LibraryPreviews.write(for: frameID, fallback: ImportService.previews) { folder -> DevelopedPicture? in
             for (type, ext) in [(UTType.heic, "heic"), (UTType.jpeg, "jpg")] {
-                let url = ImportService.developedURL(frameID: frameID, stamp: stamp, fileExtension: ext, in: folder)
-                guard let dest = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else { continue }
+                // Separate in-flight versions never overwrite/delete one another on Stop or re-paste.
+                let name = version.map { stamp + "-" + $0.uuidString } ?? stamp
+                let url = ImportService.developedURL(frameID: frameID, stamp: name, fileExtension: ext, in: folder)
+                let partial = folder.appendingPathComponent("." + url.lastPathComponent + "." + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: partial) }
+                guard let dest = CGImageDestinationCreateWithURL(partial as CFURL, type.identifier as CFString, 1, nil) else { continue }
                 CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
                 if CGImageDestinationFinalize(dest) {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        do { _ = try FileManager.default.replaceItemAt(url, withItemAt: partial) } catch { continue }
+                    }
+                    else { do { try FileManager.default.moveItem(at: partial, to: url) } catch { continue } }
+                    guard FileManager.default.fileExists(atPath: url.path) else { continue }
                     return DevelopedPicture(picture: .file(url), size: PixelSize(width: image.width, height: image.height), stamp: stamp)
                 }
-                try? FileManager.default.removeItem(at: url)
             }
             return nil
         }
         guard let kept else { throw EngineError.failed("the developed picture could not be written") }
         return kept
+    }
+}
+/// Each work item owns the transformed CGImage until ImageIO finishes. Only the encoding worker
+/// touches its image; cancellation/result use the lock. Its preview pool admits at most two encoders.
+private final class PreviewEncodingWork: ImageEncodingWork, @unchecked Sendable {
+    let jobID: UUID, frameID: UUID
+    let reservedBytes: UInt64
+    private let stamp: String
+    private var image: CGImage?
+    private let finish: @Sendable (Result<DevelopedPicture, EngineError>, Double) -> Void
+    private let lock = NSLock(), done = DispatchGroup()
+    private var cancelled = false
+    private var answer: Result<DevelopedPicture, EngineError>?
+    init(image: CGImage, jobID: UUID, frameID: UUID, stamp: String,
+         finish: @escaping @Sendable (Result<DevelopedPicture, EngineError>, Double) -> Void) {
+        self.image = image; self.jobID = jobID; self.frameID = frameID; self.stamp = stamp; self.finish = finish
+        reservedBytes = UInt64(image.bytesPerRow * image.height) * 3 + (64 << 20)
+        done.enter()
+    }
+    var result: Result<DevelopedPicture, EngineError>? { lock.lock(); defer { lock.unlock() }; return answer }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    func value() async -> Result<DevelopedPicture, EngineError> {
+        await withCheckedContinuation { c in
+            done.notify(queue: .global(qos: .userInitiated)) { [self] in c.resume(returning: result ?? .failure(.cancelled)) }
+        }
+    }
+    func perform() {
+        let began = DispatchTime.now().uptimeNanoseconds
+        var made: Result<DevelopedPicture, EngineError> = autoreleasepool {
+            lock.lock(); let stop = cancelled; lock.unlock()
+            guard !stop, let image else { return .failure(.cancelled) }
+            do { return .success(try EngineHost.write(image, frameID: frameID, stamp: stamp, version: jobID)) }
+            catch { return .failure((error as? EngineError) ?? .failed("\(error)")) }
+        }
+        image = nil
+        lock.lock()
+        if cancelled {
+            if case .success(let p) = made, let url = p.picture.fileURL { try? FileManager.default.removeItem(at: url) }
+            made = .failure(.cancelled)
+        }
+        answer = made; lock.unlock()
+        finish(made, Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9)
+        done.leave()
     }
 }
 #endif

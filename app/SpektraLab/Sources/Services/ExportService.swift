@@ -107,6 +107,7 @@ final class ExportService {
     @ObservationIgnored private let darkroom: EngineRouter?
     @ObservationIgnored private var jobs: [UUID: LibraryFrame.ID] = [:]
     @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var planned: (frame: LibraryFrame, size: ExportRecipe.Size, cap: Double, cropIsFrame: Bool, made: Prepared)?
     /// Settings' *Crop re-maps the frame* (`AppSettings.cropRemapsFrame`), set by the app's model: the
     /// film's size the plan follows the cut from is the one the develop page was sent
@@ -128,6 +129,7 @@ final class ExportService {
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
     }
 
+    var batchIdentity: UUID { generation }
     var isExporting: Bool { batch.map { !$0.finished } ?? false }
 
     /// Where every batch's folder is.
@@ -245,8 +247,9 @@ final class ExportService {
 
     /// Stop: the frame under way is cancelled and the rest are not started.
     func stop() {
+        generation = UUID()
         worker?.cancel(); worker = nil
-        for id in jobs.keys { scheduler.cancel(id) }
+        for id in jobs.keys { scheduler.cancel(id); darkroom?.forget(id) }
         jobs = [:]
         guard var b = batch else { return }
         for i in b.items.indices {
@@ -271,143 +274,228 @@ final class ExportService {
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
     }
 
+    private struct Flight {
+        let index: Int
+        let job: RenderJob
+        let frame: LibraryFrame
+        let made: Prepared
+        let began: Date
+        let fetched: Double?
+    }
+
+    private func allowsPipeline(_ frame: LibraryFrame) -> Bool {
+        // Photos working copies and composite sessions retain their original serial ownership rules.
+        !frame.isComposite && !frame.readsFromPhotos && frame.original.isAvailable && !frame.isDemo
+    }
+
+    private func fits(_ next: Flight, beside flights: [Flight]) -> Bool {
+        guard allowsPipeline(next.frame), flights.allSatisfy({ allowsPipeline($0.frame) }) else { return false }
+        var price = scheduler.costModel.estimate(next.job, mode: .whole)
+        for f in flights {
+            let c = scheduler.costModel.estimate(f.job, mode: .whole)
+            price.peakBytes += c.peakBytes; price.phoneBytes += c.phoneBytes
+        }
+        // Owned output plus codec scratch can overlap the queued decodes/renders.
+        let outputs = ([next] + flights).reduce(UInt64(0)) { $0 + UInt64($1.made.plan.output.width * $1.made.plan.output.height) * 24 + (64 << 20) }
+        price.peakBytes += outputs; price.phoneBytes += outputs
+        return scheduler.budgetNow().budget.fits(price)
+    }
+
     private func run() async {
         guard let count = batch?.items.count, let recipe = batch?.recipe else { return }
-        let folder = batch?.folder
-        for i in 0..<count {
-            guard !Task.isCancelled, let item = batch?.items[i], var frame = library.frame(item.id) else { return }
-            batch?.index = i
-            let began = Date()
-            var fetched: Double?
-            // An original that stays in Photos is brought here before its export is planned from it.
-            if let darkroom, darkroom.isAway(frame) {
-                let brought = await darkroom.bring(frame, asked: true)
-                guard !Task.isCancelled else { return }
-                fetched = Date().timeIntervalSince(began)
-                guard brought == .here, let now = library.frame(item.id) else {
-                    set(i, .notSaved(brought.words))
-                    Log.exported(frame, recipe: recipe, made: nil, outcome: "not saved", why: brought.words,
-                                 seconds: Date().timeIntervalSince(began), brought: fetched)
-                    continue
+        let folder = batch?.folder, token = generation
+        var next = 0, flights: [Flight] = [], deferred: Flight?
+        while next < count || !flights.isEmpty || deferred != nil {
+            guard !Task.isCancelled, generation == token else { return }
+            // Three stages: previous encode, current render, next queued decode. A tight budget
+            // drains the current flight before another is submitted, giving the old serial path.
+            while flights.count < 3 && (next < count || deferred != nil) {
+                if !flights.isEmpty {
+                    if !flights.allSatisfy({ allowsPipeline($0.frame) }) { break }
+                    if deferred == nil, let id = batch?.items[next].id, let f = library.frame(id), !allowsPipeline(f) { break }
                 }
-                frame = now
-            }
-            // A RAW is held to its file before its export is planned from it. A frame a build
-            // before 2026-10-12 took for its embedded preview's size was written at that size —
-            // 1,616 x 1,080 of a 33 MP file — while the whole RAW was decoded with a plan for the
-            // small one, 4 GB where half a gigabyte was planned (`Originals.holdToItsFile`).
-            if let darkroom, await darkroom.holdToItsFile(frame) {
-                guard !Task.isCancelled else { return }
-                if let now = library.frame(item.id) { frame = now }
-            }
-            // Its lens correction resolved, as its page resolves it (`LensResolver`), so the file is the canvas's picture.
-            if let darkroom { _ = await darkroom.resolveLens(frame) }
-            guard !Task.isCancelled else { return }
-            // Planned afresh: what the sheet planned may be of a file that was not here then.
-            planned = nil
-            let made = prepared(frame, recipe)
-            // Enable HDR (the export round, D8): a gain map of the curve the export's own
-            // render gives, or a slide's second rendition (`HDRGain`); neither, no map, and the log says why.
-            let hdr = HDRGain.export(for: frame.edit, format: recipe.format)
-            if let why = hdr.why { log.info("\(item.fileName, privacy: .public): HDR on, no gain map: \(why, privacy: .public)") }
-            // A pair's frames are not rendered twice: its map is the curve's.
-            let slideHeadroom = frame.pair == nil ? hdr.slideHeadroom : nil
-            // The log's line for this item, once it has ended.
-            func noted(_ outcome: String, _ why: String? = nil, file: URL? = nil, hdr: String? = nil) {
-                Log.exported(frame, recipe: recipe, made: made, outcome: outcome, why: why,
-                             seconds: Date().timeIntervalSince(began), file: file, brought: fetched, hdr: hdr)
-            }
-            // A frame the host cuts renders in bands like any other; one whose
-            // cut is left to the engine is one piece: planned whole, or it waits.
-            // A pair whose frames print as their own is that many prints more of the same negative.
-            let job = RenderJob(frameID: item.id, kind: .export, tier: made.fromPreview ? .preview : .full,
-                                canvas: made.plan.engineCanvas, what: item.fileName, decodesOriginal: true,
-                                bandable: !made.plan.engineCuts, original: made.plan.decoded,
-                                printLayers: darkroom?.printLayers(frame, edit: frame.edit) ?? 0,
-                                // 135 Full Width's frame has more pixels than its film (`ExportPlan.opens`).
-                                opens: made.plan.opens,
-                                gainMap: hdr.map, gainMaps: recipe.hdrLayoutInEffect == .iso ? 1 : 2,
-                                hdrRendition: slideHeadroom != nil,
-                                scenePlanes: frame.isComposite ? 0 : SceneLayerWire.priced(frame.edit.layers, source: frame.originalSize).planes,
-                                scenePlaneBytes: frame.isComposite ? 0 : SceneLayerWire.priced(frame.edit.layers, source: frame.originalSize).bytes)
-            if let folder {
-                guard let source = made.source, let darkroom else {
-                    // A pair with an empty hole, or one whose frame has left the library, is
-                    // not exported (the desktop's answer B9), and says which it is.
-                    // A double exposure with a layer empty, or its photographs gone, the same (R10, gap G2).
-                    let why = frame.pair.flatMap { PairWords.exportRefusal($0) { [library] in library.frame($0.frame) != nil } }
-                        ?? frame.double.flatMap { DoubleWords.exportRefusal($0) { [library] in library.frame($0) != nil } }
-                    set(i, .notSaved(why ?? "Nothing to develop it from"))
-                    noted("not saved", why ?? "Nothing to develop it from")
-                    continue
+                let candidate: Flight?
+                if let held = deferred { candidate = held; deferred = nil }
+                else { candidate = await prepare(next, recipe: recipe, folder: folder); next += 1 }
+                guard !Task.isCancelled, generation == token else {
+                    if let candidate { darkroom?.forget(candidate.job.id) }; return
                 }
-                // Every export bakes Edit's Light, Curve and Colour (design/v5 §3.5): the frame's layer as it stands.
-                let order = ExportOrder(format: recipe.format, colour: recipe.colour, quality: recipe.quality,
-                                        url: folder.appendingPathComponent(item.fileName), metadataFrom: source,
-                                        adjustments: frame.edit.editPassActs ? frame.edit.adjustments : nil,
-                                        layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
-                                        printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,
-                                        hdrLayout: recipe.hdrLayoutInEffect)
-                darkroom.prepareExport(job, frame: frame, source: source, isRAW: made.isRAW, plan: made.plan, order: order)
+                guard let candidate else { continue }
+                jobs[candidate.job.id] = candidate.frame.id
+                if !flights.isEmpty, !fits(candidate, beside: flights) { deferred = candidate; break }
+                scheduler.submit(candidate.job)
+                flights.append(candidate)
             }
-            jobs[job.id] = item.id
-            let watcher = Task { [weak self] in
-                // The scheduler's view of the job, mirrored into the sheet.
-                while !Task.isCancelled {
-                    if let s = self?.scheduler.snapshots.first(where: { $0.id == job.id }) {
-                        switch s.state {
-                        case .running(let p): self?.set(i, .running(p))
-                        case .waiting(let why): self?.set(i, .waiting(why))
-                        case .queued: self?.set(i, .waiting(.queued))
-                        default: break
-                        }
-                    }
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                }
+            guard !flights.isEmpty else { continue }
+            let first = flights.removeFirst()
+            batch?.index = first.index
+            await complete(first, recipe: recipe, folder: folder, token: token)
+        }
+        darkroom?.originals?.copies.trim()
+    }
+
+    private func prepare(_ i: Int, recipe: ExportRecipe, folder: URL?) async -> Flight? {
+        guard !Task.isCancelled, let item = batch?.items[i], var frame = library.frame(item.id) else { return nil }
+        let began = Date()
+        var fetched: Double?
+        // An original that stays in Photos is brought here before its export is planned from it.
+        if let darkroom, darkroom.isAway(frame) {
+            let brought = await darkroom.bring(frame, asked: true)
+            guard !Task.isCancelled else { return nil }
+            fetched = Date().timeIntervalSince(began)
+            guard brought == .here, let now = library.frame(item.id) else {
+                set(i, .notSaved(brought.words))
+                Log.exported(frame, recipe: recipe, made: nil, outcome: "not saved", why: brought.words,
+                             seconds: Date().timeIntervalSince(began), brought: fetched)
+                return nil
             }
-            scheduler.submit(job)
-            let outcome = await scheduler.outcome(of: job.id)
-            watcher.cancel()
-            jobs[job.id] = nil
-            let file = darkroom?.takeExport(job.id)
-            darkroom?.forget(job.id)
-            switch outcome {
-            case .finished:
-                guard folder != nil else { set(i, .done); continue }       // the simulation: its time, and no file
-                switch file {
-                case .written(let written):
-                    batch?.items[i].size = written.size
-                    batch?.items[i].file = written.url
-                    // Files and Share are the system's own sheets, shown over Exporting when the batch
-                    // has ended, so the file waits in the batch's folder.
-                    set(i, .done)
-                    noted("saved", file: written.url, hdr: written.hdr)
-                case .failed(let why):
-                    set(i, .notSaved(why))
-                    noted("not saved", why)
-                case nil:
-                    set(i, .notSaved("The file was not written"))
-                    noted("not saved", "The file was not written")
-                }
-            case .cancelled:
-                if let written = file, case .written(let w) = written { try? FileManager.default.removeItem(at: w.url) }
-                set(i, .stopped)
-                noted("stopped")
-                return
-            case .failed(let message):
-                // The engine's words may name a profile: they go to the log, not to the page.
-                log.error("the export of \(item.fileName, privacy: .public) failed: \(message, privacy: .public)")
-                set(i, .failed(""))
-                noted("failed", message)
+            frame = now
+        }
+        // A RAW is held to its file before its export is planned from it. A frame a build
+        // before 2026-10-12 took for its embedded preview's size was written at that size —
+        // 1,616 x 1,080 of a 33 MP file — while the whole RAW was decoded with a plan for the
+        // small one, 4 GB where half a gigabyte was planned (`Originals.holdToItsFile`).
+        if let darkroom, await darkroom.holdToItsFile(frame) {
+            guard !Task.isCancelled else { return nil }
+            if let now = library.frame(item.id) { frame = now }
+        }
+        // Its lens correction resolved, as its page resolves it (`LensResolver`), so the file is the canvas's picture.
+        if let darkroom { _ = await darkroom.resolveLens(frame) }
+        guard !Task.isCancelled else { return nil }
+        // Planned afresh: what the sheet planned may be of a file that was not here then.
+        planned = nil
+        let made = prepared(frame, recipe)
+        // Enable HDR (the export round, D8): a gain map of the curve the export's own
+        // render gives, or a slide's second rendition (`HDRGain`); neither, no map, and the log says why.
+        let hdr = HDRGain.export(for: frame.edit, format: recipe.format)
+        if let why = hdr.why { log.info("\(item.fileName, privacy: .public): HDR on, no gain map: \(why, privacy: .public)") }
+        // A pair's frames are not rendered twice: its map is the curve's.
+        let slideHeadroom = frame.pair == nil ? hdr.slideHeadroom : nil
+        // The log's line for this item, once it has ended.
+        func noted(_ outcome: String, _ why: String? = nil, file: URL? = nil, hdr: String? = nil) {
+            Log.exported(frame, recipe: recipe, made: made, outcome: outcome, why: why,
+                         seconds: Date().timeIntervalSince(began), file: file, brought: fetched, hdr: hdr)
+        }
+        // A frame the host cuts renders in bands like any other; one whose
+        // cut is left to the engine is one piece: planned whole, or it waits.
+        // A pair whose frames print as their own is that many prints more of the same negative.
+        let job = RenderJob(frameID: item.id, kind: .export, tier: made.fromPreview ? .preview : .full,
+                            canvas: made.plan.engineCanvas, what: item.fileName, decodesOriginal: true,
+                            bandable: !made.plan.engineCuts, original: made.plan.decoded,
+                            printLayers: darkroom?.printLayers(frame, edit: frame.edit) ?? 0,
+                            // 135 Full Width's frame has more pixels than its film (`ExportPlan.opens`).
+                            opens: made.plan.opens,
+                            gainMap: hdr.map, gainMaps: recipe.hdrLayoutInEffect == .iso ? 1 : 2,
+                            hdrRendition: slideHeadroom != nil,
+                            scenePlanes: frame.isComposite ? 0 : SceneLayerWire.priced(frame.edit.layers, source: frame.originalSize).planes,
+                            scenePlaneBytes: frame.isComposite ? 0 : SceneLayerWire.priced(frame.edit.layers, source: frame.originalSize).bytes)
+        if let folder {
+            guard let source = made.source, let darkroom else {
+                // A pair with an empty hole, or one whose frame has left the library, is
+                // not exported (the desktop's answer B9), and says which it is.
+                // A double exposure with a layer empty, or its photographs gone, the same (R10, gap G2).
+                let why = frame.pair.flatMap { PairWords.exportRefusal($0) { [library] in library.frame($0.frame) != nil } }
+                    ?? frame.double.flatMap { DoubleWords.exportRefusal($0) { [library] in library.frame($0) != nil } }
+                set(i, .notSaved(why ?? "Nothing to develop it from"))
+                noted("not saved", why ?? "Nothing to develop it from")
+                return nil
+            }
+            // Every export bakes Edit's Light, Curve and Colour (design/v5 §3.5): the frame's layer as it stands.
+            var order = ExportOrder(format: recipe.format, colour: recipe.colour, quality: recipe.quality,
+                                    url: folder.appendingPathComponent(item.fileName), metadataFrom: source,
+                                    adjustments: frame.edit.editPassActs ? frame.edit.adjustments : nil,
+                                    layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
+                                    printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,
+                                    hdrLayout: recipe.hdrLayoutInEffect)
+            if allowsPipeline(frame), !made.fromPreview {
+                var reserve = scheduler.costModel.estimate(job, mode: .whole)
+                reserve.peakBytes *= 2; reserve.phoneBytes *= 2
+                order.encodingAdmission = ExportEncodingAdmission(reserve: reserve, frontend: scheduler.frontend, tuning: scheduler.tuning)
+            }
+            guard darkroom.prepareExport(job, frame: frame, source: source, isRAW: made.isRAW, plan: made.plan, order: order) else {
+                set(i, .notSaved("Nothing to develop it from")); return nil
             }
         }
-        // Nothing of the batch is being read any more: the working copies go back within their limit.
-        darkroom?.originals?.copies.trim()
+        return Flight(index: i, job: job, frame: frame, made: made, began: began, fetched: fetched)
+    }
+
+    private func complete(_ flight: Flight, recipe: ExportRecipe, folder: URL?, token: UUID) async {
+        let i = flight.index, job = flight.job, frame = flight.frame, made = flight.made
+        let began = flight.began, fetched = flight.fetched
+        let watcher = Task { [weak self] in
+            while !Task.isCancelled {
+                guard self?.generation == token else { return }
+                if let s = self?.scheduler.snapshot(jobID: job.id) {
+                    switch s.state {
+                    case .running(let p): self?.set(i, .running(p))
+                    case .waiting(let why): self?.set(i, .waiting(why))
+                    default: break
+                    }
+                } else { self?.set(i, .running(RenderProgress(stage: .save, fraction: 0.97))) }
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+        }
+        let outcome = await scheduler.outcome(of: job.id)
+        let file = await darkroom?.awaitExport(job.id)
+        let detail = darkroom?.exportFailureDetail(job.id)
+        watcher.cancel(); jobs[job.id] = nil; darkroom?.forget(job.id)
+        guard !Task.isCancelled, generation == token else {
+            if case .written(let w)? = file { try? FileManager.default.removeItem(at: w.url) }
+            return
+        }
+        func noted(_ outcome: String, _ why: String? = nil, file: URL? = nil, hdr: String? = nil) {
+            Log.exported(frame, recipe: recipe, made: made, outcome: outcome, why: why,
+                         seconds: Date().timeIntervalSince(began), file: file, brought: fetched, hdr: hdr)
+        }
+        guard let item = batch?.items[i] else { return }
+        switch outcome {
+        case .finished:
+            guard folder != nil else { set(i, .done); return }       // the simulation: its time, and no file
+            switch file {
+            case .written(let written):
+                batch?.items[i].size = written.size
+                batch?.items[i].file = written.url
+                MacPerfProbe.shared?.exported(i, file: written.url)
+                // Files and Share are the system's own sheets, shown over Exporting when the batch
+                // has ended, so the file waits in the batch's folder.
+                set(i, .done)
+                noted("saved", file: written.url, hdr: written.hdr)
+            case .failed(let why):
+                probeFailure(i, detail ?? why)
+                set(i, .notSaved(why))
+                noted("not saved", why)
+            case nil:
+                probeFailure(i, detail ?? "The file was not written")
+                set(i, .notSaved("The file was not written"))
+                noted("not saved", "The file was not written")
+            }
+        case .cancelled:
+            if let written = file, case .written(let w) = written { try? FileManager.default.removeItem(at: w.url) }
+            set(i, .stopped)
+            noted("stopped")
+            return
+        case .failed(let message):
+            // The engine's words may name a profile: they go to the log, not to the page.
+            log.error("the export of \(item.fileName, privacy: .public) failed: \(message, privacy: .public)")
+            probeFailure(i, detail ?? message)
+            set(i, .failed(""))
+            noted("failed", message)
+        }
     }
 
     private func set(_ i: Int, _ state: Item.State) {
         guard var b = batch, b.items.indices.contains(i), b.items[i].state != state else { return }
+        switch state {
+        case .notSaved(let why), .failed(let why): probeFailure(i, why)
+        case .stopped: probeFailure(i, "Stopped")
+        default: break
+        }
         b.items[i].state = state
         batch = b
+    }
+    private func probeFailure(_ i: Int, _ message: String) {
+        guard let probe = MacPerfProbe.shared, let items = batch?.items, items.indices.contains(i) else { return }
+        let item = items[i]
+        probe.exportFailed(i, file: library.frame(item.id)?.fileName ?? item.fileName, message: message)
     }
 }

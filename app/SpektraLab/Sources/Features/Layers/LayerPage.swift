@@ -29,7 +29,7 @@ struct LayerPictureColumn: View {
     }
     /// A section's folding header, as the column's (`ColumnSectionHeader`), with what trails it.
     private func header<A: View>(_ section: LayerSection, _ title: String, rule: Bool = true, @ViewBuilder accessory: @escaping () -> A) -> some View {
-        ColumnSectionHeader(title: title, folded: folded(section), id: "layers." + section.rawValue, rule: rule,
+        FilmLabSectionHeader(title: title, folded: folded(section), id: "layers." + section.rawValue, rule: rule,
                             toggleFold: { toggle(section) }, accessory: accessory)
     }
     private func header(_ section: LayerSection, _ title: String, rule: Bool = true) -> some View {
@@ -58,7 +58,9 @@ struct LayerPictureColumn: View {
             case .film, .standsDown, .mask, .watermark: EmptyView()
             case .empty: empty
             case .picture(let sections):
-                ForEach(sections, id: \.self) { section in self.section(section) }
+                ForEach(sections, id: \.self) { section in
+                    VStack(spacing: 0) { self.section(section) }.filmLabAdjustmentCard()
+                }
                 LayerFilmLink(session: session)
             }
         }
@@ -101,7 +103,7 @@ struct LayerPictureColumn: View {
     /// 摆放: where the picture lies, and the way in.
     @ViewBuilder private var arrange: some View {
         header(.arrange, L("Arrange"), rule: false) { summary(placedText) }
-        if !folded(.arrange) {
+        FilmLabFoldBody(open: !folded(.arrange)) {
             HStack(spacing: 8) {
                 Chip(title: L("Arrange") + "…", height: 26, size: 12.5, padding: 12) {
                     stage.arranging = .init(frame: frame.id, pick: pick)
@@ -141,7 +143,7 @@ struct LayerPictureColumn: View {
                 }
                 .padding(.trailing, 16)
             }
-            if !folded(.exposure) {
+            FilmLabFoldBody(open: !folded(.exposure)) {
             ValueSlider(title: L("Exposure"),
                         value: Binding(get: { hole.exposureEV },
                                        set: { ev in model.changePair(frame.id) { piece, look in piece.exposure(ev, of: side, look: &look.params) } }),
@@ -156,13 +158,13 @@ struct LayerPictureColumn: View {
     /// under it (R4). Moving one moves Balance, and the line says where to.
     @ViewBuilder private var advanced: some View {
         if case .double(let double) = piece, case .exposure(let position) = pick, let exposure = double[position] {
-            ColumnSectionHeader(title: L("Advanced"), folded: !advancedOpen, id: "layers.advanced",
+            FilmLabSectionHeader(title: L("Advanced"), folded: !advancedOpen, id: "layers.advanced",
                                 toggleFold: { advancedOpen.toggle() }) {
                 // Folded, the line still says what is under it: this exposure's own stops.
                 summary(L("Exposure") + " " + Fmt.signed(exposure.exposureEV, decimals: 2))
             }
             .accessibilityIdentifier("layers.page.advanced")
-            if advancedOpen {
+            FilmLabFoldBody(open: advancedOpen) {
                 ValueSlider(title: L("Exposure"),
                             value: Binding(get: { exposure.exposureEV }, set: { model.setDoubleExposure(frame.id, position, ev: $0) }),
                             range: DoubleExposure.exposureRange, rest: DoubleExposure.madeEV, step: 0.05,
@@ -215,7 +217,7 @@ struct LayerPictureColumn: View {
                 .accessibilityLabel(L("Date Back on this frame"))
                 .accessibilityIdentifier("layers.page.date")
             }
-            if !folded(.dateBack) {
+            FilmLabFoldBody(open: !folded(.dateBack)) {
             Note(dated && back.style == .data && !pair.wearsFilmEdge ? L("Data needs Film Edge")
                  : PairWords.dateNote(back, strip: pair.wearsFilmEdge))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -229,7 +231,7 @@ struct LayerPictureColumn: View {
         let free = mayChange || photograph == nil
         let removable = free && otherHeld
         header(.photograph, L("Photograph"))
-        if !folded(.photograph) {
+        FilmLabFoldBody(open: !folded(.photograph)) {
         HStack(spacing: 10) {
             Group {
                 if let photograph { FramePicture(picture: photograph.picture, pointSize: 44) } else { Theme.card }
@@ -372,7 +374,7 @@ struct LayerWhiteBalance: View {
         let d = decode
         let reaches = reach.reaches
         VStack(spacing: 0) {
-            ColumnSectionHeader(title: L("White Balance"), folded: folded, id: "layers.whiteBalance", toggleFold: toggleFold) {
+            FilmLabSectionHeader(title: L("White Balance"), folded: folded, id: "layers.whiteBalance", toggleFold: toggleFold) {
                 RoundButton(diameter: 22, label: L("As Shot"), action: {
                     change { d in d.setAsShot(camera: subject.flatMap { camera[$0.id] }) }
                     lifted()
@@ -380,7 +382,7 @@ struct LayerWhiteBalance: View {
                 .rowEnabled(reaches && !d.isAsShot)
                 .padding(.trailing, 16)
             }
-            if !folded {
+            FilmLabFoldBody(open: !folded) {
                 Group {
                     // The scales' tints are Decode's own (`ScenePanel`): where each slider takes the picture.
                     ValueSlider(title: L("Temperature"), value: binding(\.temperature), range: 2000...10000, rest: 5500, step: 50,

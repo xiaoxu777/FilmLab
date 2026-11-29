@@ -233,6 +233,7 @@ struct MacSettingsPopUpFace: View {
 /// The page's buttons at macOS's sizes (the import page's): the primary one in the accent, the others on
 /// `Theme.card`, a destructive one in the danger red.
 struct MacSettingsButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     enum Kind { case primary, plain, destructive }
     var kind: Kind = .plain
     @Environment(\.isEnabled) private var enabled
@@ -246,6 +247,8 @@ struct MacSettingsButtonStyle: ButtonStyle {
             .background(kind == .primary ? Theme.accent : Theme.card,
                         in: RoundedRectangle(cornerRadius: MacMetric.pt(5), style: .continuous))
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : Theme.disabledOpacity)
+            .scaleEffect(configuration.isPressed && !FilmLabSpring.reduced(reduce) ? 0.97 : 1)
+            .animation(FilmLabSpring.press(reduce: reduce), value: configuration.isPressed)
             .fixedSize()
             .contentShape(Rectangle())
     }
@@ -273,6 +276,8 @@ struct MacSettingsField: View {
 
 /// The same hit area and selection colour for every small set of choices in Settings.
 struct MacSettingsSegments<Value: Hashable>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Namespace private var thumb
     let label: String
     let options: [(Value, String)]
     @Binding var selection: Value
@@ -285,16 +290,21 @@ struct MacSettingsSegments<Value: Hashable>: View {
                         .foregroundStyle(selection == option.0 ? Theme.onSelection : Theme.secondaryText)
                         .padding(.horizontal, MacMetric.pt(12))
                         .frame(minHeight: MacMetric.pt(MacSettingsMetric.control))
-                        .background(selection == option.0 ? Theme.accent : .clear,
-                                    in: RoundedRectangle(cornerRadius: MacMetric.pt(6)))
+                        .background {
+                            if selection == option.0 {
+                                RoundedRectangle(cornerRadius: MacMetric.pt(6)).fill(Theme.accent)
+                                    .matchedGeometryEffect(id: "thumb", in: thumb, properties: FilmLabSpring.reduced(reduce) ? [] : .frame)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle(scale: 0.97))
                 .accessibilityAddTraits(selection == option.0 ? .isSelected : [])
             }
         }
         .padding(MacMetric.pt(3))
         .background(Theme.field, in: RoundedRectangle(cornerRadius: MacMetric.pt(9)))
+        .animation(FilmLabSpring.select(reduce: reduce), value: selection)
         .accessibilityElement(children: .contain).accessibilityLabel(label)
     }
 }

@@ -219,8 +219,17 @@ final class EngineRouter {
     /// all the same (it is developed when asked once the disk is back, `prepare` refusing meanwhile).
     func needsDevelop(_ frame: LibraryFrame) -> Bool {
         guard let kept = frame.shownDevelop else { return true }
-        guard let stamp = stamp(frame, edit: frame.edit, longEdge: frame.previewDevelopLongEdge(frame.edit), evenAway: true) else { return false }
+        let edge = batchPreviewLongEdge(frame) != nil && kept.size.longEdge < frame.previewSize.longEdge ? kept.size.longEdge : frame.previewDevelopLongEdge(frame.edit)
+        guard let stamp = stamp(frame, edit: frame.edit, longEdge: edge, evenAway: true) else { return false }
         return kept.stamp != stamp
+    }
+
+    /// 1,024 px covers the Mac's grid/strip at Retina scale. Crops, film canvases and mask layers
+    /// keep their established sizing; Develop always opens its own full preview session.
+    func batchPreviewLongEdge(_ frame: LibraryFrame) -> Int? {
+        guard !frame.isComposite, !frame.readsFromPhotos, !frame.edit.filmEdge.effective,
+              frame.edit.geometry.isIdentity, frame.edit.layers == nil else { return nil }
+        return min(1024, frame.previewSize.longEdge)
     }
 
     /// What a develop of `edit` at this size would be stamped, or nil where no
@@ -320,6 +329,25 @@ final class EngineRouter {
         guard let ask = proxy(frame, decode: decode, longEdge: longEdge), let copies = originals?.copies else { return false }
         return copies.hasProxy(ask.url)
     }
+
+    #if targetEnvironment(macCatalyst) && SPK_ENGINE
+    /// Exactly prepare(.canvas)'s source, lens, decode and size key, without registering a render.
+    func neighbourProxy(_ frame: LibraryFrame, showsFilmEdge: Bool) -> DecodeAsk? {
+        var edit = OpenFrameSession.pageEdit(of: frame)
+        if !showsFilmEdge { edit.filmEdge.active = false; edit.dateBack.active = false; edit.watermarks = [] }
+        let edge = frame.previewDevelopLongEdge(edit)
+        let lens = lensNow(frame, decode: edit.decode)
+        guard spk != nil, !frame.isComposite, !frame.readsFromPhotos, edit.appliesFilm, isHere(frame),
+              let source = frame.developSource, let proxy = proxy(frame, decode: edit.decode, longEdge: edge, lens: lens) else { return nil }
+        return DecodeAsk(url: source, isRAW: true, settings: edit.decode, longEdge: edge, proxy: proxy,
+                         lens: lens)
+    }
+    func prefetchProxy(_ ask: DecodeAsk, ticket: ProxyPrefetchTicket) async throws -> DecodeReport {
+        guard let spk, let proxy = ask.proxy else { throw EngineError.failed("no engine for proxy") }
+        guard ticket.register(proxy.url) else { throw EngineError.cancelled }
+        return try await spk.prefetchProxy(ask, ticket: ticket)
+    }
+    #endif
 
     /// Everything a develop of `frame` reads, here: each original that stays
     /// in Photos is fetched into the working copies where its copy is not
@@ -448,7 +476,7 @@ final class EngineRouter {
     /// below the full tier — its canvas — and nil for a full-size one.
     @discardableResult
     func prepare(_ job: RenderJob, frame: LibraryFrame, edit: FrameEdit, purpose: Purpose, longEdge: Int?,
-                 keepsBaseSource: Bool = false) -> Bool {
+                 keepsBaseSource: Bool = false, encoding: ExportEncodingAdmission? = nil) -> Bool {
         // A double exposure: the frame is its two photographs' light, added by the host (RFC-048).
         if let double = frame.double {
             return prepare(job, double: double, item: frame, look: edit, purpose: purpose, longEdge: longEdge)
@@ -465,6 +493,9 @@ final class EngineRouter {
         // whatever settles while the job waits (`EngineHost.Request.lens`).
         let lens = lensNow(frame, decode: edit.decode)
         let proxy = edit.appliesFilm ? longEdge.flatMap { edge in self.proxy(frame, decode: edit.decode, longEdge: edge, lens: lens).flatMap { edge <= $0.longEdge ? $0 : nil } } : nil
+        #if targetEnvironment(macCatalyst)
+        if purpose == .canvas { ProxyPrefetchTicket.foreground(proxy?.url, frame: frame.id) }
+        #endif
         guard let source = frame.developSource,
               isHere(frame) || proxy.map({ originals?.copies.hasProxy($0.url) ?? false }) == true else { return false }
         let wire = wire(frame, edit: edit, longEdge: longEdge)
@@ -479,6 +510,7 @@ final class EngineRouter {
                                          decode: edit.decode, longEdge: longEdge, cut: cut, wire: wire, turnsAfter: turns,
                                          stamp: stamp, purpose: purpose == .canvas ? .canvas : .keep, proxy: proxy)
         request.lens = lens
+        request.keepAdmission = encoding
         request.scanFinish = scanFinish(edit, wire: wire)
         request.base = base
         request.keepsBaseSource = purpose == .canvas && keepsBaseSource
@@ -1240,6 +1272,58 @@ final class EngineRouter {
         #endif
     }
 
+    func awaitExport(_ jobID: UUID) async -> ExportOutcome? {
+        #if SPK_ENGINE
+        return await host?.awaitExport(jobID)
+        #else
+        return nil
+        #endif
+    }
+
+    func exportFailureDetail(_ jobID: UUID) -> String? {
+        #if SPK_ENGINE
+        return host?.exportFailureDetail(jobID)
+        #else
+        return nil
+        #endif
+    }
+
+    func previewWritePending(_ jobID: UUID) -> Bool {
+        #if SPK_ENGINE
+        return host?.previewWritePending(jobID) ?? false
+        #else
+        return false
+        #endif
+    }
+    func previewWritePending(frame: UUID) -> Bool {
+        #if SPK_ENGINE
+        return host?.previewWritePending(frame: frame) ?? false
+        #else
+        return false
+        #endif
+    }
+    func awaitPreviewWrite(_ jobID: UUID) async -> Result<DevelopedPicture, EngineError>? {
+        #if SPK_ENGINE
+        return await host?.awaitPreviewWrite(jobID)
+        #else
+        return nil
+        #endif
+    }
+    func acceptsKeep(_ job: UUID, frame: UUID) -> Bool {
+        #if SPK_ENGINE
+        return host?.acceptsKeep(job, frame: frame) ?? true
+        #else
+        return true
+        #endif
+    }
+    func stopPreviewWrites() -> Set<UUID> {
+        #if SPK_ENGINE
+        return host?.stopPreviewWrites() ?? []
+        #else
+        return []
+        #endif
+    }
+
     /// The job has ended, however it ended.
     func forget(_ jobID: UUID) {
         #if SPK_ENGINE
@@ -1364,10 +1448,14 @@ final class EngineRouter {
     #if SPK_ENGINE
     private func landed(_ delivery: EngineHost.Delivery) {
         switch delivery {
-        case .canvas(_, let frame, let image, let stamp):
+        case .canvas(let job, let frame, let image, let stamp):
             onCanvas?(frame, UIImage(cgImage: image), stamp)
-        case .kept(_, let frame, let picture):
-            onKept?(frame, picture)
+            MacPerfProbe.shared?.canvasDelivered(job, frame: frame, stamp: stamp)
+        case .kept(let job, let frame, let picture):
+            if acceptsKeep(job, frame: frame) { onKept?(frame, picture) }
+            else { Task.detached(priority: .utility) { ImportService.discard(picture) } }
+        case .previewWritten(let job, let seconds, let outcome):
+            MacPerfProbe.shared?.previewWritten(job, seconds: seconds, outcome: outcome)
         case .asShot(let frame, let temperature, let tint):
             onAsShot?(frame, temperature, tint)
         case .rawExposure(let frame, let facts):

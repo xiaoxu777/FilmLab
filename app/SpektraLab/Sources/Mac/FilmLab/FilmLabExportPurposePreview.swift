@@ -36,6 +36,12 @@ struct FilmLabExportPurposePreview: View {
     @State private var progress: CGFloat = 0
     @State private var flight: FilmLabExportPreviewFlight?
     @State private var slot: FilmLabExportPreviewSlot?
+    @State private var focus: FilmLabExportPreviewFocus?
+    @State private var zoom: CGFloat = 0
+    @State private var near = false
+    @State private var nearTouched = false
+    @State private var checkedBorder: FilmLabExportBorder?
+    @State private var slowToggleTask: Task<Void, Never>?
     @State private var area: CGSize = .zero
     @State private var revision = 0
     @State private var flightFrame: LibraryFrame.ID?
@@ -47,17 +53,28 @@ struct FilmLabExportPurposePreview: View {
     }
     // Read the same derivation as Export, including its current-photo fallback. Never make a second selection rule.
     private var postIDs: [LibraryFrame.ID] { MacDevelopExport.ids(current: frame.id, model: model) }
-    private var coachReady: Bool { wanted && mounted && !moving && coachArmed }
+    private var coachReady: Bool { wanted && mounted && !moving && !near && coachArmed }
 
     private var choice: FilmLabExportPreviewChoice {
-        FilmLabExportPreviewChoice(kind: ui.kind, second: ui.second, dark: ui.dark, border: ui.border)
+        FilmLabExportPreviewChoice(kind: ui.kind, second: ui.second, dark: ui.dark, border: checkedBorder ?? ui.border)
     }
     private var wanted: Bool {
         FeatureFlags.simpleWindow && FilmLabFinish.shared.page == .export && ui.previewing && ui.purpose.isSocial
     }
     private var calm: Bool { reduceMotion || FilmLabExportPreviewMotion.calmCheck }
-    private var curve: Animation { travel ? FilmLabExportPreviewMotion.move : FilmLabExportPreviewMotion.crossfade }
+    private var curve: Animation {
+        !travel ? FilmLabExportPreviewMotion.crossfade
+            : wanted ? FilmLabExportPreviewMotion.move : FilmLabExportPreviewMotion.returning
+    }
+    private var nearCurve: Animation { calm ? FilmLabExportPreviewMotion.crossfade : FilmLabExportPreviewMotion.near }
     private var detailsVisible: Bool { mounted && wanted }
+    private var settled: Bool { mounted && wanted && !moving }
+    private var openingNear: Bool { FilmLabCheckArgs.value("--filmlab-export-preview-near") != "off" }
+    private var borderWalkSeconds: Double? {
+        guard let seconds = FilmLabCheckArgs.value("--filmlab-export-border-walk").flatMap(Double.init),
+              seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
 
     var body: some View {
         if FeatureFlags.simpleWindow {
@@ -67,9 +84,14 @@ struct FilmLabExportPurposePreview: View {
                 Theme.well.opacity(mounted ? (travel ? 1 : Double(progress)) : 0)
                     .animation(travel ? nil : FilmLabExportPreviewMotion.crossfade, value: progress)
                 stage(displayed.purpose)
-                if moving, let flight {
-                    FilmLabExportPreviewMovingPhoto(flight: flight, progress: progress)
-                        .onAppear { drive(to: wanted) }
+                // Keep this animatable leaf mounted even when it draws nothing. A return during the near spring
+                // then starts from the same presentation zoom as the phone, rather than the spring's target.
+                FilmLabExportPreviewMovingPhoto(flight: flight, pose: phonePose, progress: progress, zoom: zoom)
+                    .animation(curve, value: progress)
+                    .animation(moving ? curve : nearCurve, value: zoom)
+                    .opacity(moving && travel ? 1 : 0)
+                if moving && travel {
+                    Color.clear.allowsHitTesting(false).onAppear { drive(to: wanted) }
                 }
             }
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -81,7 +103,10 @@ struct FilmLabExportPurposePreview: View {
             // A purpose card's animation must not implicitly animate layout, mounting, or the handoff. Each moving
             // leaf reinstates its own opacity/transform animation, also below ShellContent's cleared transaction.
             .transaction { $0.animation = nil }
-            .onAppear { ui.previewToggleIfAsked() }
+            .onAppear {
+                if borderWalkSeconds != nil { checkedBorder = FilmLabExportBorder.none }
+                previewToggleIfAsked()
+            }
             .simultaneousGesture(TapGesture().onEnded { dismissCoach() })
             .onChange(of: MacLibraryBrowser.shared.selection) { _, _ in
                 if wanted { dismissCoach() }
@@ -96,6 +121,27 @@ struct FilmLabExportPurposePreview: View {
                 guard wanted else { return }
                 await ui.chooseWalkIfAsked(model: model)
             }
+            .task(id: settled) {
+                guard settled, let seconds = borderWalkSeconds else { return }
+                // A phone-only override: no setter on the persisted purpose UI, and no UserDefaults writes.
+                let borders: [FilmLabExportBorder] = [.none, .white, .black]
+                var index = 0
+                checkedBorder = borders[index]
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                    guard settled else { return }
+                    index = (index + 1) % borders.count
+                    checkedBorder = borders[index]
+                }
+            }
+            .task(id: settled) {
+                guard settled, openingNear, !calm else { return }
+                // A beat at the whole-phone pose separates arrival from lifting it closer.
+                do { try await Task.sleep(for: .seconds(0.25)) } catch { return }
+                guard settled, !nearTouched else { return }
+                near = true
+                withAnimation(nearCurve) { zoom = 1 }
+            }
             .onChange(of: wanted, initial: true) { _, show in request(show) }
             .onChange(of: choice) { _, _ in
                 guard !moving, choice.purpose.isSocial else { return }
@@ -105,8 +151,34 @@ struct FilmLabExportPurposePreview: View {
             .onDisappear {
                 revision += 1
                 mounted = false; moving = false; travel = false; progress = 0; flight = nil; flightFrame = nil
+                near = false; nearTouched = false; zoom = 0; checkedBorder = nil
+                slowToggleTask?.cancel(); slowToggleTask = nil
                 coachVisible = false; coachArmed = false
             }
+        }
+    }
+
+    private func previewToggleIfAsked() {
+        guard FilmLabExportPreviewMotion.slow > 1 else { ui.previewToggleIfAsked(); return }
+        guard slowToggleTask == nil,
+              let wait = FilmLabCheckArgs.value("--filmlab-export-preview-toggle").flatMap(Double.init),
+              wait.isFinite, wait >= 0 else { return }
+        // The original two-second dwell ends before a 4x arrival + near spring can finish. Keep that check's
+        // choices, but budget the complete new sequence here without editing the shared purpose controller.
+        slowToggleTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(wait))
+                if !ui.purpose.isSocial { ui.kind = .moments }
+                ui.previewing = true
+                let hold = FilmLabExportPreviewMotion.duration + 0.25 + 1.1 * FilmLabExportPreviewMotion.slow
+                try await Task.sleep(for: .seconds(hold))
+                ui.previewing = false
+                try await Task.sleep(for: .seconds(0.5 * FilmLabExportPreviewMotion.slow + 0.4))
+                ui.kind = .instagram
+                ui.previewing = true
+                try await Task.sleep(for: .seconds(hold))
+                ui.second.toggle()
+            } catch { return }
         }
     }
 
@@ -118,6 +190,9 @@ struct FilmLabExportPurposePreview: View {
                                                                       developed: open?.developed)))
         var shot = FilmLabPurposeShot(session: open, frame: source, aspect: aspect, sheet: sheet(p, aspect: aspect),
                                      border: displayed.border)
+        // Request the final near rendition before arrival; a border or a zoom never shrinks this decode budget.
+        shot.previewPoints = max(402, max(area.width, area.height))
+        shot.reducesMotion = calm
         shot.pixels = flightFrame == source.id ? flight?.pixels : nil
         return shot
     }
@@ -130,8 +205,8 @@ struct FilmLabExportPurposePreview: View {
     }
 
     private func showChoice() {
-        guard choice.purpose.isSocial else { return }
-        withAnimation(mounted ? FilmLabExportPreviewMotion.crossfade : nil) { displayed = choice }
+        guard choice.purpose.isSocial, displayed != choice else { return }
+        withAnimation(mounted ? nearCurve : nil) { displayed = choice }
     }
 
     private func request(_ show: Bool) {
@@ -142,6 +217,9 @@ struct FilmLabExportPurposePreview: View {
                 if moving { drive(to: true) }
                 else { showChoice() }
             } else {
+                nearTouched = false
+                near = calm && openingNear
+                zoom = near ? 1 : 0
                 showChoice()
                 beginIfReady()
             }
@@ -171,7 +249,10 @@ struct FilmLabExportPurposePreview: View {
 
     private func makeFlight() -> FilmLabExportPreviewFlight? {
         guard !calm, let slot, slot.choice == displayed.id else { return nil }
-        let shot = shot(displayed.purpose)
+        let shot = shot(displayed.purpose, id: slot.frameID)
+        // A different carousel page/selection cannot morph into this canvas's photograph. Dissolve that case
+        // rather than handing different pixels to the viewer at the last frame.
+        guard shot.frame.id == frame.id else { return nil }
         guard let pixels = shot.cachedPixels(model: model) else { return nil } // no decode just for a transition
         flightFrame = shot.frame.id
         let scale = phoneScale(in: area)
@@ -190,10 +271,13 @@ struct FilmLabExportPurposePreview: View {
         revision += 1
         let ticket = revision
         // Retarget the same scalar and the same copy. SwiftUI starts at its presentation value on reversal.
-        withAnimation(curve, completionCriteria: .removed) { progress = show ? 1 : 0 } completion: {
+        withAnimation(curve, completionCriteria: .removed) {
+            progress = show ? 1 : 0
+            if !show, !calm { zoom = 0 }
+        } completion: {
             guard revision == ticket, wanted == show else { return }
-            moving = false; flight = nil; flightFrame = nil
-            if !show { mounted = false }
+            moving = false; flightFrame = nil
+            if !show { mounted = false; near = false; zoom = 0; flight = nil }
             travel = false
             showChoice()
         }
@@ -203,6 +287,24 @@ struct FilmLabExportPurposePreview: View {
     private func phoneScale(in size: CGSize) -> CGFloat {
         max(0, min((size.width - 24) / FilmLabPhoneMetrics.width,
                    (size.height - Self.barHeight - Self.notesHeight - Self.coachHeight - 24) / FilmLabPhoneMetrics.height))
+    }
+
+    private var phonePose: FilmLabExportPreviewPose {
+        let scale = phoneScale(in: area)
+        let whole = CGRect(x: (area.width - FilmLabPhoneMetrics.width * scale) / 2,
+                           y: Self.barHeight + 12, width: FilmLabPhoneMetrics.width * scale,
+                           height: FilmLabPhoneMetrics.height * scale)
+        let viewport = CGRect(x: 0, y: Self.barHeight, width: max(1, area.width),
+                              height: max(1, area.height - Self.barHeight))
+        return FilmLabExportPreviewPose(whole: whole, focus: focus?.rect, viewport: viewport, fittingSize: area)
+    }
+
+    private func toggleNear() {
+        guard settled else { return }
+        dismissCoach()
+        nearTouched = true
+        near.toggle()
+        withAnimation(nearCurve) { zoom = near ? 1 : 0 }
     }
 
     private func stage(_ p: FilmLabExportPurpose) -> some View {
@@ -238,40 +340,35 @@ struct FilmLabExportPurposePreview: View {
                 .animation(FilmLabExportPreviewMotion.crossfade.delay(detailsVisible && !calm ? 0.1 * FilmLabExportPreviewMotion.slow : 0),
                            value: detailsVisible)
             GeometryReader { room in
-                // `room` is what remains below the controls. Reserve the captions and 12 pt above/below;
-                // fit the whole phone, bezel included, without a minimum size or a large-window height cap.
-                let scale = phoneScale(in: area)
-                VStack(spacing: 0) {
-                    FilmLabPhoneFrame {
-                        ZStack {
-                            FilmLabPurposeFeed(kind: p.kind, second: content.second, dark: content.dark, name: p.name,
-                                               shot: shot, shots: shots, showsPhoto: mounted && !travel)
-                                .overlayPreferenceValue(FilmLabExportPreviewPhotoKey.self) { anchor in
-                                    GeometryReader { feed in
-                                        let measured = anchor.map {
-                                            FilmLabExportPreviewSlot(choice: content.id, rect: feed[$0.bounds],
-                                                                     radius: $0.radius, bottomRadius: $0.bottomRadius)
-                                        }
-                                        Color.clear.onChange(of: measured, initial: true) { _, value in
-                                            // An outgoing screen may still publish a preference while fading out.
-                                            guard let value, value.choice == displayed.id else { return }
-                                            slot = value
-                                            beginIfReady()
-                                        }
-                                    }
-                                }
-                                .id(content.id)
-                                .transition(.opacity)
+                let pose = phonePose
+                let rect = pose.rect(at: zoom)
+                ZStack(alignment: .top) {
+                    ZStack(alignment: .topLeading) {
+                        if calm {
+                            // Two fully drawn poses, plain opacity only. Keep both decodes alive through the fade.
+                            positionedPhone(p, shot: shot, shots: shots, content: content, rect: pose.whole)
+                                .allowsHitTesting(!near)
+                                .opacity(near ? 0 : 1)
+                                .animation(FilmLabExportPreviewMotion.crossfade, value: near)
+                            // Only the whole pose publishes geometry. Two scaled copies resolving anchors back
+                            // into shared focus can alternate subpixel values and never finish the first layout.
+                            positionedPhone(p, shot: shot, shots: shots, content: content, rect: pose.near, measuresGeometry: false)
+                                .allowsHitTesting(near)
+                                .opacity(near ? 1 : 0)
+                                .animation(FilmLabExportPreviewMotion.crossfade, value: near)
+                        } else {
+                            positionedPhone(p, shot: shot, shots: shots, content: content, rect: rect)
+                                .offset(y: travel ? 10 * (1 - progress) : 0)
+                                .animation(moving ? curve : nearCurve, value: zoom)
+                                .animation(nearCurve, value: focus)
+                                .animation(curve, value: progress)
                         }
-                        .animation(mounted ? FilmLabExportPreviewMotion.crossfade : nil, value: displayed)
                     }
+                    .frame(width: room.size.width,
+                           height: room.size.height, alignment: .topLeading)
                     .opacity(Double(progress))
-                    .scaleEffect(scale, anchor: .topLeading)
-                    // scaleEffect changes drawing, not layout: give the stack the actual displayed size.
-                    .frame(width: FilmLabPhoneMetrics.width * scale,
-                           height: FilmLabPhoneMetrics.height * scale, alignment: .topLeading)
-                    .offset(y: calm || !travel ? 0 : 10 * (1 - progress))
                     .animation(curve, value: progress)
+                    .clipped()
                     VStack(spacing: 3) {
                         Text(note(p, aspect: aspect)).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text)
                             .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.85)
@@ -281,11 +378,13 @@ struct FilmLabExportPurposePreview: View {
                     }
                     .padding(.horizontal, 16)
                     .frame(height: Self.notesHeight)
-                    .opacity(detailsVisible ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .offset(y: 12 + pose.whole.height)
+                    .opacity(detailsVisible ? Double(1 - zoom) : 0)
+                    .animation(nearCurve, value: zoom)
                     .animation(FilmLabExportPreviewMotion.crossfade.delay(detailsVisible && !calm ? 0.1 * FilmLabExportPreviewMotion.slow : 0),
                                value: detailsVisible)
                 }
-                .padding(.top, 12)
                 .frame(width: room.size.width, height: room.size.height, alignment: .top)
             }
         }
@@ -306,13 +405,59 @@ struct FilmLabExportPurposePreview: View {
         .accessibilityIdentifier("filmlab.export.preview")
     }
 
+    private func positionedPhone(_ p: FilmLabExportPurpose, shot: FilmLabPurposeShot, shots: [FilmLabPurposeShot],
+                                 content: FilmLabExportPreviewChoice, rect: CGRect, measuresGeometry: Bool = true) -> some View {
+        FilmLabPhoneFrame {
+            ZStack {
+                FilmLabPurposeFeed(kind: p.kind, second: content.second, dark: content.dark, name: p.name,
+                                   shot: shot, shots: shots, showsPhoto: mounted,
+                                   movingPhotoID: travel ? flightFrame : nil)
+                    .overlayPreferenceValue(FilmLabExportPreviewPhotoKey.self) { anchor in
+                        GeometryReader { feed in
+                            let measured = anchor.map {
+                                FilmLabExportPreviewSlot(choice: content.id, frameID: $0.frameID, rect: feed[$0.bounds],
+                                                         radius: $0.radius, bottomRadius: $0.bottomRadius)
+                            }
+                            Color.clear.onChange(of: measured, initial: true) { _, value in
+                                guard measuresGeometry, let value, value.choice == displayed.id else { return }
+                                if slot != value { slot = value }
+                                beginIfReady()
+                            }
+                        }
+                    }
+                    .overlayPreferenceValue(FilmLabExportPreviewFocusKey.self) { anchor in
+                        GeometryReader { feed in
+                            let measured = anchor.map { FilmLabExportPreviewFocus(choice: content.id, rect: feed[$0]) }
+                            Color.clear.onChange(of: measured, initial: true) { _, value in
+                                guard measuresGeometry, let value, value.choice == displayed.id, focus != value else { return }
+                                focus = value
+                            }
+                        }
+                    }
+                    // The sheet and feed colours interpolate in place; only changing the actual layout replaces it.
+                    .id(content.screenID)
+                    .transition(.opacity)
+            }
+            .animation(mounted ? FilmLabExportPreviewMotion.crossfade : nil, value: content.screenID)
+            .animation(mounted ? nearCurve : nil, value: content.dark)
+        }
+        // No offscreen bitmap of the phone: text and strokes stay live. Only the Reduce Motion photo dissolve
+        // is grouped; the photo asks for its final point budget even while the whole-phone pose is small.
+        .scaleEffect(rect.width / FilmLabPhoneMetrics.width, anchor: .topLeading)
+        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+        .offset(x: rect.minX, y: rect.minY - Self.barHeight)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleNear() }
+        .accessibilityIdentifier("filmlab.export.preview.phone")
+    }
+
     /// The two caption lines stay outside the scaled phone.
     private static let notesHeight: CGFloat = 62
     private static let coachHeight: CGFloat = 46
 
     /// The sheet's shape, where either border gives this picture one: the nearest shape the place shows.
     private func sheet(_ p: FilmLabExportPurpose, aspect: CGFloat) -> CGFloat? {
-        guard displayed.border != .none, let fits = p.fits, p.cropped(Double(aspect)) != nil else { return nil }
+        guard let fits = p.fits, p.cropped(Double(aspect)) != nil else { return nil }
         return min(max(aspect, CGFloat(fits.lowerBound)), CGFloat(fits.upperBound))
     }
 
@@ -338,7 +483,7 @@ struct FilmLabExportPurposePreview: View {
         }
         // The preview's Instagram carousel uses 4:5, while the export recipe still allows its existing 3:4 sheet.
         // Describe the actual uploaded sheet through this window without changing the card or the export contract.
-        let fileAspect = sheet(p, aspect: aspect) ?? aspect
+        let fileAspect = displayed.border == .none ? aspect : (sheet(p, aspect: aspect) ?? aspect)
         let cropped = p.kind == .instagram && fileAspect < 0.8 / 1.01
             ? FilmLabExportPurpose.Cropped.ends : p.cropped(Double(fileAspect))
         if let cropped { return FilmLabExportPurposeUI.cropLine((1, cropped), of: 1, place: p.name) }
@@ -361,10 +506,12 @@ struct FilmLabPurposeShot {
     let frame: LibraryFrame
     /// The picture's shape, width over height.
     let aspect: CGFloat
-    /// The sheet's shape (加白边 / 加黑边), nil for none.
+    /// The available sheet's shape. Keep it even without a border, so all three Reduce Motion states stay drawn.
     let sheet: CGFloat?
     var border: FilmLabExportBorder = .white
     var pixels: FilmLabExportPreviewPixels? = nil
+    var previewPoints: CGFloat = FilmLabPhoneMetrics.screenWidth
+    var reducesMotion = false
 
     /// Only memory already held by the viewer/post. A cold cache uses the ordinary cross-fade instead.
     @MainActor func cachedPixels(model: AppServices) -> FilmLabExportPreviewPixels? {
@@ -385,24 +532,47 @@ struct FilmLabPurposeShot {
     }
 
     /// What is uploaded: the sheet, or the picture.
-    var fileAspect: CGFloat { sheet ?? aspect }
-    var sheetColour: Color { sheet == nil ? .white : border.colour }
+    var fileAspect: CGFloat { border == .none ? aspect : (sheet ?? aspect) }
+    var sheetColour: Color { border.colour }
 
     /// The file filling a `width` × `height` window, what does not fit cut away.
     @MainActor
-    func filling(_ width: CGFloat, _ height: CGFloat) -> some View {
-        let fa = fileAspect
-        // The file, large enough to cover the window.
+    @ViewBuilder func filling(_ width: CGFloat, _ height: CGFloat) -> some View {
+        if reducesMotion {
+            ZStack {
+                // Stable images under all three opaque sheet states: no task is restarted for a border fade.
+                ForEach(FilmLabExportBorder.allCases, id: \.self) { option in
+                    rendition(width, height, border: option)
+                        // Blend the photo over its paper normally before adding the complete fade states.
+                        // Inheriting plusLighter inside a rendition adds its white paper to the photo: all white.
+                        .blendMode(.normal)
+                        .compositingGroup()
+                        .transaction { $0.animation = nil }
+                        .opacity(option == border ? 1 : 0)
+                        .blendMode(.plusLighter)
+                }
+            }
+            // Complementary weights add to an opaque photo, rather than exposing the feed at mid-fade.
+            .compositingGroup()
+            .animation(FilmLabExportPreviewMotion.crossfade, value: border)
+        } else {
+            rendition(width, height, border: border)
+                .animation(FilmLabExportPreviewMotion.near, value: border)
+        }
+    }
+
+    @MainActor
+    private func rendition(_ width: CGFloat, _ height: CGFloat, border: FilmLabExportBorder) -> some View {
+        let fa = border == .none ? aspect : (sheet ?? aspect)
         let file = width / max(height, 1) > fa ? CGSize(width: width, height: width / fa) : CGSize(width: height * fa, height: height)
-        // The picture on it: all of it, the sheet's chosen colour around it.
         let picture = file.width / max(file.height, 1) > aspect ? CGSize(width: file.height * aspect, height: file.height)
                                                                 : CGSize(width: file.width, height: file.width / aspect)
         return ZStack {
-            sheetColour.frame(width: file.width, height: file.height)
+            border.colour.frame(width: file.width, height: file.height)
             Group {
                 if let pixels { pixels }
-                else if let session { FilmLabPurposeLook(session: session, frame: frame, pointSize: max(width, height)) }
-                else { DevelopedFrameView(frame: frame, pointSize: max(width, height)) }
+                else if let session { FilmLabPurposeLook(session: session, frame: frame, pointSize: max(previewPoints, max(width, height))) }
+                else { DevelopedFrameView(frame: frame, pointSize: max(previewPoints, max(width, height))) }
             }
             .frame(width: picture.width, height: picture.height)
         }
@@ -496,6 +666,7 @@ struct FilmLabPurposeFeed: View {
     let shot: FilmLabPurposeShot
     let shots: [FilmLabPurposeShot]
     var showsPhoto = true
+    var movingPhotoID: LibraryFrame.ID? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pageID: LibraryFrame.ID?
@@ -552,11 +723,12 @@ struct FilmLabPurposeFeed: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(width: width, height: height, alignment: .top)
         .background(kind == .xiaohongshu && !second ? faint : paper)
+        .animation(calm ? nil : FilmLabExportPreviewMotion.near, value: shot.border)
         .onChange(of: ids) { _, now in
             if let pageID, !now.contains(pageID) { self.pageID = nil }
         }
         .onChange(of: showsPhoto) { _, visible in
-            if !visible { pageID = nil } // the first photo owns the enter/leave move
+            if !visible { pageID = nil } // a fresh visit starts on the first photograph
         }
     }
 
@@ -566,10 +738,11 @@ struct FilmLabPurposeFeed: View {
                        source: FilmLabPurposeShot? = nil) -> some View {
         let source = source ?? shot
         return Color.clear.frame(width: width, height: height)
-            .overlay { if showsPhoto { source.filling(width, height) } }
+            .overlay { if showsPhoto, movingPhotoID != source.frame.id { source.filling(width, height) } }
             .anchorPreference(key: FilmLabExportPreviewPhotoKey.self, value: .bounds) {
                 source.frame.id == shot.frame.id
-                    ? FilmLabExportPreviewPhotoAnchor(bounds: $0, radius: radius, bottomRadius: bottomRadius) : nil
+                    ? FilmLabExportPreviewPhotoAnchor(bounds: $0, frameID: source.frame.id,
+                                                      radius: radius, bottomRadius: bottomRadius) : nil
             }
     }
 
@@ -602,7 +775,7 @@ struct FilmLabPurposeFeed: View {
                 .overlay {
                     ZStack(alignment: .topLeading) {
                         ForEach(Array(shots.enumerated()).filter { abs($0.offset - page) <= 1 }, id: \.element.frame.id) { item in
-                            if showsPhoto {
+                            if showsPhoto, movingPhotoID != item.element.frame.id {
                                 item.element.filling(w, h)
                                     .offset(x: CGFloat(item.offset - page) * w)
                                     .transition(calm ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
@@ -620,7 +793,6 @@ struct FilmLabPurposeFeed: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .onTapGesture(coordinateSpace: .local) { point in turnPage(point.x < w / 2 ? -1 : 1) }
                 // This gesture is attached to the phone's photo only. Vertical drags do not change pages.
                 .gesture(DragGesture(minimumDistance: 18).onEnded { drag in
                     let d = drag.translation
@@ -637,7 +809,8 @@ struct FilmLabPurposeFeed: View {
                     }
                 }
                 .anchorPreference(key: FilmLabExportPreviewPhotoKey.self, value: .bounds) {
-                    FilmLabExportPreviewPhotoAnchor(bounds: $0, radius: radius, bottomRadius: 0)
+                    FilmLabExportPreviewPhotoAnchor(bounds: $0, frameID: shots.indices.contains(page) ? shots[page].frame.id : shot.frame.id,
+                                                   radius: radius, bottomRadius: 0)
                 }
                 .animation(selectionAnimation, value: ids)
                 .animation(calm ? .easeInOut(duration: 0.2) : .easeInOut(duration: 0.3), value: pageID)
@@ -691,34 +864,38 @@ struct FilmLabPurposeFeed: View {
             postGrid(layout)
         }
         .frame(width: w, height: CGFloat(rows) * (side / tile + gap) - gap, alignment: .topLeading)
+        .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
     }
 
     // MARK: Instagram
 
     private var instagramFeed: some View {
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                face(26)
-                words(72)
-                Spacer()
-                symbol("ellipsis", 14)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    face(26)
+                    words(72)
+                    Spacer()
+                    symbol("ellipsis", 14)
+                }
+                .padding(.horizontal, 10).frame(height: 44)
+                carousel(width, aspect: FilmLabExportPostLayouts.instagram(aspect: shot.fileAspect))
+                HStack(spacing: 14) {
+                    symbol("heart")
+                    symbol("bubble.right")
+                    symbol("paperplane")
+                    Spacer()
+                    symbol("bookmark")
+                }
+                .padding(.horizontal, 12).frame(height: 40)
+                VStack(alignment: .leading, spacing: 7) {
+                    words(64)
+                    words(width * 0.7)
+                    words(width * 0.45)
+                }
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 10).frame(height: 44)
-            carousel(width, aspect: FilmLabExportPostLayouts.instagram(aspect: shot.fileAspect))
-            HStack(spacing: 14) {
-                symbol("heart")
-                symbol("bubble.right")
-                symbol("paperplane")
-                Spacer()
-                symbol("bookmark")
-            }
-            .padding(.horizontal, 12).frame(height: 40)
-            VStack(alignment: .leading, spacing: 7) {
-                words(64)
-                words(width * 0.7)
-                words(width * 0.45)
-            }
-            .padding(.horizontal, 12)
+            .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
             hairline.frame(height: 1).padding(.top, 14)
             HStack(spacing: 8) {
                 face(26)
@@ -762,6 +939,7 @@ struct FilmLabPurposeFeed: View {
                     postGrid(FilmLabExportPostLayouts.moments(count: shots.count, aspect: shot.fileAspect))
                 }
             }
+            .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
             hairline.frame(height: 1)
             post(column: column) { Rectangle().fill(faint).frame(width: column * 0.68, height: column * 0.45) }
             hairline.frame(height: 1)
@@ -794,30 +972,33 @@ struct FilmLabPurposeFeed: View {
     private var weibo: some View {
         let column = width - 28
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 9) {
-                    face(36)
-                    VStack(alignment: .leading, spacing: 6) { words(78, 9); words(52, 6) }
-                    Spacer()
-                    symbol("chevron.down", 11)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 9) {
+                        face(36)
+                        VStack(alignment: .leading, spacing: 6) { words(78, 9); words(52, 6) }
+                        Spacer()
+                        symbol("chevron.down", 11)
+                    }
+                    words(column * 0.9)
+                    words(column * 0.6)
+                    if second {
+                        grid(column, tile: 1, gap: 4, rows: 3)
+                    } else {
+                        postGrid(FilmLabExportPostLayouts.weibo(count: shots.count, aspect: shot.fileAspect, width: column),
+                                 cornerRadius: shots.count == 1 ? 6 : 0)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
                 }
-                words(column * 0.9)
-                words(column * 0.6)
-                if second {
-                    grid(column, tile: 1, gap: 4, rows: 3)
-                } else {
-                    postGrid(FilmLabExportPostLayouts.weibo(count: shots.count, aspect: shot.fileAspect, width: column),
-                             cornerRadius: shots.count == 1 ? 6 : 0)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(.horizontal, 14).padding(.top, 14)
+                HStack {
+                    ForEach(["arrowshape.turn.up.right", "bubble.left", "hand.thumbsup"], id: \.self) { s in
+                        HStack(spacing: 5) { symbol(s, 14); words(18, 6) }.frame(maxWidth: .infinity)
+                    }
                 }
+                .frame(height: 42)
             }
-            .padding(.horizontal, 14).padding(.top, 14)
-            HStack {
-                ForEach(["arrowshape.turn.up.right", "bubble.left", "hand.thumbsup"], id: \.self) { s in
-                    HStack(spacing: 5) { symbol(s, 14); words(18, 6) }.frame(maxWidth: .infinity)
-                }
-            }
-            .frame(height: 42)
+            .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
             faint.frame(height: 8)
             HStack(spacing: 9) {
                 face(36)
@@ -849,6 +1030,7 @@ struct FilmLabPurposeFeed: View {
                             }
                         }
                 }
+                .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
                 cell(w) { Rectangle().fill(bar).frame(width: w, height: w * 1.1) }
                 cell(w) { Rectangle().fill(bar).frame(width: w, height: w) }
             }
@@ -884,23 +1066,26 @@ struct FilmLabPurposeFeed: View {
 
     private var noteOpen: some View {
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                symbol("chevron.left", 14)
-                face(26)
-                words(64)
-                Spacer()
-                Capsule().strokeBorder(bar, lineWidth: 1.5).frame(width: 48, height: 22)
-                symbol("square.and.arrow.up", 14)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    symbol("chevron.left", 14)
+                    face(26)
+                    words(64)
+                    Spacer()
+                    Capsule().strokeBorder(bar, lineWidth: 1.5).frame(width: 48, height: 22)
+                    symbol("square.and.arrow.up", 14)
+                }
+                .padding(.horizontal, 10).frame(height: 44)
+                carousel(width, aspect: FilmLabExportPostLayouts.xiaohongshu(aspect: shot.fileAspect))
+                VStack(alignment: .leading, spacing: 9) {
+                    words(width * 0.6, 11)
+                    words(width * 0.82)
+                    words(width * 0.74)
+                    words(width * 0.4)
+                }
+                .padding(.horizontal, 14).padding(.top, 4)
             }
-            .padding(.horizontal, 10).frame(height: 44)
-            carousel(width, aspect: FilmLabExportPostLayouts.xiaohongshu(aspect: shot.fileAspect))
-            VStack(alignment: .leading, spacing: 9) {
-                words(width * 0.6, 11)
-                words(width * 0.82)
-                words(width * 0.74)
-                words(width * 0.4)
-            }
-            .padding(.horizontal, 14).padding(.top, 4)
+            .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
             Spacer(minLength: 0)
             HStack(spacing: 14) {
                 Capsule().fill(faint).frame(height: 28)

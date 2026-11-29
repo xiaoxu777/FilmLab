@@ -70,6 +70,7 @@ enum WatermarkComposite {
                 eat("|\(p.id)|\(p.mark)|\(p.anchor.rawValue)|\(p.dx)|\(p.dy)|\(p.size)|\(p.rotation)|\(p.opacity)|")
                 // 填充 only where there is one: a mark in its own colours names what it named before (a stamp, a copy).
                 if let fill = p.fill { eat("fill \(fill)|") }
+                if p.shadow { eat("shadow-soft2|") } // Refresh persisted previews after the soft shadow strength changed.
                 eat(pixels?.info(p.mark)?.sha256 ?? "gone")
             }
             return String(format: "%016llx", h)
@@ -171,7 +172,12 @@ enum WatermarkComposite {
             guard var image = pixels.bitmap(p.mark, width: width), image.width > 0, image.height > 0 else { continue }
             // 填充: the mark's alpha in one colour (`WatermarkFill`), for 成片 and 底片 alike.
             if p.fill != nil, let filled = WatermarkFill.filled(image, p.fill) { image = filled }
-            let t = f.transform(markPixels: CGSize(width: image.width, height: image.height)).concatenating(placing.toPicture)
+            var t = f.transform(markPixels: CGSize(width: image.width, height: image.height)).concatenating(placing.toPicture)
+            if p.shadow, let raster = WatermarkShadow.raster(image, key: "\(info.sha256)|\(image.width)|\(image.height)|\(p.fill ?? "")") {
+                // Padding belongs to pixels, never to the stored mark size or its handles.
+                image = raster.image
+                t = CGAffineTransform(translationX: -raster.inset, y: -raster.inset).concatenating(t)
+            }
             out.append(Drawn(image: image, toPicture: t, opacity: min(1, max(0, p.opacity))))
         }
         return out
@@ -522,5 +528,34 @@ enum WatermarkComposite {
             return ctx.makeImage()
         }
         return nil
+    }
+}
+
+/// The same padded pixels for the live overlay, thumbnails and every export, at their own raster density.
+/// Shadow and ink form one layer before opacity. The whole layer follows the mark's rotation/scale transform.
+enum WatermarkShadow {
+    final class Raster: @unchecked Sendable {
+        let image: CGImage
+        let inset: CGFloat
+        init(_ image: CGImage, inset: CGFloat) { self.image = image; self.inset = inset }
+    }
+    private static let cache: NSCache<NSString, Raster> = {
+        let cache = NSCache<NSString, Raster>(); cache.totalCostLimit = 32 * 1024 * 1024; return cache
+    }()
+    static func raster(_ image: CGImage, key: String) -> Raster? {
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        let width = CGFloat(image.width), pad = ceil(width * 0.08)
+        let w = image.width + Int(pad) * 2, h = image.height + Int(pad) * 2
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
+        // Bitmap CGContext is y-up; negative y puts the shadow down-right in the eventual image.
+        ctx.setShadow(offset: CGSize(width: width * 0.012, height: -width * 0.012), blur: width * 0.023,
+                      color: CGColor(gray: 0, alpha: 0.70))
+        ctx.draw(image, in: CGRect(x: pad, y: pad, width: CGFloat(image.width), height: CGFloat(image.height)))
+        guard let made = ctx.makeImage() else { return nil }
+        let raster = Raster(made, inset: pad)
+        cache.setObject(raster, forKey: key as NSString, cost: made.bytesPerRow * made.height)
+        return raster
     }
 }

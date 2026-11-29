@@ -82,6 +82,7 @@ enum LibRawDecode {
         var height: Int
         /// The file's baseline exposure applied (EV), as Core Image reads it.
         var baseline: Double
+        var sampling = ""
     }
 
     /// Calibrated D50, gamma 1, ProPhoto's primaries: the helper's output, as `FrameDecoder` renders into.
@@ -177,7 +178,7 @@ enum LibRawDecode {
         let calibration = Calibration(json: reply["calibration"] as? [String: Any] ?? [:], scale: scale)
         return Decoded(image: image, asShot: asShot, camera: camera, calibration: calibration,
                        version: "libraw " + ((reply["libraw"] as? String) ?? "?"), width: size.width, height: size.height,
-                       baseline: baseline)
+                       baseline: baseline, sampling: "[\(halved ? "half" : "full") \(w)x\(h)]")
     }
 
     /// Core Image's frame of `url` (its output's extent: no pixels are decoded) and its baseline exposure, kept by path;
@@ -230,6 +231,7 @@ enum LibRawDecode {
         var prepared = RawExposure.Prepared(image: RawExposure.scaled(image, toLongEdge: longEdge), asShot: decoded.asShot,
                                             facts: facts, sourcePixels: Double(decoded.width * decoded.height))
         prepared.calibration = decoded.calibration
+        prepared.sampling = decoded.sampling
         return prepared
     }
 

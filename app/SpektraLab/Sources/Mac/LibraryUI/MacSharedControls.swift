@@ -13,6 +13,7 @@
 import SwiftUI
 
 struct MacSharedControls: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let store: any MacLibraryData
     let browser: MacLibraryBrowser
     /// The LEFT COLUMN's toggle: the library's sidebar in 图库, the tools column in 冲洗/编辑. One
@@ -40,7 +41,7 @@ struct MacSharedControls: View {
                 Image(systemName: "sidebar.left").font(MacMetric.font(14)).foregroundStyle(Theme.secondaryText)
                     .frame(width: MacMetric.pt(26), height: MacMetric.pt(22)).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressStyle(scale: 0.97))
             .help(L("Sidebar"))
             .accessibilityLabel(L("Sidebar"))
             .accessibilityIdentifier("mac.bar.column")
@@ -60,8 +61,9 @@ struct MacSharedControls: View {
                     .frame(height: MacMetric.pt(22))
                     .background(RoundedRectangle(cornerRadius: MacMetric.pt(6), style: .continuous).fill(cropping ? Theme.selection : Theme.card))
                     .contentShape(Rectangle())
+                    .animation(FilmLabSpring.select(reduce: reduce), value: cropping)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle(scale: 0.97))
                 .disabled(!cropEnabled)
                 .opacity(cropEnabled ? 1 : 0.4)
                 .help(L("Crop"))
@@ -105,7 +107,7 @@ struct MacSortControls: View {
                     .font(MacMetric.font(12, .semibold)).foregroundStyle(Theme.secondaryText)
                     .frame(width: MacMetric.pt(22), height: MacMetric.pt(22)).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressStyle(scale: 0.97))
             .help(store.query.descending ? L("Descending") : L("Ascending"))
             .accessibilityLabel(store.query.descending ? L("Descending") : L("Ascending"))
         }

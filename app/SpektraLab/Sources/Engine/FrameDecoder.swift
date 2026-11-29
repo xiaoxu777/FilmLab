@@ -118,6 +118,75 @@ struct DecodeReport: Sendable {
     var sourcePixels: Double? = nil
 }
 
+#if targetEnvironment(macCatalyst)
+/// One speculative proxy writer, keyed by the EXACT foreground proxy URL. Selection can preserve
+/// its work before adoption makes a frame; prepare(.canvas) confirms the key before taking it over.
+final class ProxyPrefetchTicket: @unchecked Sendable {
+    private static let registry = NSLock()
+    nonisolated(unsafe) private static var active: ProxyPrefetchTicket?
+    private let lock = NSLock(), done = DispatchGroup()
+    let source: URL
+    let owner: UUID?
+    private var proxy: URL?
+    private var stopped = false, claimed = false
+    private var began: Double?
+    private var reason: String?
+    init(source: URL, owner: UUID? = nil) { self.source = source.standardizedFileURL; self.owner = owner }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    var isClaimed: Bool { lock.lock(); defer { lock.unlock() }; return claimed }
+    var startedAt: Double? { lock.lock(); defer { lock.unlock() }; return began }
+    var cancellationReason: String? { lock.lock(); defer { lock.unlock() }; return reason }
+    func claim() { lock.lock(); if !stopped { claimed = true }; lock.unlock() }
+    func cancel(force: Bool = false, reason: String = "cancelled") {
+        lock.lock()
+        if force || !claimed { if !stopped { self.reason = reason }; stopped = true }
+        lock.unlock()
+    }
+    func register(_ proxy: URL) -> Bool {
+        Self.registry.lock(); defer { Self.registry.unlock() }
+        guard Self.active == nil, !isCancelled else { return false }
+        self.proxy = proxy.standardizedFileURL; done.enter(); Self.active = self
+        return true
+    }
+    func started() {
+        lock.lock(); began = Double(DispatchTime.now().uptimeNanoseconds) / 1e9; lock.unlock()
+    }
+    func finish() {
+        Self.registry.lock()
+        if Self.active === self { Self.active = nil }
+        Self.registry.unlock(); done.leave()
+    }
+    private static func flight() -> ProxyPrefetchTicket? {
+        registry.lock(); defer { registry.unlock() }; return active
+    }
+    static func foreground(_ proxy: URL?, frame: UUID) {
+        guard let flight = flight() else { return }
+        if proxy?.standardizedFileURL == flight.proxy { flight.claim() }
+        else if flight.owner != frame { flight.cancel(force: true, reason: "different-photo canvas key") }
+    }
+    /// Foreground waits for the matching writer; an unrelated writer is cancelled and drained
+    /// before another RAW decode begins. Background card/proxy readers only join matching work.
+    static func wait(for proxy: URL?, foreground: Bool, frame: UUID? = nil, cancelled: () -> Bool) throws {
+        guard let flight = flight() else { return }
+        let matches = proxy?.standardizedFileURL == flight.proxy
+        if !matches && !foreground { return }
+        // An automatic pass of the owner (lens/meter/readback) is not navigation. Let its
+        // existing preview refresh run beside the neighbour's decode, like the GPU cards.
+        if !matches, foreground, let frame, flight.owner == frame { return }
+        if foreground {
+            if matches { flight.claim() } else { flight.cancel(force: true, reason: "different-photo canvas decode") }
+        }
+        while flight.done.wait(timeout: .now() + .milliseconds(20)) == .timedOut {
+            if cancelled() {
+                if foreground { flight.cancel(force: true, reason: "canvas cancelled while waiting") }
+                throw EngineError.cancelled
+            }
+        }
+        if cancelled() { throw EngineError.cancelled }
+    }
+}
+#endif
+
 final class FrameDecoder {
     /// A RAW made smaller is rendered in bands of this many of its original's pixels (the header's note).
     static let rawBandSourcePixels = 2_000_000.0
@@ -133,6 +202,24 @@ final class FrameDecoder {
     }()
 
     init(device: MTLDevice) { self.device = device }
+
+    /// Only the existing uncut half-float proxy: no final ProPhoto buffer, engine open or render.
+    func prefetchProxy(_ ask: DecodeAsk, cancelled: () -> Bool) throws -> DecodeReport {
+        try withoutActuallyEscaping(cancelled) { stop in
+            try LibRawDecode.cancellable(stop) {
+                guard !stop() else { throw EngineError.cancelled }
+                guard ask.isRAW, let proxy = ask.proxy else { throw EngineError.failed("no RAW proxy requested") }
+                let context = try readied()
+                defer { context.clearCaches() }
+                var report = DecodeReport(asShot: nil, how: "")
+                guard try proxied(ask, proxy, with: context, report: &report, cancelled: stop, joiningPrefetch: false) != nil else {
+                    if stop() { throw EngineError.cancelled }
+                    throw EngineError.failed("the proxy could not be decoded")
+                }
+                return report
+            }
+        }
+    }
 
     /// The frame, and what the decode learned. `cancelled` is asked between
     /// bands: a decode of a large file is most of a second.
@@ -181,7 +268,10 @@ final class FrameDecoder {
     /// A proxy that cannot be written costs the job nothing: its picture is
     /// still the one rendered.
     private func proxied(_ ask: DecodeAsk, _ proxy: RawProxy.Ask, with context: CIContext,
-                         report: inout DecodeReport, cancelled: () -> Bool) throws -> CIImage? {
+                         report: inout DecodeReport, cancelled: () -> Bool, joiningPrefetch: Bool = true) throws -> CIImage? {
+        #if targetEnvironment(macCatalyst)
+        if joiningPrefetch { try ProxyPrefetchTicket.wait(for: proxy.url, foreground: false, cancelled: cancelled) }
+        #endif
         if let kept = RawProxy.read(proxy.url) {
             let h = kept.header
             report.how = "proxy " + h.how
@@ -206,6 +296,7 @@ final class FrameDecoder {
         // Core Image is done with the RAW: what it held for it goes before the picture is made again.
         context.clearCaches()
         report.sourcePixels = nil
+        if cancelled() { throw EngineError.cancelled }
         let header = RawProxy.Header(width: w, height: h, how: report.how, asShotTemperature: report.asShot?.temperature,
                                      asShotTint: report.asShot?.tint, facts: report.rawExposure)
         if let bytes = try? pixels.withUnsafeBytes({ try RawProxy.write(header, pixels: $0.baseAddress!, to: proxy.url) }) {

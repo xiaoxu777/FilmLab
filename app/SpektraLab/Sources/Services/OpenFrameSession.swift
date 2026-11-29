@@ -794,6 +794,9 @@ final class OpenFrameSession {
 
     /// A control moved, or was tapped.
     func change(_ mutate: (inout FrameEdit) -> Void) {
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.editing(frameID)
+        #endif
         let before = historySnapshot()
         var next = edit
         mutate(&next)
@@ -839,6 +842,9 @@ final class OpenFrameSession {
         var comparable = edit
         comparable.solvedEV = wanted.solvedEV
         comparable.decode.keepCamera(of: wanted.decode)
+        // As in DevelopRevision.isSameEdit: provenance/Fit readback is not a hand edit.
+        comparable.rawExposureFacts = wanted.rawExposureFacts
+        comparable.placementNeedsFit = wanted.placementNeedsFit
         if comparable == wanted { commit(wanted, pieceMoved: false) }
         else { change { $0 = wanted } }
     }
@@ -861,6 +867,9 @@ final class OpenFrameSession {
     /// cannot finish a gesture's history entry early.
     @discardableResult func beginHistoryTransaction() -> Bool {
         guard !replayingHistory, historyBefore == nil else { return false }
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.editing(frameID)
+        #endif
         historyBefore = historySnapshot()
         return true
     }
@@ -1071,6 +1080,9 @@ final class OpenFrameSession {
         runWaiting()
     }
     private func restore(_ saved: DevelopRevision) {
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.editing(frameID)
+        #endif
         var revision = saved.keepingReports(from: historySnapshot())
         if let pair = revision.pair, let side = pair.pickedSide(layer) {
             HalfFramePair.show(placementOf: side, in: &revision.edit.params)

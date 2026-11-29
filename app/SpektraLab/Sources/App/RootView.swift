@@ -25,6 +25,8 @@ struct RootView: View {
         .background(Theme.background.ignoresSafeArea())
         // window: the room the window's controls take, for the top bars to clear (WindowLayout.swift).
         .background(WindowControlsProbe(shape: model.window).ignoresSafeArea())
+        // The named first-launch gift alone hides this entire painted root, including the shell's ground.
+        .modifier(FilmLabGreetingRoot())
         // the appearance Settings chose, Dark
         // or Light, where every page, cover and sheet asked for dark (an reference device's is always dark).
         .appColorScheme()
@@ -32,6 +34,7 @@ struct RootView: View {
         .followsWindow(model.window)                                      // window: the window's shape picks the layout (WindowLayout.swift)
         // `--tour <dir>`: walk every presentation in this real window (Tour.swift).
         .onAppear { Tour.startIfAsked(model: model) }
+        .onAppear { MacPerfProbe.startIfAsked(model: model) }
         .onAppear { MacWindow.applyMinimumSize() }                       // the Mac: no narrow window (Sources/Mac/MacWindow.swift)
         .onAppear { MacWindow.hideTitle() }                              // …and no "SpektraLab" over it
         .onChange(of: interfaceScale) { _, _ in MacWindow.applyMinimumSize() }   // …for the page's scale (InterfaceScale.swift)
@@ -63,7 +66,13 @@ struct RootView: View {
         .onChange(of: phase, initial: true) { _, new in
             switch new {
             case .active: model.scheduler.frontend.scene = .active
-            case .inactive: model.scheduler.frontend.scene = .inactive
+            case .inactive:
+                #if targetEnvironment(macCatalyst)
+                // Losing desktop focus (Terminal/screenshot tools) is not entering the background.
+                model.scheduler.frontend.scene = .active
+                #else
+                model.scheduler.frontend.scene = .inactive
+                #endif
             case .background: model.scheduler.frontend.scene = .background
             @unknown default: model.scheduler.frontend.scene = .inactive
             }

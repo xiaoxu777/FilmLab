@@ -136,7 +136,7 @@ struct LayersPanel: View {
         let rows = rows
         VStack(spacing: 0) {
             head(rows)
-            if !folded {
+            FilmLabFoldBody(open: !folded) {
                 // 主体 · 背景 · 人 and the tools: a single photograph's (MASKS-SPEC §4.4: not shown on a pair or a double).
                 if LayerRules.takesMasks(piece) {
                     MaskSelectionRow(session: session)
@@ -161,10 +161,8 @@ struct LayersPanel: View {
                 }
             }
         }
-        // FilmLab 暗房 (design A): a flat section, as the histogram over it.
-        .padding(.horizontal, 2)
-        .padding(.bottom, Self.margin)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.rule).frame(height: 0.5) }
+        // The shared card's vertical margins total the same 6 pt as the former bottom margin.
+        .filmLabAdjustmentCard()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("layers.panel")
         // An exposure that has gone takes its eye with it.
@@ -215,59 +213,53 @@ struct LayersPanel: View {
     private func head(_ rows: [LayerRow]) -> some View {
         let single = LayerRules.isOneLine(piece)
         let summary = LayerRules.summary(session.layerPick, in: rows)
-        return HStack(spacing: 0) {
-            Button {
-                guard !single else { return }
-                withAnimation(.easeOut(duration: 0.2)) { prefs.layersCollapsed.toggle() }
-            } label: {
-                HStack(spacing: 7) {
-                    Icon(.chevronDown, size: 13, color: Theme.secondaryText)
-                        .rotationEffect(.degrees(folded ? -90 : 0))
-                        .opacity(single ? 0 : 1)
-                    Text(L("Layers")).font(Theme.Font.ui(13, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                    Spacer(minLength: 8)
-                    if folded {
-                        Text(summary).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1)
-                    }
+        return FilmLabAdjustmentHeader(open: !folded, symbol: "square.3.layers.3d",
+                                       toggle: { if !single { prefs.layersCollapsed.toggle() } }) {
+            HStack(spacing: 6) {
+                FilmLabSectionTitle(L("Layers"), open: !folded)
+                if folded {
+                    Text(summary).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1)
+                        .layoutPriority(-1)
                 }
-                .frame(maxWidth: .infinity, minHeight: LayerRules.Metric.head, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .accessibilityLabel(L("Layers"))
-            // "3 个图层，选中渐变 1" (MASKS-SPEC §9): every row (胶片 is a layer) and the picked one's name; a pair's and a
-            // double's as before.
             .accessibilityValue(LayerRules.takesMasks(piece)
                                 ? L("\(rows.count) layers, \(rows.first { $0.pick == session.layerPick }?.name ?? "") picked") : summary)
             .accessibilityHint(single ? "" : folded ? L("Shows the layers") : L("Folds the layers away"))
             .accessibilityIdentifier("layers.fold")
-            if FeatureFlags.maskLayers, !folded {
-                // + − ⋯ (MASKS-SPEC §2): ⋯ is the picked mask layer's menu on a photograph, today's on a pair or a double.
-                // Folded, the head is its title and its words alone (drawing 12's inset): nothing to act on is shown.
-                WatermarkAddDisc(session: session)
-                    .padding(.leading, 8)
-                MaskHeadButtons(takesMasks: LayerRules.takesMasks(piece), picked: session.layerPick.maskID ?? session.layerPick.watermarkID,
-                                add: { session.makeLayer() },
-                                remove: {
-                                    if let id = session.layerPick.maskID { session.removeLayer(id) }
-                                    else if let id = session.layerPick.watermarkID { session.removeWatermark(id) }
-                                },
-                                menu: { headMenu },
-                                menuEnabled: !piece.isSingle || session.chromeMaskLayer != nil || session.pickedMark != nil)
+        } accessory: {
+            HStack(spacing: 0) {
+                if FeatureFlags.maskLayers, !folded {
+                    // + − ⋯ (MASKS-SPEC §2): ⋯ is the picked mask layer's menu on a photograph, today's on a pair or a double.
+                    // Folded, the head is its title and its words alone (drawing 12's inset): nothing to act on is shown.
+                    WatermarkAddDisc(session: session)
+                        .padding(.leading, 8)
+                    MaskHeadButtons(takesMasks: LayerRules.takesMasks(piece), picked: session.layerPick.maskID ?? session.layerPick.watermarkID,
+                                    add: { session.makeLayer() },
+                                    remove: {
+                                        if let id = session.layerPick.maskID { session.removeLayer(id) }
+                                        else if let id = session.layerPick.watermarkID { session.removeWatermark(id) }
+                                    },
+                                    menu: { headMenu },
+                                    menuEnabled: !piece.isSingle || session.chromeMaskLayer != nil || session.pickedMark != nil)
+                        .padding(.leading, 6)
+                } else if !single {
+                    Menu { LayerMenu(session: session, frame: frame, row: session.layerPick) } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondaryText)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .padding(.leading, 6)
-            } else if !single {
-                Menu { LayerMenu(session: session, frame: frame, row: session.layerPick) } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondaryText)
-                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                    .accessibilityLabel(L("Layer actions"))
+                    .accessibilityIdentifier("layers.menu")
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .padding(.leading, 6)
-                .accessibilityLabel(L("Layer actions"))
-                .accessibilityIdentifier("layers.menu")
             }
         }
-        .padding(.leading, 14).padding(.trailing, FeatureFlags.maskLayers ? (folded ? 14 : 10) : single ? 14 : 8)
         .frame(height: LayerRules.Metric.head)
+        .accessibilityAction(named: folded ? L("Shows the layers") : L("Folds the layers away")) {
+            if !single { prefs.layersCollapsed.toggle() }
+        }
+        .modifier(FilmLabSectionCheck(id: "layers", open: !folded, toggle: { if !single { prefs.layersCollapsed.toggle() } }))
     }
 
     @ViewBuilder private var headMenu: some View {

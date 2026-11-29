@@ -1,6 +1,265 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Lens {enlarger help}": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "镜头"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鏡頭"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レンズ"
+          }
+        }
+      }
+    },
+    "Filters {enlarger help}": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滤色片"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "濾色片"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フィルター"
+          }
+        }
+      }
+    },
+    "Light box {enlarger help}": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灯箱"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "燈箱"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ランプ室"
+          }
+        }
+      }
+    },
+    "Brighter highlights, deeper shadows; midtones unchanged": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高光更亮、暗部更黑，中间调不变"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高光更亮、暗部更黑，中間調不變"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハイライトは明るく、暗部は深く、中間調はそのまま"
+          }
+        }
+      }
+    },
+    "Your name": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "お名前" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "签名" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "簽名" } }
+      }
+    },
+    "Font": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "フォント" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "字体" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "字體" } }
+      }
+    },
+    "Font style": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "書体" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "字形" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "字形" } }
+      }
+    },
+    "Recommended fonts": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "おすすめ" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "推荐" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "推薦" } }
+      }
+    },
+    "All fonts": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "すべてのフォント" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全部字体" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "全部字體" } }
+      }
+    },
+    "Search fonts": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "フォントを検索" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "搜索字体" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "搜尋字體" } }
+      }
+    },
+    "%@ · Drop shadow": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "%@ · 影" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ · 投影" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "%@ · 投影" } }
+      }
+    },
+    "Drop shadow": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "影" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "投影" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "投影" } }
+      }
+    },
+    "Choose photo or PNG": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "写真・PNG を選択" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择照片或 PNG" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "選擇照片或 PNG" } }
+      }
+    },
+    "Sign on white paper, then take a photo.": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "白い紙にサインして撮影" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在白纸上签名，拍下来就行" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "在白紙上簽名，拍下來就行" } }
+      }
+    },
+    "Ink strength": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "濃さ" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "浓淡" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "濃淡" } }
+      }
+    },
+    "No signature found.": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "サインが見つかりません。別の画像を選んでください" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到签名，请换张图片" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "未找到簽名，請換張圖片" } }
+      }
+    },
+    "The photo changed. Open Signature again.": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "写真が変わりました。サインを開き直してください" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "照片已切换，请重新打开签名" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "照片已切換，請重新開啟簽名" } }
+      }
+    },
+    "When on, highlights are brighter, shadows are deeper and midtones stay unchanged. Cannot be used with HDR.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开后，高光更亮、暗部更黑，中间调不变。不能和 HDR 同时开。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟後，高光更亮、暗部更黑，中間調不變。不能和 HDR 同時開啟。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンにするとハイライトが明るく、暗部が深くなり、中間調は変わりません。HDR とは併用できません。"
+          }
+        }
+      }
+    },
+    "Unavailable with film emulation off, scanned film or a Digital Intermediate.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭胶片模拟、扫描胶片或数字中间片时不可用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉底片模擬、掃描底片或數位中間片時無法使用。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フィルム再現がオフのとき、フィルムスキャン、デジタル中間素材では使えません。"
+          }
+        }
+      }
+    },
+    "EDR off": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "EDR オフ" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "EDR 关闭" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "EDR 關閉" } }
+      }
+    },
+    "EDR on": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "EDR オン" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "EDR 开启" } },
+        "zh-Hant": { "stringUnit": { "state": "translated", "value": "EDR 開啟" } }
+      }
+    },
+    "Brighter highlights, deeper shadows": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高光更亮，暗部更黑"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高光更亮，暗部更黑"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハイライトは明るく、暗部は深く"
+          }
+        }
+      }
+    },
     "Custom colour": {
       "localizations": {
         "ja": { "stringUnit": { "state": "translated", "value": "カスタムカラー" } },
@@ -10897,28 +11156,6 @@
         }
       }
     },
-    "Data prints beside the frame, not in it." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "撮影データは画面の中ではなく、コマの横に入ります。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "数据印在画面旁边，不在画面里。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "資料印在畫面旁邊，不在畫面裡。"
-          }
-        }
-      }
-    },
     "Data prints between frames: it needs Film Edge." : {
       "localizations" : {
         "ja" : {
@@ -10981,6 +11218,94 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加入日期"
+          }
+        }
+      }
+    },
+    "Date position" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "位置"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "位置"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "位置"
+          }
+        }
+      }
+    },
+    "This camera prints no date" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このカメラは日付を写しません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台相机不印日期"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這台相機不印日期"
+          }
+        }
+      }
+    },
+    "%@ prints only %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ は%@のみ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 只能印%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 只能印%@"
+          }
+        }
+      }
+    },
+    "More faces with Film Edge" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フィルム縁をオンで書体を追加"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启片边可选更多字样"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟片邊可選更多字樣"
           }
         }
       }
@@ -12737,28 +13062,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "快門與光圈"
-          }
-        }
-      }
-    },
-    "Each kind of camera leaves a different frame and border on the film." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カメラの種類によって、フィルムに残る画面の形と縁が違います。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "不同相机拍出的底片，画面形状和边框都不一样。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "不同相機拍出的底片，畫面形狀和邊框都不一樣。"
           }
         }
       }
@@ -17283,6 +17586,50 @@
         }
       }
     },
+    "Hello, %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "こんにちは、%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好，%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好，%@"
+          }
+        }
+      }
+    },
+    "Hello, %@." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "こんにちは、%@。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好，%@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好，%@。"
+          }
+        }
+      }
+    },
     "Hide" : {
       "localizations" : {
         "ja" : {
@@ -20231,6 +20578,13 @@
             "value" : "鏡頭"
           }
         }
+      }
+    },
+    "Less than 1 minute left" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "残り1分未満" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "不到 1 分钟" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "不到 1 分鐘" } }
       }
     },
     "Level" : {
@@ -26109,6 +26463,13 @@
         }
       }
     },
+    "Pasting settings onto %@ photos" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "%@枚の写真に設定を適用中" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在粘贴到 %@ 张照片" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "正在貼上至 %@ 張照片" } }
+      }
+    },
     "Pasting settings onto %@ pictures…" : {
       "localizations" : {
         "ja" : {
@@ -27394,11 +27755,32 @@
         "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "沒有適合這段文字的手寫字體。" } }
       }
     },
+    "System" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "システム" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "系统字体" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "系統字體" } }
+      }
+    },
+    "Import signature" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "サインを読み込む" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "导入签名" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "匯入簽名" } }
+      }
+    },
+    "Choose another" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "別の画像を選ぶ" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "换一张" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "換一張" } }
+      }
+    },
     "Signature" : {
       "localizations" : {
-        "ja" : { "stringUnit" : { "state" : "translated", "value" : "手書きサイン" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "手写签名" } },
-        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "手寫簽名" } }
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "サイン" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "签名" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "簽名" } }
       }
     },
     "Draw one" : {
@@ -34329,28 +34711,6 @@
         }
       }
     },
-    "The camera’s corner. Turned, it turns too." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カメラ側の角です。回転すると、これも回転します。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "相机上的那个角。胶片转了，它也跟着转。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "相機上的那個角。底片轉了，它也跟著轉。"
-          }
-        }
-      }
-    },
     "The colour film and paper profiles are from spektrafilm by Andrea Volpato, under CC BY-SA 4.0." : {
       "localizations" : {
         "ja" : {
@@ -35807,28 +36167,6 @@
         }
       }
     },
-    "The print keeps its range past paper white" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "プリントが紙の白より明るい階調を保つ"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "相纸白以上的范围保留在相片中"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "相紙白以上的範圍保留在相片中"
-          }
-        }
-      }
-    },
     "The recipes could not be saved: %@" : {
       "localizations" : {
         "ja" : {
@@ -35891,28 +36229,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "第二格，在同一段底片上"
-          }
-        }
-      }
-    },
-    "The shooting data, one field between each pair of holes." : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "撮影データを穴と穴の間に1項目ずつ。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "拍摄数据，每两孔之间印一项。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "拍攝資料，每兩孔之間印一項。"
           }
         }
       }
@@ -39559,6 +39875,204 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "傳給朋友"
+          }
+        }
+      }
+    },
+    "Collapse" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "折りたたむ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收起"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收起"
+          }
+        }
+      }
+    },
+    "Estimating…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "計算中…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在估算…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在估算…"
+          }
+        }
+      }
+    },
+    "About %@ seconds left" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "残り約%@秒"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还剩约 %@ 秒"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還剩約 %@ 秒"
+          }
+        }
+      }
+    },
+    "About %@ minutes left" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "残り約%@分"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还剩约 %@ 分钟"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還剩約 %@ 分鐘"
+          }
+        }
+      }
+    },
+    "About %@ hours left" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "残り約%@時間"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还剩约 %@ 小时"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還剩約 %@ 小時"
+          }
+        }
+      }
+    },
+    "New Folder" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新規フォルダ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建文件夹"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增資料夾"
+          }
+        }
+      }
+    },
+    "Choose a valid folder name." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無効なフォルダ名です"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件夹名称无效"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "資料夾名稱無效"
+          }
+        }
+      }
+    },
+    "A folder with this name exists." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同名のフォルダがあります"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件夹已存在"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "資料夾已存在"
+          }
+        }
+      }
+    },
+    "Could not create folder." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フォルダを作成できません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法新建文件夹"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法新增資料夾"
           }
         }
       }

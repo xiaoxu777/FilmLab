@@ -1,148 +1,203 @@
-//  FilmLabHelpEnlarger.swift — what 放大机 is, drawn: a lamp, the negative under it, its light falling on the paper.
-//
-//  The drawing in 放大机's "?" (`FilmLabHelpButton`, `EnlargerGroup`). The enlarger is the darkroom's second exposure:
-//  light through the developed negative onto the paper, which becomes the print. Its sliders are that exposure's —
-//  亮度 is how much light the paper gets (a lighter or darker print of the same negative), 黄 and 品红 are the head's
-//  filters (the print's colour cast), 预闪 a little plain light on the paper first (`EnlargerGroup.swift`).
-//
-//  The loop is four seconds: for two a 亮度 slider goes right and left and the print goes lighter and darker with it,
-//  for two a 黄 · 品红 slider does and the print goes cooler and warmer. Both are sines of the clock, so the loop has no
-//  seam and keeps no state. Reduce Motion (or `--filmlab-reduce-motion`): the still picture, both sliders at rest.
-
+// The enlarger's two demonstrations return to centre, rest for 0.8 s, then hand over.
+// Static metalwork lives in an Equatable subtree; only light, filters, print and slider cues tick.
 import SwiftUI
 
 struct FilmLabEnlargerDemo: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
-
+    @State private var began = Date()
     private var still: Bool { reduce || FilmLabModeMotion.calmCheck }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { clock in
-            let t = still ? 0 : clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 4)
-            drawing(State(seconds: t, still: still))
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still || FilmLabHelpTime.frozen != nil)) { clock in
+            let t = still ? 0 : FilmLabHelpTime.frozen ?? clock.date.timeIntervalSince(began)
+            drawing(Phase(seconds: t, still: still))
         }
     }
 
-    /// Where the loop is: the two sliders (−1…1) and how much each is the one being moved (0…1).
-    private struct State {
+    private struct Phase {
         var light = 0.0, cast = 0.0
-        var lightOn = 0.6, castOn = 0.6
-
-        init(seconds t: Double, still: Bool) {
+        var lightOn = 0.0, castOn = 0.0
+        init(seconds: Double, still: Bool) {
             guard !still else { return }
-            let first = t < 2
-            let u = (first ? t : t - 2) / 2
-            let swing = sin(u * 2 * .pi)
-            // Up to full strength a little after the slider starts, and down before it hands over.
-            let on = min(max(sin(u * .pi) * 3, 0), 1)
-            light = first ? swing : 0
-            cast = first ? 0 : swing
-            lightOn = first ? on : 0
-            castOn = first ? 0 : on
+            let t = seconds.truncatingRemainder(dividingBy: 8)
+            let first = t < 4
+            let u = first ? t : t - 4
+            // 0 -> +1 -> -1 -> 0, zero velocity at every stop, then 0.8 s at rest.
+            let v: Double
+            if u < 0.8 { v = FilmLabHelpTime.ease(u / 0.8) }
+            else if u < 2.4 { v = 1 - 2 * FilmLabHelpTime.ease((u - 0.8) / 1.6) }
+            else if u < 3.2 { v = -1 + FilmLabHelpTime.ease((u - 2.4) / 0.8) }
+            else { v = 0 }
+            let on = FilmLabHelpTime.ease(u / 0.25) * (1 - FilmLabHelpTime.ease((u - 3.2) / 0.4))
+            light = first ? v : 0; cast = first ? 0 : v
+            lightOn = first ? on : 0; castOn = first ? 0 : on
         }
     }
 
-    private func drawing(_ s: State) -> some View {
-        // Laid out on a 300 × 188 sheet of Mac points.
-        let k = MacMetric.pt(100) / 100
-        let cx: CGFloat = 78
+    private func drawing(_ s: Phase) -> some View {
+        let k = MacMetric.pt(1)
         return ZStack(alignment: .topLeading) {
-            // The lamp and its light down to the negative.
-            Cone(top: 18, bottom: 44).fill(light(s, from: 0.5, to: 0.28))
-                .frame(width: 44 * k, height: 12 * k).position(x: cx * k, y: 26 * k)
-            RoundedRectangle(cornerRadius: 4 * k, style: .continuous).fill(Color(hex: 0x3F4147))
-                .frame(width: 46 * k, height: 14 * k).position(x: cx * k, y: 13 * k)
-            Capsule().fill(Color(hex: 0xFFE2A8)).frame(width: 22 * k, height: 4 * k)
-                .shadow(color: Theme.accent.opacity(0.9), radius: 5 * k)
-                .position(x: cx * k, y: 19 * k)
-            // The negative: the picture the other way round, on its orange base.
-            RoundedRectangle(cornerRadius: 2 * k, style: .continuous).fill(Color(hex: 0x4A2B14))
-                .frame(width: 52 * k, height: 34 * k).position(x: cx * k, y: 49 * k)
-            FilmLabDemoScene().colorInvert().colorMultiply(Color(hex: 0xF2A766))
-                .frame(width: 42 * k, height: 28 * k).position(x: cx * k, y: 49 * k)
-            // Its light, spreading down to the paper.
-            Cone(top: 42, bottom: 120).fill(light(s, from: 0.36, to: 0.1))
-                .frame(width: 120 * k, height: 34 * k).position(x: cx * k, y: 83 * k)
-            // The paper, and the print on it.
-            RoundedRectangle(cornerRadius: 2 * k, style: .continuous).fill(Color(hex: 0xF1EEE7))
-                .frame(width: 128 * k, height: 84 * k).position(x: cx * k, y: 142 * k)
-            FilmLabDemoScene()
-                .brightness(s.light * 0.17)
-                .colorMultiply(Self.cast(s.cast))
-                .frame(width: 118 * k, height: 74 * k).position(x: cx * k, y: 142 * k)
-
-            label(L("Lamp"), k).position(x: (cx + 23 + 14) * k, y: 13 * k)
-            label(L("Negative", as: "enlarger help"), k).position(x: (cx + 26 + 18) * k, y: 49 * k)
-            label(L("Paper"), k).position(x: (cx + 64 + 18) * k, y: 176 * k)
-
-            // The two sliders the loop moves.
-            VStack(alignment: .leading, spacing: 16 * k) {
-                slider(L("Brightness"), value: s.light, on: s.lightOn, tint: nil, k)
-                slider(L("Yellow") + " · " + L("Magenta"), value: s.cast, on: s.castOn,
-                       tint: (Color(hex: 0xE3C25A), Color(hex: 0x5F86C9)), k)
+            // Compact metalwork above a full 3:2 print. Left labels and right controls have their own lanes.
+            FilmLabEnlargerBody(k: k).equatable()
+                .scaleEffect(0.72, anchor: .topLeading).offset(x: 57 * k, y: 8 * k)
+            RoundedRectangle(cornerRadius: 4 * k).stroke(Theme.accent.opacity(s.lightOn * 0.9), lineWidth: k)
+                .frame(width: 47 * k, height: 27 * k).position(x: 118.2 * k, y: 28.9 * k)
+            Capsule().fill(Color(hex: 0xFFE2A8).opacity(0.65 - s.light * 0.18))
+                .frame(width: 27 * k, height: 2 * k)
+                .shadow(color: Color.orange.opacity(0.5 + s.lightOn * 0.3), radius: 4 * k)
+                .position(x: 118.2 * k, y: 39.7 * k)
+            filter(.yellow, x: 105.2 + 9.4 * s.cast, k: k)
+            filter(.pink, x: 131.2 + 9.4 * s.cast, k: k)
+            RoundedRectangle(cornerRadius: k).fill(FilmLabEnlargerBody.metal)
+                .frame(width: 49 * k, height: 1.5 * k).position(x: 118.2 * k, y: 48.3 * k)
+            RoundedRectangle(cornerRadius: 2 * k).stroke(Theme.accent.opacity(s.castOn), lineWidth: k)
+                .frame(width: 52 * k, height: 9 * k).position(x: 118.2 * k, y: 44.7 * k)
+            // A warm lamp, yellow/magenta filtration, and a restrained exposure pulse, not a grey cone.
+            Cone().fill(LinearGradient(colors: [Self.beam(s.cast).opacity(0.60 - s.light * 0.10),
+                                                 Self.beam(s.cast).opacity(0.16 - s.light * 0.035)],
+                                       startPoint: .top, endPoint: .bottom))
+                .frame(width: 112 * k, height: 40 * k).position(x: 118.2 * k, y: 104 * k)
+            // Heavy wood base and metal easel; the result has the largest uninterrupted area in the diagram.
+            RoundedRectangle(cornerRadius: 4 * k)
+                .fill(LinearGradient(colors: [Color(hex: 0x826044), Color(hex: 0x35261D)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 132 * k, height: 91 * k).position(x: 130 * k, y: 160 * k)
+                .shadow(color: .black.opacity(0.5), radius: 3 * k, y: 3 * k)
+            RoundedRectangle(cornerRadius: 2 * k).fill(FilmLabEnlargerBody.metal)
+                .frame(width: 124 * k, height: 83 * k).position(x: 130 * k, y: 159 * k)
+            Rectangle().fill(Color(hex: 0xEFECE5))
+                .frame(width: 116 * k, height: 79 * k).position(x: 130 * k, y: 159 * k)
+            FilmLabDemoScene().brightness(s.light * 0.18).colorMultiply(Self.cast(s.cast))
+                .frame(width: 108 * k, height: 72 * k).position(x: 130 * k, y: 159 * k)
+            VStack(alignment: .leading, spacing: 20.5 * k) {
+                slider(L("Brightness"), value: s.light, active: s.lightOn, colour: false, k: k)
+                slider(L("Yellow") + " · " + L("Magenta"), value: s.cast, active: s.castOn, colour: true, k: k)
             }
-            .frame(width: 104 * k, alignment: .leading)
-            .position(x: 236 * k, y: 80 * k)
+            .frame(width: 90 * k).position(x: 251 * k, y: 91 * k)
+            partLabel(L("Light box", as: "enlarger help"), y: 29, end: 91, k: k)
+            partLabel(L("Filters", as: "enlarger help"), y: 43, end: 82, k: k)
+            partLabel(L("Negative", as: "enlarger help"), y: 57, end: 89, k: k)
+            partLabel(L("Lens", as: "enlarger help"), y: 81, end: 100, k: k)
+            partLabel(L("Paper"), y: 159, end: 72, k: k)
         }
-        .frame(width: 300 * k, height: 188 * k, alignment: .topLeading)
+        .frame(width: 300 * k, height: 212 * k)
     }
 
-    /// The beam's fill: brighter with 亮度, and faintly the colour the print is taking.
-    private func light(_ s: State, from top: Double, to bottom: Double) -> LinearGradient {
-        let strength = 0.72 + 0.28 * s.light
-        let colour = Self.cast(s.cast * 0.8, base: (1.0, 0.93, 0.80))
-        return LinearGradient(colors: [colour.opacity(top * strength), colour.opacity(bottom * strength)],
-                              startPoint: .top, endPoint: .bottom)
+    private func partLabel(_ title: String, y: CGFloat, end: CGFloat, k: CGFloat) -> some View {
+        HStack(spacing: 4 * k) {
+            Text(title).font(MacMetric.font(10)).foregroundStyle(Theme.secondaryText)
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .frame(width: 58 * k, alignment: .trailing)
+            Rectangle().fill(Theme.dim.opacity(0.75)).frame(width: (end - 68) * k, height: 0.6 * k)
+        }
+        // Paper starts at x=76: its very short leader stops before the image; no line crosses the column.
+        .frame(width: (max(end, 69) - 6) * k, alignment: .leading)
+        .position(x: (6 + (max(end, 69) - 6) / 2) * k, y: y * k)
     }
 
-    /// What the filters do to the print: towards −1 warmer (yellow), towards +1 cooler (blue), as the app's 黄 slider.
-    private static func cast(_ c: Double, base: (Double, Double, Double) = (1, 1, 1)) -> Color {
-        let warm = max(-c, 0), cool = max(c, 0)
-        return Color(.sRGB, red: base.0 * (1 - 0.20 * cool), green: base.1 * (1 - 0.05 * warm - 0.08 * cool),
-                     blue: base.2 * (1 - 0.26 * warm), opacity: 1)
+    private func filter(_ colour: Color, x: Double, k: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: k).fill(colour.opacity(0.7))
+            .overlay { RoundedRectangle(cornerRadius: k).strokeBorder(Color.white.opacity(0.5), lineWidth: 0.6 * k) }
+            .frame(width: 22 * k, height: 5 * k).position(x: CGFloat(x) * k, y: 44.7 * k)
     }
 
-    private func label(_ text: String, _ k: CGFloat) -> some View {
-        Text(text).font(MacMetric.font(10.5)).foregroundStyle(Theme.dim).fixedSize()
+    private static func cast(_ value: Double) -> Color {
+        let yellow = max(-value, 0), magenta = max(value, 0)
+        return Color(.sRGB, red: 1, green: 1 - 0.08 * yellow - 0.24 * magenta,
+                     blue: 1 - 0.34 * yellow, opacity: 1)
     }
 
-    private func slider(_ name: String, value: Double, on: Double, tint: (Color, Color)?, _ k: CGFloat) -> some View {
-        let width = 104 * k, knob = 11 * k
-        let x = (width - knob) / 2 * CGFloat(value)
-        return VStack(alignment: .leading, spacing: 7 * k) {
-            Text(name).font(MacMetric.font(11, .medium)).foregroundStyle(Theme.text).fixedSize()
+    private static func beam(_ value: Double) -> Color {
+        Color.lerp(0xFFD071, value < 0 ? 0xFFCC32 : 0xF494C6, abs(value) * 0.85)
+    }
+
+    private func slider(_ title: String, value: Double, active: Double, colour: Bool, k: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8 * k) {
+            Text(title).font(MacMetric.font(11.5, .semibold)).foregroundStyle(Theme.text)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             ZStack {
-                if let tint {
-                    Capsule().fill(LinearGradient(colors: [tint.0, tint.1], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: width, height: 3 * k)
+                Capsule().fill(Theme.field).frame(height: 3 * k)
+                if colour {
+                    Capsule().fill(LinearGradient(colors: [.yellow.opacity(0.8), .pink.opacity(0.8)],
+                                                   startPoint: .leading, endPoint: .trailing)).frame(height: 3 * k)
                 } else {
-                    Capsule().fill(Color(hex: 0x4A4C52)).frame(width: width, height: 3 * k)
-                    // From the rest in the middle out to the knob, as the app's sliders fill.
-                    Capsule().fill(Theme.accent).frame(width: abs(x), height: 3 * k).offset(x: x / 2)
+                    Capsule().fill(Theme.accent).frame(width: abs(CGFloat(value)) * 39.5 * k, height: 3 * k)
+                        .offset(x: CGFloat(value) * 19.75 * k)
                 }
-                Circle().fill(Color.white).frame(width: knob, height: knob)
-                    .shadow(color: .black.opacity(0.45), radius: 1.5 * k, y: 0.5 * k)
-                    .offset(x: x)
-            }
-            .frame(width: width, height: knob)
-        }
-        .opacity(0.38 + 0.62 * on)
+                Circle().fill(Color.white).frame(width: 11 * k, height: 11 * k)
+                    .shadow(color: .black.opacity(0.5), radius: 1.5 * k, y: k)
+                    .offset(x: CGFloat(value) * 39.5 * k)
+            }.frame(height: 12 * k)
+        }.opacity(0.5 + 0.5 * active)
     }
 
-    /// The beam between two widths, as wide as its frame at the wider.
     private struct Cone: Shape {
-        let top: CGFloat, bottom: CGFloat
         func path(in r: CGRect) -> Path {
-            let wide = max(top, bottom, 1)
-            let a = r.width * top / wide, b = r.width * bottom / wide
             var p = Path()
-            p.move(to: CGPoint(x: r.midX - a / 2, y: r.minY))
-            p.addLine(to: CGPoint(x: r.midX + a / 2, y: r.minY))
-            p.addLine(to: CGPoint(x: r.midX + b / 2, y: r.maxY))
-            p.addLine(to: CGPoint(x: r.midX - b / 2, y: r.maxY))
-            p.closeSubpath()
-            return p
+            p.move(to: CGPoint(x: r.midX - r.width * 0.13, y: r.minY))
+            p.addLine(to: CGPoint(x: r.midX + r.width * 0.13, y: r.minY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.maxY)); p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+            p.closeSubpath(); return p
         }
+    }
+}
+
+/// Fixed geometry, gradients and shadows are not rebuilt by TimelineView's changing phase.
+private struct FilmLabEnlargerBody: View, Equatable {
+    let k: CGFloat
+    static let metal = LinearGradient(colors: [Color(hex: 0x35383C), Color(hex: 0xC6CDD0), Color(hex: 0x646B70),
+                                               Color(hex: 0xE0E3E2), Color(hex: 0x42484D)],
+                                      startPoint: .leading, endPoint: .trailing)
+    var body: some View {
+        ZStack {
+            // Chrome column, toothed rail, carriage arm and knurled height knob.
+            metalPart(14, 146, 147, 80)
+            Rectangle().fill(Color.black.opacity(0.6)).frame(width: 3 * k, height: 117 * k).position(x: 141 * k, y: 73 * k)
+            ForEach(0..<19) { i in
+                Rectangle().fill(Color.white.opacity(0.4)).frame(width: 4 * k, height: k)
+                    .position(x: 141 * k, y: CGFloat(16 + i * 6) * k)
+            }
+            metalPart(42, 10, 129, 39)
+            Circle().fill(Self.metal).overlay { Circle().strokeBorder(Color.black.opacity(0.7), lineWidth: 3 * k) }
+                .frame(width: 17 * k, height: 17 * k).position(x: 160 * k, y: 40 * k)
+            metalPart(30, 8, 147, 136)
+            // Enamel lamp house with chrome shoulders and ventilation slots.
+            RoundedRectangle(cornerRadius: 7 * k).fill(LinearGradient(colors: [Color(hex: 0x676B6C), Color(hex: 0x25292D)],
+                                                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay { RoundedRectangle(cornerRadius: 7 * k).strokeBorder(Color.white.opacity(0.25), lineWidth: k) }
+                .frame(width: 64 * k, height: 36 * k).position(x: 85 * k, y: 29 * k)
+                .shadow(color: .black.opacity(0.6), radius: 3 * k, x: 2 * k, y: 3 * k)
+            ForEach(0..<6) { i in
+                Capsule().fill(Color.black.opacity(0.75)).frame(width: 4 * k, height: 11 * k)
+                    .position(x: CGFloat(65 + i * 8) * k, y: 23 * k)
+            }
+            metalPart(66, 8, 85, 51)
+            // Negative carrier: orange film visible between two metal plates, with an image on it.
+            metalPart(74, 5, 85, 60)
+            Rectangle().fill(Color(hex: 0xC26E32)).frame(width: 67 * k, height: 7 * k).position(x: 85 * k, y: 65 * k)
+            FilmLabDemoScene().colorInvert().colorMultiply(Color(hex: 0xF2A766))
+                .frame(width: 33 * k, height: 7 * k).position(x: 85 * k, y: 65 * k)
+            metalPart(74, 3, 85, 70)
+            // Pleated leather bellows, with a highlight along each folded edge.
+            ForEach(0..<6) { i in
+                let w = CGFloat(i % 2 == 0 ? 47 : 39)
+                RoundedRectangle(cornerRadius: k).fill(LinearGradient(colors: [Color(hex: 0x565250), Color(hex: 0x151414)],
+                                                                                     startPoint: .top, endPoint: .bottom))
+                    .frame(width: w * k, height: 4 * k).position(x: 85 * k, y: CGFloat(73 + i * 4) * k)
+            }
+            // Lens barrel, machined rings, dark glass and its rim.
+            metalPart(35, 10, 85, 100)
+            metalPart(43, 3, 85, 96)
+            metalPart(40, 3, 85, 104)
+            Ellipse().fill(Color(hex: 0x242E38)).overlay { Ellipse().strokeBorder(Color(hex: 0x97A1A7), lineWidth: k) }
+                .frame(width: 31 * k, height: 5 * k).position(x: 85 * k, y: 107 * k)
+        }.frame(width: 300 * k, height: 188 * k)
+    }
+
+    private func metalPart(_ w: CGFloat, _ h: CGFloat, _ x: CGFloat, _ y: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: k).fill(Self.metal)
+            .overlay { RoundedRectangle(cornerRadius: k).strokeBorder(Color.white.opacity(0.2), lineWidth: 0.5 * k) }
+            .frame(width: w * k, height: h * k).position(x: x * k, y: y * k)
     }
 }
 

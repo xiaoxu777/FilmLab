@@ -815,8 +815,7 @@ struct FilmParams: Codable, Equatable, Sendable {
     /// skips (no node), and which a develop's stamp leaves out (`DevelopStamp.of`).
     var sceneCurveWire: String {
         guard !sceneCurve.isIdentity else { return "" }
-        return CurveChannel.allCases.flatMap { sceneCurve.table($0, size: Self.sceneCurveSamples) }
-            .map { String(format: "%.5f", $0) }.joined(separator: ",")
+        return SceneCurveWireCache.shared.value(sceneCurve)
     }
     /// RFC-025. Shoot layer except glare, which is the print's.
     var effects = EffectStrengths()
@@ -1086,4 +1085,29 @@ struct FilmParams: Codable, Equatable, Sendable {
     /// (`FilmParams.filterShiftCC` there, 2026-10-04): its ends are then about
     /// a third of a stop, blue against red.
     static let filterShiftCC: Double = 40
+}
+
+/// Cards vary the material pair, not the Decode curve. Keep its exact wire for a few recent complete CurveSets
+/// (including parametric channels); equality avoids rounded-point/hash aliases. The wire is also read off-main.
+private final class SceneCurveWireCache: @unchecked Sendable {
+    static let shared = SceneCurveWireCache()
+    private let lock = NSLock()
+    private var entries: [(curve: CurveSet, wire: String)] = []
+    private let limit = 16
+
+    func value(_ curve: CurveSet) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let at = entries.firstIndex(where: { $0.curve == curve }) {
+            let hit = entries.remove(at: at)
+            entries.append(hit)
+            return hit.wire
+        }
+        // Deliberately identical sampling, channel order and formatting to the uncached wire.
+        let wire = CurveChannel.allCases.flatMap { curve.table($0, size: FilmParams.sceneCurveSamples) }
+            .map { String(format: "%.5f", $0) }.joined(separator: ",")
+        entries.append((curve, wire))
+        if entries.count > limit { entries.removeFirst() }
+        return wire
+    }
 }

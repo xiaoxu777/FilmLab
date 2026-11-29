@@ -64,7 +64,11 @@ final class RenderQueue {
     // MARK: what the pages read
 
     /// Every job that has not finished, queued or running.
-    private(set) var snapshots: [JobSnapshot] = []
+    // Observation can synchronously re-enter a getter from willSet. Publish only AFTER the
+    // canonical rows and every index agree; indexing an about-to-be-appended row trapped here.
+    @ObservationIgnored private var snapshotRows: [JobSnapshot] = []
+    private var snapshotRevision = 0
+    var snapshots: [JobSnapshot] { _ = snapshotRevision; return snapshotRows }
     /// The last plan made: the budget, the mode, the prediction. Diagnostics.
     private(set) var lastPlan: RenderPlan?
     /// R8: the last 200 jobs, each with its mode, budget, prediction and measurement.
@@ -235,7 +239,53 @@ final class RenderQueue {
         var reason: CancelReason?
     }
 
-    @ObservationIgnored private var queue: [RenderJob] = []
+    // Pending jobs and frame membership stay indexed even while a canvas interrupts a batch.
+    @ObservationIgnored private var pending: [UUID: RenderJob] = [:]
+    @ObservationIgnored private var frameJobs: [UUID: Set<UUID>] = [:]
+    @ObservationIgnored private var snapshotPositions: [UUID: Int] = [:]
+    @ObservationIgnored private var submissionOrder: [UUID: UInt64] = [:]
+    @ObservationIgnored private var nextSubmission: UInt64 = 0
+    private var queue: [RenderJob] { Array(pending.values) }
+    private func enqueue(_ job: RenderJob) {
+        if submissionOrder[job.id] == nil { nextSubmission &+= 1; submissionOrder[job.id] = nextSubmission }
+        pending[job.id] = job; frameJobs[job.frameID, default: []].insert(job.id)
+    }
+    private func precedes(_ a: RenderJob, _ b: RenderJob) -> Bool {
+        if a.kind.priority != b.kind.priority { return a.kind.priority < b.kind.priority }
+        if a.submitted != b.submitted { return a.submitted < b.submitted }
+        return submissionOrder[a.id, default: 0] < submissionOrder[b.id, default: 0]
+    }
+    private func queued(for frame: UUID) -> [RenderJob] {
+        let mine = (frameJobs[frame] ?? []).compactMap { pending[$0] }.filter { $0.frameID == frame }
+        if !mine.isEmpty { return mine }
+        return pending.values.filter { $0.frameID == frame }
+    }
+    private func rebuildSnapshotIndexes() {
+        snapshotPositions = Dictionary(snapshotRows.indices.map { (snapshotRows[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
+        frameJobs = Dictionary(grouping: snapshotRows, by: { $0.job.frameID }).mapValues { Set($0.map(\.id)) }
+    }
+    private func snapshotPosition(_ id: UUID) -> Int? {
+        if let i = snapshotPositions[id], snapshotRows.indices.contains(i), snapshotRows[i].id == id { return i }
+        // Repair a missing/stale hit as well as a stale offset. Never trust an offset across a callback.
+        let found = snapshotRows.firstIndex { $0.id == id }
+        rebuildSnapshotIndexes()
+        return found
+    }
+    func snapshot(jobID: UUID) -> JobSnapshot? {
+        _ = snapshotRevision
+        return snapshotPosition(jobID).map { snapshotRows[$0] }
+    }
+    func latestSnapshot(frameID: UUID, where matches: (RenderJob) -> Bool) -> JobSnapshot? {
+        _ = snapshotRevision
+        return snapshotsForFrame(frameID).filter { matches($0.job) }.max { precedes($0.job, $1.job) }
+    }
+    private func snapshotsForFrame(_ id: UUID) -> [JobSnapshot] {
+        let mine = (frameJobs[id] ?? []).compactMap { snapshot(jobID: $0) }.filter { $0.job.frameID == id }
+        if !mine.isEmpty { return mine }
+        let found = snapshotRows.filter { $0.job.frameID == id }
+        if !found.isEmpty { rebuildSnapshotIndexes() }
+        return found
+    }
     @ObservationIgnored private var running: Running?
     @ObservationIgnored private var waits: [UUID: [WaitReason]] = [:]
     @ObservationIgnored private var derate: [UUID: (factor: Double, at: Date)] = [:]
@@ -262,7 +312,7 @@ final class RenderQueue {
     /// When a strip's card last ended (`cardTurn`).
     @ObservationIgnored private var lastCardEnded: Date?
     /// The job whose decode the engine is making ahead (`decodeAhead`).
-    @ObservationIgnored private var aheadJob: UUID?
+    @ObservationIgnored private var aheadJobs: Set<UUID> = []
 
     /// The session has delivered a photo lately: the next one grows the
     /// camera's memory by much less than its first did (`BudgetTuning`).
@@ -283,6 +333,10 @@ final class RenderQueue {
 
     @discardableResult
     func submit(_ asked: RenderJob) -> UUID {
+        if outcomes[asked.id] != nil || snapshot(jobID: asked.id) != nil { return asked.id } // a job identity is submitted once
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.scheduled(asked, in: self)
+        #endif
         // The scheduler must know what an open holds before the job runs: a composed open is priced as one
         // (`CostModel.seed`, a double exposure's).
         var job = asked.composition == nil ? (composition?(asked)).map { asked.composed($0) } ?? asked : asked
@@ -290,10 +344,9 @@ final class RenderQueue {
         if job.kind.isCanvas {
             // Latest wins: an older canvas job for this frame that has not
             // started is dropped, not finished.
-            for old in queue where old.kind.isCanvas && old.frameID == job.frameID {
+            for old in queued(for: job.frameID) where old.kind.isCanvas {
                 finish(old, .cancelled)
             }
-            queue.removeAll { $0.kind.isCanvas && $0.frameID == job.frameID }
             // One already running is given a reprint's time to finish.
             if let r = running, r.job.kind.isCanvas, r.job.frameID == job.frameID {
                 supersede(r.job.id, after: costModel.estimate(job, mode: .whole).seconds)
@@ -307,23 +360,26 @@ final class RenderQueue {
             // too, and it cancelled the frame's preview develop a paste had asked — the tile then read
             // developed and kept the picture of the old edit.
             func same(_ old: RenderJob) -> Bool { old.kind == .importDevelop && old.frameID == job.frameID && old.tier == job.tier }
-            for old in queue where same(old) { finish(old, .cancelled) }
-            queue.removeAll(where: same)
+            for old in queued(for: job.frameID) where same(old) { finish(old, .cancelled) }
         }
         if job.kind == .stockPreview, previewsCoalesce, let slot = job.slot {
             // The newer card for a slot is the one wanted: the older, queued, is dropped, and one
             // running is stopped now — it is a few tenths of a second, not a reprint's wait.
             func same(_ old: RenderJob) -> Bool { old.kind == .stockPreview && old.frameID == job.frameID && old.slot == slot }
-            for old in queue where same(old) { finish(old, .cancelled) }
-            queue.removeAll(where: same)
+            for old in queued(for: job.frameID) where same(old) { finish(old, .cancelled) }
             if let r = running, same(r.job), r.reason == nil {
                 running?.reason = .superseded
                 engine.cancel(r.job.id)
             }
         }
-        queue.append(job)
+        // Foreground canvas/cards own the CPU too: stop speculative helpers before they decode.
+        if job.kind.isCanvas || job.kind == .stockPreview { dropAhead() }
+        enqueue(job)
+        waits[job.id] = [.queued]
         let snapshot = JobSnapshot(id: job.id, job: job, state: .queued, mode: nil)
-        snapshots.append(snapshot)
+        snapshotPositions[job.id] = snapshotRows.count
+        snapshotRows.append(snapshot)
+        snapshotRevision &+= 1
         onUpdate?(snapshot)
         // Anything more urgent than what is running: the running job gives way — a strip's card at once.
         // (A card does not stop its own frame's develop under way: it is next, and that develop is a moment.)
@@ -335,19 +391,20 @@ final class RenderQueue {
             yield(r, to: "a more urgent job", force: (r.job.kind == .stockPreview && previewsGiveWayAtOnce) || leftBehind)
         }
         pump()
+        // An export's successor may arrive after its render started; offer decode-ahead then too.
+        if let running { decodeAhead(beside: running.job, running.plan) }
         return job.id
     }
 
     /// The job's end, whenever it comes. Safe to call before or after it ends.
     func outcome(of id: UUID) async -> JobOutcome {
         if let done = outcomes[id] { return done }
-        guard snapshots.contains(where: { $0.id == id }) else { return .cancelled }
+        guard snapshot(jobID: id) != nil else { return .cancelled }
         return await withCheckedContinuation { waiters[id, default: []].append($0) }
     }
 
     func cancel(_ id: UUID) {
-        if let job = queue.first(where: { $0.id == id }) {
-            queue.removeAll { $0.id == id }
+        if let job = pending[id] {
             finish(job, .cancelled)
             pump()
         } else if running?.job.id == id {
@@ -358,17 +415,19 @@ final class RenderQueue {
 
     /// Every job for a frame: it was deleted, or its page closed.
     func cancelAll(frameID: UUID, where matches: (RenderJob) -> Bool = { _ in true }) {
-        for job in queue where job.frameID == frameID && matches(job) { cancel(job.id) }
+        for job in queued(for: frameID) where matches(job) { cancel(job.id) }
         if let r = running, r.job.frameID == frameID, matches(r.job) { cancel(r.job.id) }
     }
 
     /// The job a frame's page should show: the one running, else the first waiting.
     func snapshot(frameID: UUID, where matches: (RenderJob) -> Bool = { _ in true }) -> JobSnapshot? {
-        let mine = snapshots.filter { $0.job.frameID == frameID && matches($0.job) }
+        _ = snapshotRevision
+        let mine = snapshotsForFrame(frameID).filter { matches($0.job) }.sorted { $0.job.submitted < $1.job.submitted }
         return mine.first { if case .running = $0.state { true } else { false } } ?? mine.first
     }
 
-    var isIdle: Bool { running == nil && queue.isEmpty }
+    var libraryPreviewCount: Int { snapshots.lazy.filter { $0.job.kind == .importDevelop && $0.job.tier == .preview }.count }
+    var isIdle: Bool { running == nil && pending.isEmpty }
 
     /// The budget a job would be given this instant, and the reading it was
     /// made from. For a page that shows the scheduler's view of the host
@@ -384,6 +443,9 @@ final class RenderQueue {
     /// `DispatchSource.makeMemoryPressureSource`, `didReceiveMemoryWarning`, or
     /// the watch below.
     func memoryPressure(_ level: Pressure) {
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.pressure(in: self)
+        #endif
         log.notice("memory pressure: \(level == .critical ? "critical" : "warning", privacy: .public)")
         dropAhead()
         onTrimCaches?()
@@ -391,7 +453,7 @@ final class RenderQueue {
         Task { await engine.trim() }
         // Only a full-size job is cancelled to run again smaller; the page's picture is one piece, and a
         // retry would take the same again (see `start`): the caches and the pool above are what it gives.
-        if level == .critical, var r = running, r.reason == nil, r.job.tier == .full {
+        if level == .critical, var r = running, r.reason == nil, (r.job.tier == .full || (r.job.kind == .importDevelop && forced.contains(r.job.id))) {
             // Cancel, trim, re-plan, and run the same job again, smaller.
             r.reason = .pressure
             running = r
@@ -458,6 +520,20 @@ final class RenderQueue {
         pump()
     }
 
+    private func canRecoverMemory(for job: RenderJob) -> Bool {
+        if job.kind.isAsked { return true }
+        // Paste is user-requested work too. Keep its existing low priority: foreground
+        // canvas/cards/export still own recovery whenever any of them are queued.
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        return job.kind == .importDevelop && job.tier == .preview && frontend.scene == .active &&
+            !frontend.cameraLive && !pending.values.contains { $0.kind.priority < job.kind.priority }
+        #else
+        return false
+        #endif
+    }
+
+    func waitReasons(for job: UUID) -> [String] { (waits[job] ?? []).map(\.rawValue) }
+
     // MARK: - the loop
 
     private func pump() {
@@ -472,9 +548,7 @@ final class RenderQueue {
         // and the forced start below are for the jobs someone waits on.
         let inFront = reclaimsForAsked && frontend.scene == .active
         // Priority, then age.
-        let ordered = queue.sorted {
-            $0.kind.priority != $1.kind.priority ? $0.kind.priority < $1.kind.priority : $0.submitted < $1.submitted
-        }
+        let ordered = queue.sorted { precedes($0, $1) }
         var soonest: Double?
         // A strip's card is the last of all: it waits for every other job, running or waiting.
         // Not the library's own develops of other frames, nor thumbnails: those come after the page's cards.
@@ -503,7 +577,18 @@ final class RenderQueue {
             if case .wait(let why) = plan.mode {
                 if waits[job.id]?.last != why { waits[job.id, default: []].append(why) }
                 update(job.id) { $0.state = .waiting(why); $0.mode = plan.mode }
-                if why == .memory, job.kind.isAsked, waitingForMemorySince[job.id] == nil { waitingForMemorySince[job.id] = Date() }
+                if why == .memory, canRecoverMemory(for: job), waitingForMemorySince[job.id] == nil { waitingForMemorySince[job.id] = Date() }
+                if reclaimsForAsked, why == .memory, job.kind == .importDevelop, canRecoverMemory(for: job),
+                   let since = waitingForMemorySince[job.id], Date().timeIntervalSince(since) >= (forceAnywayAfter ?? 5) {
+                    // A smaller successor must not keep this preview waiting for minutes. Give back
+                    // speculative buffers first, then recover one serial render under the watch.
+                    dropAhead()
+                    if reclaimed < 2 { reclaim(for: job); return }
+                    if forcedStoppedAt[job.id].map({ Date().timeIntervalSince($0) > 10 }) ?? true,
+                       let recovered = forcedPlan(job, budget: askedBudget) {
+                        forced.insert(job.id); start(job, recovered, reading); return
+                    }
+                }
                 continue   // a smaller job further down may still fit
             }
             start(job, plan, reading)
@@ -512,8 +597,9 @@ final class RenderQueue {
         // A job someone waits on cannot fit: the app gives back its own memory, one rung at a time,
         // and looks again within a moment (the footprint lags a release by up to ~2 s); with nothing
         // left to give, it starts in its smallest mode under the watch rather than wait.
-        if reclaimsForAsked, let asked = ordered.first(where: { $0.kind.isAsked && waits[$0.id]?.last == .memory }) {
+        if reclaimsForAsked, let asked = ordered.first(where: { canRecoverMemory(for: $0) && waits[$0.id]?.last == .memory }) {
             if reclaimed < 2 {
+                if asked.kind == .importDevelop { dropAhead() }
                 reclaim(for: asked)
                 return
             }
@@ -527,7 +613,7 @@ final class RenderQueue {
             }
             // The Mac's longer bound: everything has been given back and had its time to show, and the host still
             // has no room -- it starts anyway, past what the host has left (`forceAnywayAfter`).
-            if let bound = forceAnywayAfter, let since = waitingForMemorySince[asked.id], Date().timeIntervalSince(since) >= bound,
+            if asked.kind.isAsked, let bound = forceAnywayAfter, let since = waitingForMemorySince[asked.id], Date().timeIntervalSince(since) >= bound,
                forcedStoppedAt[asked.id].map({ Date().timeIntervalSince($0) > 10 }) ?? true,
                let plan = anywayPlan(asked, budget: askedBudget) {
                 log.notice("\(asked.kind.rawValue, privacy: .public) has waited \(Date().timeIntervalSince(since), format: .fixed(precision: 1)) s for memory, past the Mac's \(bound, format: .fixed(precision: 1)) s bound: it starts anyway in \(plan.mode.name, privacy: .public), past the host's headroom, the watch on it")
@@ -590,7 +676,8 @@ final class RenderQueue {
 
     private func start(_ job: RenderJob, _ plan: RenderPlan, _ reading: MemoryReading) {
         idleTrim?.cancel(); idleTrim = nil
-        queue.removeAll { $0.id == job.id }
+        pending[job.id] = nil
+        aheadJobs.remove(job.id) // Its engine slot stays alive until open consumes it.
         trimmedForWait = false
         reclaimed = 0
         waitingForMemorySince[job.id] = nil
@@ -598,6 +685,9 @@ final class RenderQueue {
         update(job.id) { $0.state = .running(RenderProgress(stage: first, fraction: 0)); $0.mode = plan.mode }
         if job.kind == .canvasReprint { lastReprintStart = Date() }
         let started = Date()
+        #if targetEnvironment(macCatalyst)
+        MacPerfProbe.shared?.previewStarted(job, at: started)
+        #endif
         running = Running(job: job, plan: plan, started: started, reading: reading, reason: nil)
         let predictedMB = plan.estimate.peakBytes.megabytes, budgetMB = plan.budget.bytes.megabytes
         log.info("start \(job.kind.rawValue, privacy: .public) \(job.canvas.megapixels, format: .fixed(precision: 1)) MP in \(plan.mode.name, privacy: .public): predicted \(predictedMB, format: .fixed(precision: 0)) MB of \(budgetMB, format: .fixed(precision: 0)) MB, \(plan.estimate.seconds, format: .fixed(precision: 2)) s")
@@ -617,54 +707,56 @@ final class RenderQueue {
             }
             await self.ended(job, plan, started, reading, result)
         }
-        // Full-size jobs only. The page's own picture is never stopped by the watch: a RAW's open dips the
+        // Full-size and recovered library jobs only. The page's own picture is never stopped by the watch: a RAW's open dips the
         // host's headroom for a moment past any line, and a canvas job cancelled there is started again into
         // the same dip — the preview that never landed on the owner's reference device, 2026-10-21, when this watched
         // every job someone waits on. A canvas job is one piece whatever its budget, so cancelling it frees
         // nothing a retry would not take again.
-        if job.tier == .full { watch(asked: job.kind.isAsked && reclaimsForAsked && !frontend.cameraLive && frontend.scene == .active) }
+        if job.tier == .full || (job.kind == .importDevelop && forced.contains(job.id)) {
+            watch(asked: canRecoverMemory(for: job) && reclaimsForAsked && !frontend.cameraLive && frontend.scene == .active)
+        }
         decodeAhead(beside: job, plan)
     }
 
-    /// A decode made ahead goes back now (pressure, the app leaving the front); its job decodes in its turn.
+    /// Pressure/background/foreground interaction cancels only speculative work, never queued intent.
     private func dropAhead() {
-        guard let held = aheadJob else { return }
-        aheadJob = nil
-        engine.dropAhead(held)
+        let ids = aheadJobs; aheadJobs.removeAll()
+        for id in ids { engine.dropAhead(id) }
     }
 
-    /// FilmLab: the job next in line has its frame decoded now, beside `running`'s render (`DevelopEngine.decodeAhead`).
-    /// Measured 2026-11-22 on the M5 Max with X1D II 3FR: the CPU and the GPU took turns — a decode (LibRaw's helper
-    /// and Core Image, 0.3 s at preview size, 1.3-2.5 s at full) and then a render (0.1 s, 0.9 s at full), one job
-    /// after another — so a run of develops or an export of several frames kept each idle half the time.
-    ///
-    /// Only where it is known to be the next to run and to be wanted: the first of the queue, of a kind that decodes a
-    /// file of its own and nothing of the page's (a frame's develop, an export, the zoom's full render, a shot — never
-    /// a canvas job, whose decode the page and its strip share, nor a card, which opens the strip's) and not a piece of
-    /// several pictures. **Within the budget (G1)**: the running job's price and the next one's whole price together
-    /// within what the running one was planned against, on both sides; otherwise it decodes in its turn, as ever.
     private func decodeAhead(beside running: RenderJob, _ plan: RenderPlan) {
-        // One at a time: a job decoded ahead and still queued keeps its decode while others go first (a strip's
-        // cards, the page's develop) — it runs after them, and the decode was paid for within the budget when it began.
-        // It goes only with the job (`finish`).
-        if let held = aheadJob, held != running.id, queue.contains(where: { $0.id == held }) { return }
-        aheadJob = nil
-        // Never beside the page's own picture: nothing takes from the frame being looked at, not even the CPU.
-        guard decodesAhead, !running.kind.isCanvas, frontend.scene == .active, !frontend.cameraLive else { return }
-        let ordered = queue.sorted {
-            $0.kind.priority != $1.kind.priority ? $0.kind.priority < $1.kind.priority : $0.submitted < $1.submitted
+        guard decodesAhead, !running.kind.isCanvas, running.kind != .stockPreview,
+              frontend.scene == .active, !frontend.cameraLive else { dropAhead(); return }
+        let ordered = queue.sorted { precedes($0, $1) }
+        // A memory-blocked preview first drains speculative decodes; do not refill them
+        // while recovery is trying to find room for that same old job.
+        if ordered.contains(where: { job in
+            job.kind == .importDevelop && waits[job.id]?.last == .memory &&
+                waitingForMemorySince[job.id].map { Date().timeIntervalSince($0) >= (forceAnywayAfter ?? 5) } == true
+        }) { dropAhead(); return }
+        guard let first = ordered.first else { dropAhead(); return }
+        // Three future library-preview slots. The engine limits actual foreground + speculative
+        // decodes together to three; exports/full views retain a single speculative slot.
+        let library = first.kind == .importDevelop && first.tier == .preview
+        let limit = library ? 3 : 1
+        let live = budgetNow().budget
+        let appLimit = min(plan.budget.appBytes, live.appBytes)
+        let phoneLimit = min(plan.budget.phoneBytes, live.phoneBytes)
+        var app = plan.estimate.peakBytes, phone = plan.estimate.phoneBytes
+        var selected: [RenderJob] = []
+        for next in ordered.prefix(limit) {
+            guard next.decodesOriginal, next.composition == nil, next.printLayers == 0,
+                  [.importDevelop, .export, .fullView, .shot].contains(next.kind),
+                  !library || (next.kind == .importDevelop && next.tier == .preview) else { break }
+            let price = costModel.estimate(next, mode: .whole)
+            guard app + price.peakBytes <= appLimit, phone + price.phoneBytes <= phoneLimit else { break }
+            app += price.peakBytes; phone += price.phoneBytes; selected.append(next)
         }
-        guard let next = ordered.first, next.decodesOriginal, next.composition == nil, next.printLayers == 0,
-              [.importDevelop, .export, .fullView, .shot].contains(next.kind) else { return }
-        let price = costModel.estimate(next, mode: .whole)
-        let budget = plan.budget
-        guard plan.estimate.peakBytes + price.peakBytes <= budget.appBytes,
-              plan.estimate.phoneBytes + price.phoneBytes <= budget.phoneBytes else {
-            log.info("no decode ahead for \(next.kind.rawValue, privacy: .public): \((plan.estimate.peakBytes + price.peakBytes).megabytes, format: .fixed(precision: 0)) MB with the running job, of \(budget.appBytes.megabytes, format: .fixed(precision: 0)) MB")
-            return
-        }
-        aheadJob = next.id
-        engine.decodeAhead(next)
+        let wanted = Set(selected.map(\.id))
+        for id in aheadJobs.subtracting(wanted) { engine.dropAhead(id) }
+        aheadJobs = wanted
+        // Batch admission can add successors while the current job still holds its consumed slot.
+        engine.decodeAhead(selected)
     }
 
     /// Jobs started past the host's headroom (`forcedPlan`): the watch stops them, and they wait.
@@ -740,6 +832,9 @@ final class RenderQueue {
         watchTask?.cancel(); watchTask = nil
         switch result {
         case .success(let r):
+            #if targetEnvironment(macCatalyst)
+            MacPerfProbe.shared?.renderedPreview(job, started: started, result: r, waitReasons: waitReasons(for: job.id))
+            #endif
             // Learned only from the job that was priced. One that opened or rendered more
             // pixels than its canvas is another job's cost, and says so in its record.
             if !job.isOverAsked(r.size), !(r.measured?.opened.map { job.tier != .full && job.isOverOpened($0) } ?? false) {
@@ -759,7 +854,7 @@ final class RenderQueue {
                     if reason == .pressure { derate[job.id] = (currentDerate(job.id) * 0.6, Date()) }
                     record(job, plan, reading, outcome: reason == .pressure ? "cancelled: pressure, runs again smaller"
                                                                    : "cancelled: gave way, runs again", measured: nil)
-                    queue.append(job)
+                    enqueue(job)
                     update(job.id) { $0.state = .queued; $0.mode = nil }
                 case .superseded:
                     record(job, plan, reading, outcome: "cancelled: superseded", measured: nil)
@@ -855,29 +950,39 @@ final class RenderQueue {
     // MARK: - bookkeeping
 
     private func update(_ id: UUID, _ change: (inout JobSnapshot) -> Void) {
-        guard let i = snapshots.firstIndex(where: { $0.id == id }) else { return }
-        var s = snapshots[i]
+        guard let i = snapshotPosition(id) else { return }
+        var s = snapshotRows[i]
         change(&s)
-        guard s != snapshots[i] else { return }
-        snapshots[i] = s
+        guard let live = snapshotPosition(id), s != snapshotRows[live] else { return }
+        snapshotRows[live] = s
+        snapshotRevision &+= 1
         onUpdate?(s)
     }
 
     private func finish(_ job: RenderJob, _ outcome: JobOutcome) {
-        if job.kind == .stockPreview, case .finished = outcome { lastCardEnded = Date() }
-        if aheadJob == job.id {
-            // Ended before it ran (cancelled, or failed in its plan): its decode made ahead goes.
-            aheadJob = nil
-            engine.dropAhead(job.id)
+        #if targetEnvironment(macCatalyst)
+        switch outcome {
+        case .cancelled: MacPerfProbe.shared?.previewEnded(job, outcome: "cancelled", waitReasons: waitReasons(for: job.id))
+        case .failed: MacPerfProbe.shared?.previewEnded(job, outcome: "failed", waitReasons: waitReasons(for: job.id))
+        case .finished: break
         }
-        if let i = snapshots.firstIndex(where: { $0.id == job.id }) {
-            var s = snapshots.remove(at: i)
+        #endif
+        if job.kind == .stockPreview, case .finished = outcome { lastCardEnded = Date() }
+        if aheadJobs.remove(job.id) != nil { engine.dropAhead(job.id) }
+        pending[job.id] = nil
+        submissionOrder[job.id] = nil
+        frameJobs[job.frameID]?.remove(job.id)
+        if frameJobs[job.frameID]?.isEmpty == true { frameJobs[job.frameID] = nil }
+        var ended: JobSnapshot?
+        if let i = snapshotPosition(job.id) {
+            var s = snapshotRows.remove(at: i)
+            rebuildSnapshotIndexes()
             switch outcome {
             case .finished: s.state = .done
             case .cancelled: s.state = .cancelled
             case .failed(let m): s.state = .failed(m)
             }
-            onUpdate?(s)
+            ended = s
         }
         waits[job.id] = nil
         derate[job.id] = nil
@@ -886,7 +991,12 @@ final class RenderQueue {
         outcomes[job.id] = outcome
         outcomeOrder.append(job.id)
         if outcomeOrder.count > 100 { outcomes[outcomeOrder.removeFirst()] = nil }
-        for c in waiters.removeValue(forKey: job.id) ?? [] { c.resume(returning: outcome) }
+        let continuations = waiters.removeValue(forKey: job.id) ?? []
+        if let ended { snapshotRevision &+= 1; onUpdate?(ended) }
+        for c in continuations { c.resume(returning: outcome) }
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        if snapshots.isEmpty { MacDevelopProxyPrefetch.current?.queueIdle(in: self) }
+        #endif
     }
 
     private func record(_ job: RenderJob, _ plan: RenderPlan, _ reading: MemoryReading, outcome: String,

@@ -70,7 +70,17 @@ final class ThumbnailStore: @unchecked Sendable {
     static let shared = ThumbnailStore()
 
     private let cache = NSCache<NSString, UIImage>()
-    private let queue = DispatchQueue(label: "com.spektralab.thumbnails", qos: .userInitiated, attributes: .concurrent)
+    /// At most four decodes at once (perf5, item 37): an unbounded concurrent queue started a thread per visible tile
+    /// of a 2,053-photo folder — dozens of HEIC/RAW-preview decodes at once, ~300% CPU, beside the scroll.
+    private let workers: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.spektralab.thumbnails"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    /// Requests waiting for a decode already queued or running, by cache key, with how many callers still want it.
+    private var waiting: [NSString: (wanted: Int, continuations: [CheckedContinuation<UIImage?, Never>])] = [:]
     /// The sizes each picture has been made at, so one of them can stand in
     /// while another is decoded (`cachedAny`). The cache may have dropped any
     /// of them; this only says where to look.
@@ -133,11 +143,40 @@ final class ThumbnailStore: @unchecked Sendable {
     }
 
     /// The picture with its long edge at `maxPixel` pixels at most.
+    /// The same request twice shares one decode; a request every caller has given up on (its cell scrolled away,
+    /// the task cancelled) before it started is not decoded at all.
     func image(_ picture: PictureRef, maxPixel: Int) async -> UIImage? {
         if let hit = cached(picture, maxPixel: maxPixel) { return hit }
-        return await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: self.load(picture, maxPixel: maxPixel)) }
+        let key = Self.key(picture, maxPixel)
+        let gaveUp = Cancelled()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+                lock.lock()
+                if var entry = waiting[key] {
+                    entry.wanted += 1; entry.continuations.append(continuation); waiting[key] = entry
+                    lock.unlock(); return
+                }
+                waiting[key] = (1, [continuation])
+                lock.unlock()
+                workers.addOperation { [self] in
+                    lock.lock(); let wanted = waiting[key]?.wanted ?? 0; lock.unlock()
+                    let made = wanted > 0 ? load(picture, maxPixel: maxPixel) : nil
+                    lock.lock(); let entry = waiting.removeValue(forKey: key); lock.unlock()
+                    entry?.continuations.forEach { $0.resume(returning: made) }
+                }
+            }
+        } onCancel: {
+            guard gaveUp.mark() else { return }
+            lock.lock()
+            if var entry = waiting[key] { entry.wanted = max(0, entry.wanted - 1); waiting[key] = entry }
+            lock.unlock()
         }
+    }
+
+    /// Marks one caller's cancellation once.
+    private final class Cancelled: @unchecked Sendable {
+        private let lock = NSLock(); private var done = false
+        func mark() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
     }
 
     /// The same, on the calling thread. The snapshot harness uses it, so a page

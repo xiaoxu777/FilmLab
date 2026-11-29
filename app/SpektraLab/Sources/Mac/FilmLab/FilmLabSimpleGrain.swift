@@ -1,4 +1,4 @@
-//  FilmLabSimpleGrain.swift — 颗粒, one slider in 普通版's 冲洗 column: a row of its own, pinned at the column's foot
+//  FilmLabSimpleGrain.swift — 颗粒, one slider in both editions' 冲洗 column: a row of its own, pinned at the column's foot
 //  (`PadDevelopPage.columnPanel`), on show whatever Decode's fold and the column's scroll (the owner, 2026-11-25).
 //
 //  The owner, 2026-11-25: "普通版也应该具备添加胶片颗粒的能力，这个功能很重要。" The slider is the very value 专业版's

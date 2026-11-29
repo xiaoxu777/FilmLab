@@ -63,7 +63,7 @@ final class MacVariantActions {
     /// The cells the Image menu and F2 / F3 act on: in 冲洗/编辑 the open frame's cell, or the chosen cells where the
     /// person has chosen others beside it; in 图库 the chosen cells.
     static func menuCells(_ model: AppServices) -> [MacImage] {
-        let rows = MacLibraryUI.store(model).images
+        let rows = model.macLibrary.actionRows
         let selection = MacLibraryBrowser.shared.selection
         let chosen = rows.filter { selection.contains($0.id) }
         if MacShellPath.develop(model.router.path) != nil, let open = MacShellBar.shared.develop?.frameID {
@@ -98,7 +98,7 @@ final class MacVariantActions {
         let store = model.macLibrary
         let library = model.library
         if cells.contains(where: { c in
-            c.kind == .pair || c.develop.flatMap { library.frame($0.frameID)?.isComposite } == true
+            c.kind == .pair || c.develop.map { library.isCompositeFrame($0.frameID) } == true
         }) {
             return L("Pairs and double exposures do not have variants yet.")
         }
@@ -269,13 +269,22 @@ final class MacVariantActions {
 /// Variant where the image has more than one (PRD-G §3). Refused, they are greyed and the reason is said under them.
 struct MacVariantItems: View {
     let chosen: [MacImage]
+    struct Availability {
+        var make: String?, offerDelete: Bool, delete: String?
+        @MainActor static func read(_ chosen: [MacImage], model: AppServices) -> Self {
+            let offer = chosen.contains { $0.variantCount > 1 }
+            return Self(make: MacVariantActions.refusal(.new, chosen, model: model), offerDelete: offer,
+                        delete: offer ? MacVariantActions.refusal(.delete, chosen, model: model) : nil)
+        }
+    }
+    /// Grid context menus share these selection-wide decisions instead of scanning in every cell.
+    var availability: Availability? = nil
     @Environment(AppServices.self) private var model
 
     var body: some View {
         let acts = MacVariantActions.shared
-        let make = MacVariantActions.refusal(.new, chosen, model: model)
-        let offerDelete = chosen.contains { $0.variantCount > 1 }
-        let delete = offerDelete ? MacVariantActions.refusal(.delete, chosen, model: model) : nil
+        let ready = availability ?? Availability.read(chosen, model: model)
+        let make = ready.make, offerDelete = ready.offerDelete, delete = ready.delete
         Button { acts.perform(.new, chosen, model: model) } label: {
             Label(MacVariantActions.Act.new.title, systemImage: MacVariantActions.Act.new.symbol)
         }

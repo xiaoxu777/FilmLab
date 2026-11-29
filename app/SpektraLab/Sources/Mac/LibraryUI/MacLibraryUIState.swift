@@ -416,7 +416,8 @@ final class MacLibraryBrowser {
     var search = ""
 
     // Selection: the chosen rows, the one the keys move from (focus), the run's anchor.
-    var selection: Set<MacImage.ID> = [] { didSet { if selection != oldValue { order.follow(selection) } } }
+    var selection: Set<MacImage.ID> = [] { didSet { if selection != oldValue { order.follow(selection); selectionRevision &+= 1 } } }
+    private(set) var selectionRevision = 0
     /// The order the chosen rows were picked in (`PickOrder`; LAYERS-SPEC gap G1): what 合成 lays its pictures by.
     @ObservationIgnored private var order = PickOrder<MacImage.ID>()
     /// The chosen of `rows` in the order they were picked: the first is a double's bottom, a pair's left (R6).
@@ -474,6 +475,36 @@ final class MacLibraryBrowser {
     }
 
     func selectAll(_ rows: [MacImage]) { selection = Set(rows.map(\.id)) }
+
+    @ObservationIgnored private var selectingAll: Task<Bool, Never>?
+    @ObservationIgnored private var allSelectionSucceeded = true
+    var allSelectionPending: Bool { selectingAll != nil }
+    /// A menu's All is the collection, not the first helper page. Paste waits for this same task.
+    func selectAll(_ rows: [MacImage], store: any MacLibraryData, library: FrameCatalog) {
+        selectingAll?.cancel()
+        allSelectionSucceeded = false
+        selectAll(rows)
+        let source = store.selectedSourceID, collection = store.selectedCollectionID, query = store.query
+        let filters = FilmLabRollFilterState.shared
+        let filter = filters.current, label = filters.label, hides = filters.hideRejected
+        let initial = selection
+        selectingAll = Task { [weak self] in
+            await store.loadAll()
+            guard let self, !Task.isCancelled else { return false }
+            defer { self.selectingAll = nil }
+            guard store.selectedSourceID == source, store.selectedCollectionID == collection, store.query == query,
+                  filters.current == filter, filters.label == label, filters.hideRejected == hides,
+                  self.selection == initial else { return false }
+            guard MacLibraryActions.shared.requireCompleteSelection(store) else { return false }
+            self.selectAll(FilmLabRollFilterState.shared.apply(store.images, library: library))
+            self.allSelectionSucceeded = true
+            return true
+        }
+    }
+    func selectionLanded() async -> Bool {
+        if let selectingAll { return await selectingAll.value }
+        return allSelectionSucceeded
+    }
 
     func selectNone() { selection = []; anchor = nil }
 

@@ -15,10 +15,12 @@ enum RawExposure {
         var sourcePixels: Double
         /// The black repair's pedestal as `how` names it (`RawBlack`): "" for every file it does not repair.
         var black = ""
+        /// Diagnostic only: the helper's actual sampling mode, never part of the exposure recipe.
+        var sampling = ""
         /// A LibRaw decode's camera calibration (`LibRawDecode`), which its neutral pick inverts; nil for Core Image's.
         var calibration: LibRawDecode.Calibration? = nil
         var how: String {
-            "RAW \(facts.decoderVersion) [\(facts.treatment.rawValue); baseline=\(facts.baselineExposureEV); shadow=\(facts.appliedShadowBias)\(black)]"
+            "RAW \(facts.decoderVersion) \(sampling) [\(facts.treatment.rawValue); baseline=\(facts.baselineExposureEV); shadow=\(facts.appliedShadowBias)\(black)]"
         }
     }
 

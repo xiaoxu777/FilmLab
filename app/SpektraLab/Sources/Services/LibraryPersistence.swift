@@ -208,6 +208,22 @@ final class LibraryPersistence {
     /// The watermarks' own record (`WatermarkShelf.url`, PRD-8): every frame's marks, which `library.json` never holds.
     let watermarksURL: URL
     private var pending: Task<Void, Never>?
+    private var latest: SaveInput?
+    private var retiredPreviews: [URL: URL] = [:]
+    private var lastWrite = Date()
+    private var writeEpoch = UUID()
+    private let writer = DispatchQueue(label: "com.filmlab.library.write", qos: .utility)
+    /// Value snapshots only cross to the writer; mapping/encoding never reads the live catalog.
+    private struct SaveInput: Sendable {
+        var frames: [LibraryFrame]
+        var retiredPreviews: [URL: URL]
+        var folders: [LinkedFolder]
+        var selectedID: UUID?
+        var unreadDoubles: [ShelfJSON], unreadVariants: [ShelfJSON]
+        var unreadLayers: [UUID: ShelfJSON], unreadWatermarks: [UUID: ShelfJSON]
+        var doublesUnreadable: Bool, variantsUnreadable: Bool, layersUnreadable: Bool, watermarksUnreadable: Bool
+        var url: URL, doublesURL: URL, variantsURL: URL, layersURL: URL, watermarksURL: URL
+    }
     /// The items of `doubles.json` this build did not read (a later build's), written back as they were
     /// (`LibraryShelf.read`); and whether the file was there and did not read at all, so that it is not
     /// written over (`LibraryShelf.writes`). Both as `load` found them, for the rest of the launch.
@@ -309,40 +325,98 @@ final class LibraryPersistence {
         return try decoder.decode(StoredLibrary.self, from: data)
     }
 
-    /// Writes what is given, a second after the last call. A folder with no
-    /// bookmark (the demo's) is not a folder of this host's and is left out.
-    ///
-    /// The frames are mapped to their stored form when the second is up, not at each call (2026-11-11): a slider
-    /// dragged on a develop page changes the frame at every write, and mapping every frame of the library each
-    /// time was main-thread work for a file written once a second later — 4 % of the main thread in a sampled
-    /// Brightness drag on a library of two frames, growing with the library.
+    /// Copy-on-write inputs are cheap on MainActor. One writer takes the newest snapshot at most
+    /// every four seconds during a burst, including a trailing write; continuous previews cannot starve it.
     func save(_ frames: [LibraryFrame], folders: [LinkedFolder] = [], selectedID: UUID?) {
-        let url = self.url, doublesURL = self.doublesURL, variantsURL = self.variantsURL, layersURL = self.layersURL,
-            watermarksURL = self.watermarksURL
-        pending?.cancel()
-        // Unsaved for that second: a quit then writes it first (`AppServices.settleForQuit`, on entering the
-        // background, which a Catalyst quit passes through: `flush`, `saveNow`).
+        latest = input(frames, folders: folders, selectedID: selectedID)
+        scheduleSave()
+    }
+
+    private func input(_ frames: [LibraryFrame], folders: [LinkedFolder], selectedID: UUID?) -> SaveInput {
+        SaveInput(frames: frames, retiredPreviews: retiredPreviews, folders: folders, selectedID: selectedID,
+                  unreadDoubles: unreadDoubles, unreadVariants: unreadVariants,
+                  unreadLayers: unreadLayers, unreadWatermarks: unreadWatermarks,
+                  doublesUnreadable: doublesUnreadable, variantsUnreadable: variantsUnreadable,
+                  layersUnreadable: layersUnreadable, watermarksUnreadable: watermarksUnreadable,
+                  url: url, doublesURL: doublesURL, variantsURL: variantsURL, layersURL: layersURL, watermarksURL: watermarksURL)
+    }
+
+    private func scheduleSave() {
+        guard pending == nil, latest != nil else { return }
+        let epoch = writeEpoch
         pending = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let self else { return }
-            let stored = self.stored(frames, folders: folders, selectedID: selectedID)
-            await Task.detached(priority: .utility) {
-                Self.write(stored, to: url, doublesTo: doublesURL, variantsTo: variantsURL, layersTo: layersURL,
-                           watermarksTo: watermarksURL)
-            }.value
+            guard let self else { return }
+            let delay = max(0, 4 - Date().timeIntervalSince(self.lastWrite))
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled, epoch == self.writeEpoch, let snapshot = self.latest else { return }
+            self.latest = nil; self.lastWrite = Date()
+            let result = await self.writeAsync(snapshot)
+            self.acknowledge(result)
+            guard epoch == self.writeEpoch else { return }
+            if case .failure = result, self.latest == nil { self.latest = snapshot }
+            self.pending = nil
+            self.scheduleSave()
         }
     }
 
-    /// Writes what is given now, before returning: for a change whose files
-    /// are about to go — frames removed — so that the library on disk never
-    /// names a file that is no longer there. Written a second later, an app
-    /// ended in that second came back with the removed frames and none of
-    /// their pictures.
+    /// A completed paste waits for disk, without holding MainActor. Older writes stay ahead of it.
+    func checkpoint(_ frames: [LibraryFrame], folders: [LinkedFolder], selectedID: UUID?) async throws {
+        writeEpoch = UUID(); pending?.cancel(); pending = nil; latest = nil
+        let epoch = writeEpoch
+        let snapshot = input(frames, folders: folders, selectedID: selectedID)
+        lastWrite = Date()
+        let result = await writeAsync(snapshot)
+        acknowledge(result)
+        if case .failure = result, epoch == writeEpoch, latest == nil { latest = snapshot; scheduleSave() }
+        _ = try result.get()
+    }
+
+    func retirePreview(_ old: URL, replacedBy replacement: URL) {
+        guard old != replacement else { return }
+        retiredPreviews[old] = replacement
+    }
+
+    private func writeAsync(_ snapshot: SaveInput) async -> Result<[URL: URL], Error> {
+        await withCheckedContinuation { done in
+            writer.async { done.resume(returning: Result { try Self.write(snapshot) }) }
+        }
+    }
+
+    private func acknowledge(_ result: Result<[URL: URL], Error>) {
+        switch result {
+        case .success(let retired):
+            for (old, replacement) in retired where retiredPreviews[old] == replacement { retiredPreviews[old] = nil }
+        case .failure(let error): Log.error(.library, "library save failed", ["why": String(describing: error)])
+        }
+    }
+
+    /// Quit/background/removal still wait for a flush, behind older writes on the same serial writer.
     func saveNow(_ frames: [LibraryFrame], folders: [LinkedFolder] = [], selectedID: UUID?) {
-        pending?.cancel()
-        pending = nil
-        Self.write(stored(frames, folders: folders, selectedID: selectedID), to: url, doublesTo: doublesURL, variantsTo: variantsURL,
-                   layersTo: layersURL, watermarksTo: watermarksURL)
+        writeEpoch = UUID(); pending?.cancel(); pending = nil; latest = nil
+        let snapshot = input(frames, folders: folders, selectedID: selectedID)
+        let result = writer.sync { Result { try Self.write(snapshot) } }
+        acknowledge(result); lastWrite = Date()
+    }
+
+    nonisolated private static func write(_ snapshot: SaveInput) throws -> [URL: URL] {
+        try autoreleasepool {
+            try write(stored(snapshot), to: snapshot.url, doublesTo: snapshot.doublesURL, variantsTo: snapshot.variantsURL,
+                      layersTo: snapshot.layersURL, watermarksTo: snapshot.watermarksURL)
+            // Only this successfully written snapshot authorizes cleanup. A rapid A -> B -> C
+            // replacement retires A too, but a file still named by any frame is never removed.
+            let referenced = Set(snapshot.frames.flatMap { [$0.picture.fileURL, $0.originalPicture?.fileURL, $0.developed?.picture.fileURL].compactMap { $0 } })
+            var retired: [URL: URL] = [:]
+            for (old, replacement) in snapshot.retiredPreviews where !referenced.contains(old) {
+                var next = replacement, seen: Set<URL> = [old]
+                while !referenced.contains(next), seen.insert(next).inserted, let following = snapshot.retiredPreviews[next] { next = following }
+                guard referenced.contains(next) else { continue }
+                do {
+                    if FileManager.default.fileExists(atPath: old.path) { try FileManager.default.removeItem(at: old) }
+                    retired[old] = replacement
+                } catch { /* Keep the retirement for the next successful save. */ }
+            }
+            return retired
+        }
     }
 
     /// What is written, split by file (`LibraryShelf.split`): the photographs, pairs and every image's primary variant
@@ -351,21 +425,22 @@ final class LibraryPersistence {
     ///
     /// The mask layers are taken out of every edit first — a variant's and a double's too — and kept in their own
     /// record (`LayerShelf`): none of the three files ever carries them, so no older build's coder can drop them.
-    private func stored(_ frames: [LibraryFrame], folders: [LinkedFolder], selectedID: UUID?) -> StoredFiles {
-        let (layerless, record, madeLayers) = LayerShelf.split(frames.filter { !$0.isDemo }.map(StoredFrame.init), unread: unreadLayers,
+    nonisolated private static func stored(_ input: SaveInput) -> StoredFiles {
+        let frames = input.frames, folders = input.folders, selectedID = input.selectedID
+        let (layerless, record, madeLayers) = LayerShelf.split(frames.filter { !$0.isDemo }.map(StoredFrame.init), unread: input.unreadLayers,
                                                                id: \.id, edit: \.edit)
         // The watermarks too (`WatermarkShelf`): none of the three files carries them.
-        let (bare, marks, madeMarks) = WatermarkShelf.split(layerless, unread: unreadWatermarks, id: \.id, edit: \.edit)
+        let (bare, marks, madeMarks) = WatermarkShelf.split(layerless, unread: input.unreadWatermarks, id: \.id, edit: \.edit)
         let (rest, doubles) = LibraryShelf.split(bare, isDouble: { $0.double != nil })
         let (kept, variants) = LibraryShelf.split(rest, isDouble: { $0.variant != nil })
         return StoredFiles(library: StoredLibrary(frames: kept, selectedID: selectedID,
                                                   folders: folders.filter { $0.bookmark != nil }.map(StoredFolder.init)),
-                           doubles: .init(items: doubles.map { ShelfItem.read($0) } + unreadDoubles.map { .unread($0) },
-                                          made: doubles.count, unreadable: doublesUnreadable),
-                           variants: .init(items: variants.map { ShelfItem.read($0) } + unreadVariants.map { .unread($0) },
-                                           made: variants.count, unreadable: variantsUnreadable),
-                           layers: record, madeLayers: madeLayers, layersUnreadable: layersUnreadable,
-                           watermarks: marks, madeWatermarks: madeMarks, watermarksUnreadable: watermarksUnreadable)
+                           doubles: .init(items: doubles.map { ShelfItem.read($0) } + input.unreadDoubles.map { .unread($0) },
+                                          made: doubles.count, unreadable: input.doublesUnreadable),
+                           variants: .init(items: variants.map { ShelfItem.read($0) } + input.unreadVariants.map { .unread($0) },
+                                           made: variants.count, unreadable: input.variantsUnreadable),
+                           layers: record, madeLayers: madeLayers, layersUnreadable: input.layersUnreadable,
+                           watermarks: marks, madeWatermarks: madeMarks, watermarksUnreadable: input.watermarksUnreadable)
     }
 
     /// One shelf file's contents, and what decides whether it is written (`LibraryShelf.writes`).
@@ -393,36 +468,36 @@ final class LibraryPersistence {
     /// the two leaves). A library with no double exposure and no `doubles.json` makes none: the library on
     /// disk of someone who never made one is the one file it was.
     nonisolated private static func write(_ stored: StoredFiles, to url: URL, doublesTo doublesURL: URL, variantsTo variantsURL: URL,
-                                          layersTo layersURL: URL, watermarksTo watermarksURL: URL) {
+                                          layersTo layersURL: URL, watermarksTo watermarksURL: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         // The layers' record first (`LayerShelf`): an app ended before `library.json` leaves layers a step ahead of
         // their edit, never an edit whose layers are gone.
         if LayerShelf.writes(entries: stored.layers.frames.count, made: stored.madeLayers,
-                             fileExists: FileManager.default.fileExists(atPath: layersURL.path), unreadable: stored.layersUnreadable),
-           let data = LayerShelf.encode(stored.layers) {
-            try? data.write(to: layersURL, options: .atomic)
+                             fileExists: FileManager.default.fileExists(atPath: layersURL.path), unreadable: stored.layersUnreadable) {
+            guard let data = LayerShelf.encode(stored.layers) else { throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: layersURL, options: .atomic)
         }
         // The watermarks' record beside it, by the same rule (`WatermarkShelf`).
         if WatermarkShelf.writes(entries: stored.watermarks.frames.count, made: stored.madeWatermarks,
                                  fileExists: FileManager.default.fileExists(atPath: watermarksURL.path),
-                                 unreadable: stored.watermarksUnreadable),
-           let data = WatermarkShelf.encode(stored.watermarks) {
-            try? data.write(to: watermarksURL, options: .atomic)
+                                 unreadable: stored.watermarksUnreadable) {
+            guard let data = WatermarkShelf.encode(stored.watermarks) else { throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: watermarksURL, options: .atomic)
         }
         // The shelves next, then `library.json`: an app ended between them leaves a shelf one change newer, never a
         // variant's frame on no file at all (it would be read from neither).
         for (shelf, file) in [(stored.doubles, doublesURL), (stored.variants, variantsURL)] {
             if LibraryShelf.writes(doubles: shelf.made, unread: shelf.items.count - shelf.made,
-                                   fileExists: FileManager.default.fileExists(atPath: file.path), unreadable: shelf.unreadable),
-               let data = try? encoder.encode(StoredDoubles(frames: shelf.items)) {
-                try? data.write(to: file, options: .atomic)
+                                   fileExists: FileManager.default.fileExists(atPath: file.path), unreadable: shelf.unreadable) {
+                let data = try encoder.encode(StoredDoubles(frames: shelf.items))
+                try data.write(to: file, options: .atomic)
             }
         }
-        guard let data = try? encoder.encode(stored.library) else { return }
-        try? data.write(to: url, options: .atomic)
+        let data = try encoder.encode(stored.library)
+        try data.write(to: url, options: .atomic)
     }
 
     // A kept folder is asked for again through its bookmark by `FolderReach.check` (2026-10-21; it was

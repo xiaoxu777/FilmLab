@@ -40,6 +40,13 @@ final class FilmLabImport {
         var total = 0
         var finished = false
         var problem: String?
+        var began = Date()
+        var estimateState = FilmLabRateEstimate()
+        mutating func sample() {
+            let count = copied + skipped
+            estimateState.sample(remaining: max(0, total - count), completed: count, elapsed: Date().timeIntervalSince(began))
+        }
+        var estimate: String { FilmLabRemainingTime.words(seconds: estimateState.seconds) }
         var fraction: Double { total == 0 ? 0 : Double(copied + skipped) / Double(total) }
     }
 
@@ -156,6 +163,7 @@ final class FilmLabImport {
                     run?.finished = true
                     return
                 }
+                run?.sample()
             }
             let stopped = Task.isCancelled
             run?.finished = true
@@ -334,11 +342,14 @@ struct StorageChoice: View {
 /// The import's card over the window: what is being copied, how far, and Stop; then "you can take the card out".
 struct ImportProgressCard: View {
     let run: FilmLabImport.Run
+    var dimBackground = true
+    var cardWidth = MacMetric.pt(400)
     private var imports: FilmLabImport { .shared }
+    @Environment(\.accessibilityReduceMotion) private var reduce
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.35).ignoresSafeArea()
+            if dimBackground { Color.black.opacity(0.35).ignoresSafeArea() }
             VStack(alignment: .leading, spacing: MacMetric.pt(12)) {
                 HStack(spacing: MacMetric.pt(10)) {
                     Image(systemName: run.finished ? (run.problem == nil ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -349,6 +360,8 @@ struct ImportProgressCard: View {
                 }
                 if !run.finished {
                     ProgressView(value: run.fraction).tint(Theme.accent)
+                        .animation(reduce ? nil : .easeOut(duration: 0.25), value: run.fraction)
+                    Text(run.estimate).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
                     Text(L("\(run.copied + run.skipped) of \(run.total)")).font(MacMetric.font(12)).foregroundStyle(Theme.dim)
                         .monospacedDigit()
                 }
@@ -364,10 +377,11 @@ struct ImportProgressCard: View {
                 }
             }
             .padding(MacMetric.pt(22))
-            .frame(width: MacMetric.pt(400))
+            .frame(width: cardWidth)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.panel))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.wall, lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 24, y: 8)
+            .modifier(FilmLabProgressCardMotion())
         }
         .accessibilityIdentifier("filmlab.import.progress")
     }

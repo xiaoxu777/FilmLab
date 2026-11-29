@@ -13,6 +13,30 @@ import Foundation
 import Observation
 import UIKit
 
+/// A tile observes its own frame, never the array that carries every other tile's progress.
+@MainActor @Observable
+final class CatalogFrameCell {
+    var value: LibraryFrame?
+    var hasDeveloped: Bool
+    var exists: Bool
+    var composite: Bool
+    var presentation: LibraryFrame?
+    var isBusy: Bool
+    var isFavourite: Bool
+    init(_ value: LibraryFrame?) {
+        self.value = value; hasDeveloped = value?.developed != nil
+        exists = value != nil; composite = value?.isComposite == true
+        presentation = Self.presented(value)
+        isBusy = value?.develop.isBusy == true; isFavourite = value?.isFavourite == true
+    }
+    // Pixel/crop/badge consumers need busy/not-busy, never a render's changing fraction or wait reason.
+    static func presented(_ value: LibraryFrame?) -> LibraryFrame? {
+        guard var frame = value else { return nil }
+        if frame.develop.isBusy { frame.develop = .queued }
+        return frame
+    }
+}
+
 @MainActor
 @Observable
 final class FrameCatalog {
@@ -28,6 +52,12 @@ final class FrameCatalog {
     }
 
     private(set) var frames: [LibraryFrame]
+    private(set) var columnRevision = 0
+    private(set) var structureRevision = 0
+    private(set) var developingCount = 0
+    @ObservationIgnored private var cells: [UUID: CatalogFrameCell] = [:]
+    @ObservationIgnored private var busy: Set<UUID> = []
+    @ObservationIgnored private var listeners: [UUID: @MainActor (UUID, LibraryFrame?, LibraryFrame?) -> Void] = [:]
     /// The frame shown large at the top of the library.
     var selectedID: LibraryFrame.ID?
     var filter: Filter = .all
@@ -60,26 +90,93 @@ final class FrameCatalog {
         storage = seed.storage
         importBanner = seed.importBanner
         now = seed.now
+        rebuildIndex()
     }
 
     // MARK: reading
 
     func frame(_ id: LibraryFrame.ID?) -> LibraryFrame? {
-        guard let id, let i = position(of: id) else { return nil }
-        return frames[i]
+        guard let id else { return nil }
+        if let cell = cells[id] { return cell.value }
+        let cell = CatalogFrameCell(nil); cells[id] = cell
+        return cell.value
     }
 
-    /// Where each frame was last found in `frames`. Checked on every read (the frame at that place must
-    /// be the one asked), and made again on a miss, so it is never wrong and never slower than the walk it
-    /// replaces (2026-11-05: the Mac's grid looks every row's frame up on each render, and every develop's
-    /// state change renders it; 500 queued previews made each render ~500 × 1,000 comparisons, and the
-    /// window lagged ~0.6 s).
+    func presentationFrame(_ id: UUID) -> LibraryFrame? {
+        if let cell = cells[id] { return cell.presentation }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.presentation
+    }
+    func isBusyFrame(_ id: UUID) -> Bool {
+        if let cell = cells[id] { return cell.isBusy }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.isBusy
+    }
+    func isFavouriteFrame(_ id: UUID) -> Bool {
+        if let cell = cells[id] { return cell.isFavourite }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.isFavourite
+    }
+
+    func hasDeveloped(_ id: UUID) -> Bool {
+        if let cell = cells[id] { return cell.hasDeveloped }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.hasDeveloped
+    }
+
+    /// Toolbar/menu availability observes only these flags, never pixels or fractional progress.
+    func containsFrame(_ id: UUID) -> Bool {
+        if let cell = cells[id] { return cell.exists }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.exists
+    }
+    func isCompositeFrame(_ id: UUID) -> Bool {
+        if let cell = cells[id] { return cell.composite }
+        let cell = CatalogFrameCell(nil); cells[id] = cell; return cell.composite
+    }
+
+    @discardableResult
+    func observeFrames(_ body: @escaping @MainActor (UUID, LibraryFrame?, LibraryFrame?) -> Void) -> UUID {
+        let token = UUID(); listeners[token] = body; return token
+    }
+    func removeFrameObserver(_ token: UUID) { listeners[token] = nil }
+
+    private func publish(_ before: LibraryFrame?, _ after: LibraryFrame?) {
+        guard before != after, let id = after?.id ?? before?.id else { return }
+        if let cell = cells[id] {
+            cell.value = after
+            let presentation = CatalogFrameCell.presented(after)
+            if cell.presentation != presentation { cell.presentation = presentation }
+            let isBusy = after?.develop.isBusy == true, favourite = after?.isFavourite == true
+            if cell.isBusy != isBusy { cell.isBusy = isBusy }
+            if cell.isFavourite != favourite { cell.isFavourite = favourite }
+            let developed = after?.developed != nil
+            if cell.hasDeveloped != developed { cell.hasDeveloped = developed }
+            if cell.exists != (after != nil) { cell.exists = after != nil }
+            let composite = after?.isComposite == true
+            if cell.composite != composite { cell.composite = composite }
+        } else { cells[id] = CatalogFrameCell(after) }
+        if after?.develop.isBusy == true { busy.insert(id) } else { busy.remove(id) }
+        if developingCount != busy.count { developingCount = busy.count }
+        // Fractional progress is a tile's news; it does not change any develop-column value.
+        if before?.id != after?.id || before?.edit.params.filmStock != after?.edit.params.filmStock ||
+            before?.develop.isBusy != after?.develop.isBusy || before?.developed?.stamp != after?.developed?.stamp ||
+            before?.isFavourite != after?.isFavourite { columnRevision &+= 1 }
+        if before?.id != after?.id || before?.picture.fileURL != after?.picture.fileURL || before?.variant != after?.variant {
+            structureRevision &+= 1
+        }
+        for body in Array(listeners.values) { body(id, before, after) }
+    }
+
+    private func rebuildIndex() {
+        positions = Dictionary(frames.indices.map { (frames[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
+        for id in Array(cells.keys) where positions[id] == nil { publish(cells[id]?.value, nil) }
+        for f in frames { publish(cells[f.id]?.value, f) }
+    }
+
+    /// Maintained on structural changes. Reads and progress mutations never rebuild the whole index.
     @ObservationIgnored private var positions: [LibraryFrame.ID: Int] = [:]
 
     private func position(of id: LibraryFrame.ID) -> Int? {
-        if let i = positions[id], i < frames.count, frames[i].id == id { return i }
+        if let i = positions[id], frames.indices.contains(i), frames[i].id == id { return i }
+        let found = frames.firstIndex { $0.id == id }
         positions = Dictionary(frames.indices.map { (frames[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
-        return positions[id]
+        return found
     }
 
     var selected: LibraryFrame? { frame(selectedID) ?? frames.first }
@@ -87,8 +184,6 @@ final class FrameCatalog {
     var isEmpty: Bool { frames.isEmpty }
 
     /// Frames in the one queue: the `Developing n` chip.
-    var developingCount: Int { frames.filter(\.develop.isBusy).count }
-
     var visible: [LibraryFrame] {
         switch filter {
         case .all: frames
@@ -117,6 +212,7 @@ final class FrameCatalog {
         self.persistence = persistence
         if let stored = persistence.load() {
             frames = stored.frames.map(\.frame)
+            rebuildIndex()
             selectedID = stored.selectedID ?? frames.last?.id
             // A library kept by a build from before 2026-10-09 may hold a
             // slide film still set to print on a paper: it is scanned from
@@ -126,7 +222,7 @@ final class FrameCatalog {
             var held = false
             for i in frames.indices {
                 let edit = frames[i].edit.heldToItsFilm()
-                if edit != frames[i].edit { frames[i].edit = edit; held = true }
+                if edit != frames[i].edit { let before = frames[i]; frames[i].edit = edit; publish(before, frames[i]); held = true }
             }
             // The folders linked before, each asked for again through its
             // bookmark: connected when it answers, and its frames away when
@@ -175,6 +271,17 @@ final class FrameCatalog {
     /// disk never names a file that is gone.
     func flush() {
         persistence?.saveNow(frames, folders: linkedFolders, selectedID: selectedID)
+    }
+
+    func checkpoint() async throws {
+        try await persistence?.checkpoint(frames, folders: linkedFolders, selectedID: selectedID)
+    }
+
+    /// File cleanup follows the writer's acknowledgement, never the in-memory preview swap.
+    func retirePreview(_ old: DevelopedPicture, replacedBy replacement: DevelopedPicture) {
+        guard let persistence, let url = old.picture.fileURL, let next = replacement.picture.fileURL else { return }
+        persistence.retirePreview(url, replacedBy: next)
+        changed()
     }
 
     /// A folder just linked, with its bookmark, joins the list — and the disk.
@@ -352,13 +459,15 @@ final class FrameCatalog {
     func apply(_ findings: [FolderReach.Finding], to folderID: LinkedFolder.ID) -> Bool {
         var write = false
         for finding in findings {
-            guard let i = frames.firstIndex(where: { $0.id == finding.id }) else { continue }
+            guard let i = position(of: finding.id) else { continue }
+            let before = frames[i]
             switch frames[i].original {
             case .available, .offline, .missing: break
             case .inCloud: continue
             }
             if frames[i].original != finding.original { frames[i].original = finding.original; write = true }
             if let moved = finding.moved, !frames[i].isDemo { frames[i].picture = .file(moved); write = true }
+            publish(before, frames[i])
         }
         if let j = linkedFolders.firstIndex(where: { $0.id == folderID }) {
             let cloud = findings.filter(\.cloudOnly).count
@@ -376,7 +485,9 @@ final class FrameCatalog {
         guard old.volume != volume || old.path != path else { return }
         for j in frames.indices where old.holds(frames[j].source) {
             guard case .linkedFolder(_, let p) = frames[j].source else { continue }
+            let before = frames[j]
             frames[j].source = .linkedFolder(disk: volume, path: path + p.dropFirst(old.path.count))
+            publish(before, frames[j])
         }
         linkedFolders[i].volume = volume
         linkedFolders[i].path = path
@@ -407,7 +518,7 @@ final class FrameCatalog {
                 let volume = parts.count > 2 && parts[1] == "Volumes" ? "/Volumes/" + parts[2] : "/"
                 state = fm.fileExists(atPath: volume) ? .missing : .offline(disk: disk)
             }
-            if frames[i].original != state { frames[i].original = state; moved = true }
+            if frames[i].original != state { let before = frames[i]; frames[i].original = state; publish(before, frames[i]); moved = true }
         }
         return moved
     }
@@ -424,12 +535,26 @@ final class FrameCatalog {
         }
     }
 
+    @ObservationIgnored private var storageScan: Task<Void, Never>?
+    @ObservationIgnored private var storageDirty = false
+    @ObservationIgnored private var lastStorageScan = Date.distantPast
+
     func measureStorage() {
         guard persistence != nil else { return }
-        let previous = storage
-        Task.detached(priority: .utility) { [weak self] in
-            let report = LibraryPersistence.storageReport(previous: previous)
-            await self?.measured(report)
+        storageDirty = true
+        guard storageScan == nil else { return }
+        // One scan in flight, at most one start per five seconds, with a trailing scan for new writes.
+        storageScan = Task { [weak self] in
+            while let self, self.storageDirty {
+                let delay = max(0, 5 - Date().timeIntervalSince(self.lastStorageScan))
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard !Task.isCancelled else { break }
+                self.storageDirty = false; self.lastStorageScan = Date()
+                let previous = self.storage
+                let report = await Task.detached(priority: .utility) { LibraryPersistence.storageReport(previous: previous) }.value
+                self.measured(report)
+            }
+            self?.storageScan = nil
         }
     }
 
@@ -447,16 +572,26 @@ final class FrameCatalog {
     func update(_ id: LibraryFrame.ID, _ change: (inout LibraryFrame) -> Void) {
         guard let i = position(of: id) else { return }
         let before = frames[i]
-        change(&frames[i])
+        var value = before; change(&value)
+        guard value != before else { return }
+        guard let live = position(of: id) else { return }
+        frames[live] = value
+        publish(before, value)
         // The develop state is not kept; anything else is.
-        var after = frames[i]
+        var after = value // publish can synchronously call a listener; never reuse its old array offset
         after.develop = before.develop
         if after != before { changed() }
     }
 
     func add(_ new: [LibraryFrame]) {
-        frames.append(contentsOf: new)
-        if selectedID == nil { selectedID = new.first?.id }
+        var known = Set(frames.map(\.id))
+        let added = new.filter { known.insert($0.id).inserted }
+        guard !added.isEmpty else { return }
+        frames.append(contentsOf: added)
+        // Complete the batch's index before any per-frame observer can re-enter the catalog.
+        positions = Dictionary(frames.indices.map { (frames[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
+        for f in added { if let i = position(of: f.id) { publish(nil, frames[i]) } }
+        if selectedID == nil { selectedID = added.first?.id }
         changed()
         measureStorage()
     }
@@ -467,7 +602,9 @@ final class FrameCatalog {
     /// goes with them in `AppServices.remove`. Never an original in Photos or in
     /// a linked folder; a copied-in original goes with its frame.
     func remove(_ ids: Set<LibraryFrame.ID>) {
+        for id in ids { publish(frame(id), nil) }
         frames.removeAll { ids.contains($0.id) }
+        rebuildIndex()
         picked.subtract(ids)
         if let s = selectedID, ids.contains(s) { selectedID = frames.first?.id }
         changed()
@@ -493,7 +630,7 @@ final class FrameCatalog {
         var changed: [LibraryFrame.ID] = []
         var any = false
         for id in ids {
-            guard let i = frames.firstIndex(where: { $0.id == id }) else { continue }
+            guard let i = position(of: id) else { continue }
             // A film pasted without its scan, or a paper pasted under a slide:
             // the film still decides whether there is a print. And a film's
             // size pasted from a picture of another shape is this picture's
@@ -508,7 +645,9 @@ final class FrameCatalog {
             // The stored choice, not `hdr`: a frame that never chose (nil) is not one that chose off.
             if HDRGain.sdrWire(for: pasted) == HDRGain.sdrWire(for: frames[i].edit) { beside.hdrChoice = frames[i].edit.hdrChoice }
             if beside != frames[i].edit { changed.append(id) }
+            let before = frames[i]
             frames[i].edit = pasted
+            publish(before, frames[i])
             any = true
         }
         if any { self.changed() }

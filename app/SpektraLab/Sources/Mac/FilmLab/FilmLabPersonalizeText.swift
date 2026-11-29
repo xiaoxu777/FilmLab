@@ -36,20 +36,11 @@ enum FilmLabHandwriting {
         Face(id: "SavoyeLetPlain", labelKey: "Savoye", joined: true)
     ]
 
-    /// CoreText silently substitutes Helvetica for an unavailable name. A matching identity AND full UTF-16
-    /// coverage are required: otherwise a Latin script would advertise a Chinese sample drawn by another font.
+    /// Require the named face to exist; CoreText shapes missing glyphs with its real fallback runs.
     static func font(_ face: Face, text: String, points: CGFloat) -> CTFont? {
         let font = CTFontCreateWithName(face.id as CFString, points, nil)
         guard CTFontCopyPostScriptName(font) as String == face.id else { return nil }
-        let chars = Array(text.utf16)
-        guard !chars.isEmpty else { return font }
-        var glyphs = [CGGlyph](repeating: 0, count: chars.count)
-        let covers = chars.withUnsafeBufferPointer { c in
-            glyphs.withUnsafeMutableBufferPointer { g in
-                CTFontGetGlyphsForCharacters(font, c.baseAddress!, g.baseAddress!, chars.count)
-            }
-        }
-        return covers ? font : nil
+        return font
     }
 
     static func available(for text: String) -> [Face] { faces.filter { font($0, text: text, points: 24) != nil } }
@@ -115,6 +106,13 @@ enum FilmLabHandwriting {
     static func image(_ words: String, face: Face, seed: UUID, points: CGFloat = 180,
                       maxWidth: CGFloat = 7000, maxHeight: CGFloat = 8000) -> CGImage? {
         var points = points
+        if let font = font(face, text: words, points: points),
+           (CTLineGetGlyphRuns(line(words, font: font)) as! [CTRun]).contains(where: {
+               let font = (CTRunGetAttributes($0) as NSDictionary)[kCTFontAttributeName] as! CTFont
+               return CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs)
+           }) {
+            return FilmLabFonts.image(words, postScriptName: face.id, points: points, maxWidth: maxWidth, maxHeight: maxHeight)
+        }
         for _ in 0..<12 {
             guard let path = outline(words, face: face, points: points, seed: seed) else { return nil }
             let bounds = path.boundingBoxOfPath

@@ -80,6 +80,7 @@ struct StatusLine: View {
 /// `toggle`: an the operating system switch in the app's accent. Drawn rather than tinted, so
 /// its off track and its size are the drawing's on every system.
 struct SpkToggle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     @Binding var isOn: Bool
     var size: Size = .regular
 
@@ -92,13 +93,22 @@ struct SpkToggle: View {
     }
 
     var body: some View {
-        ZStack(alignment: isOn ? .trailing : .leading) {
+        ZStack(alignment: .leading) {
             Capsule().fill(isOn ? Theme.accent : Theme.toggleOff)
-            Circle().fill(Color.white).frame(width: size.knob, height: size.knob).padding(2)
+            if FilmLabSpring.reduced(reduce) {
+                Circle().fill(Color.white).frame(width: size.knob, height: size.knob).padding(2)
+                    .opacity(isOn ? 0 : 1)
+                Circle().fill(Color.white).frame(width: size.knob, height: size.knob).padding(2)
+                    .offset(x: size.track.width - size.knob - 4).opacity(isOn ? 1 : 0)
+            } else {
+                Circle().fill(Color.white).frame(width: size.knob, height: size.knob).padding(2)
+                    .offset(x: isOn ? size.track.width - size.knob - 4 : 0)
+            }
         }
         .frame(width: size.track.width, height: size.track.height)
         .contentShape(Capsule())
-        .onTapGesture { withAnimation(.easeOut(duration: 0.16)) { isOn.toggle() } }
+        .animation(FilmLabSpring.select(reduce: reduce), value: isOn)
+        .onTapGesture { isOn.toggle() }
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isOn ? L("On") : L("Off"))
     }
@@ -107,6 +117,7 @@ struct SpkToggle: View {
 /// `tick_box`: the desktop's checkbox at a finger's size. Accent when on (it
 /// is state), an outline when off.
 struct TickBox: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let on: Bool
     var side: CGFloat = 20
     var body: some View {
@@ -114,16 +125,19 @@ struct TickBox: View {
             if on {
                 RoundedRectangle(cornerRadius: side * 0.24).fill(Theme.accent)
                 Icon(.tick, size: 22 * side / 20, color: Theme.onSelection)
+                    .transition(FilmLabSpring.reduced(reduce) ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
             } else {
                 RoundedRectangle(cornerRadius: side * 0.22).strokeBorder(Theme.dim, lineWidth: 1.5)
             }
         }
         .frame(width: side, height: side)
+        .animation(FilmLabSpring.select(reduce: reduce), value: on)
     }
 }
 
 /// `pick_circle`: selection on a tile, in Select.
 struct PickCircle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let on: Bool
     var diameter: CGFloat = 22
     var body: some View {
@@ -131,10 +145,12 @@ struct PickCircle: View {
             if on {
                 Circle().fill(Theme.selection).overlay(Circle().stroke(Color.black.opacity(0.25), lineWidth: 1))
                 Icon(.check, size: diameter, color: Theme.onSelection)
+                    .transition(FilmLabSpring.reduced(reduce) ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
             } else {
                 Circle().fill(Color.black.opacity(0.25)).overlay(Circle().strokeBorder(Color.white, lineWidth: 1.5))
             }
         }
         .frame(width: diameter, height: diameter)
+        .animation(FilmLabSpring.select(reduce: reduce), value: on)
     }
 }

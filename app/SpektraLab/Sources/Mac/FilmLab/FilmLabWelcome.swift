@@ -18,6 +18,12 @@ enum WelcomeCheck {
 }
 
 struct FilmLabWelcome: View {
+    // Only the gift's handover holds the first drawing. The ordinary tour starts it on appearance as before.
+    var firstArtReady = true
+    var firstArtCalm = false
+    var firstPageStaged = false
+    var firstTitleHidden = false
+    var firstTitleOpacity = 1.0
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
     @State private var page = WelcomeCheck.page.map { min(max($0, 0), FilmLabWelcome.pages - 1) } ?? 0
@@ -75,10 +81,13 @@ struct FilmLabWelcome: View {
     @ViewBuilder private func content(_ i: Int) -> some View {
         switch i {
         case 0:
-            WelcomePage(art: AnyView(WelcomeArt()),
+            WelcomePage(art: AnyView(WelcomeArt(ready: firstArtReady, calm: firstArtCalm)),
                         eyebrow: nil,
                         title: L("Welcome to FilmLab"),
-                        text: L("Turn your Hasselblad photos into real film. Three steps."))
+                        text: L("Turn your Hasselblad photos into real film. Three steps."),
+                        staged: firstPageStaged, hideTitle: firstTitleHidden,
+                        handwrittenTitle: FilmLabGreeting.name != nil, titleOpacity: firstTitleOpacity)
+                .transaction { if firstArtCalm { $0.disablesAnimations = true } }
         case 1:
             WelcomePage(art: AnyView(LibraryArt()),
                         eyebrow: L("Step 1 · Library"),
@@ -177,6 +186,10 @@ private struct WelcomePage: View {
     let eyebrow: String?
     let title: String
     let text: String
+    var staged = false
+    var hideTitle = false
+    var handwrittenTitle = false
+    var titleOpacity = 1.0
     @State private var shown = false
 
     var body: some View {
@@ -191,9 +204,16 @@ private struct WelcomePage: View {
                     .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 8)
                     .padding(.top, MacMetric.pt(10))
             }
-            Text(title).font(MacMetric.font(28, .bold)).foregroundStyle(Theme.text)
-                .multilineTextAlignment(.center)
-                .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 10)
+            Group {
+                if handwrittenTitle {
+                    FilmLabGreetingTitle(title: title)
+                } else {
+                    Text(title).font(MacMetric.font(28, .bold)).foregroundStyle(Theme.text)
+                        .multilineTextAlignment(.center)
+                        .modifier(FilmLabGreetingTitleProbe(enabled: staged))
+                }
+            }
+                .opacity(hideTitle ? 0 : shown ? titleOpacity : 0).offset(y: shown ? 0 : 10)
                 .padding(.top, eyebrow == nil ? MacMetric.pt(14) : 0)
             Text(text).font(MacMetric.font(14)).foregroundStyle(Theme.secondaryText)
                 .multilineTextAlignment(.center).lineSpacing(3)
@@ -203,7 +223,13 @@ private struct WelcomePage: View {
         }
         .padding(.horizontal, MacMetric.pt(24))
         .onAppear {
-            withAnimation(.spring(duration: 0.7, bounce: 0.2).delay(0.08)) { shown = true }
+            if staged {
+                // The windowless gift supplies the page's fade. Keep its layout ready for that fade;
+                // WelcomeArt's separate gate still holds its spring and loop until the page is visible.
+                shown = true
+            } else {
+                withAnimation(.spring(duration: 0.7, bounce: 0.2).delay(0.08)) { shown = true }
+            }
         }
     }
 }
@@ -328,22 +354,25 @@ struct SceneSketch: View {
 
 /// The welcome: the mark coming up out of the strip, with a slow glow.
 private struct WelcomeArt: View {
+    var ready = true
+    var calm = false
     @State private var up = false
     var body: some View {
         ZStack {
-            FilmStripLoop(height: MacMetric.pt(96), speed: 30)
+            FilmStripLoop(height: MacMetric.pt(96), speed: ready && !calm ? 30 : 0)
                 .mask(LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing))
                 .opacity(0.75)
             Circle().fill(Theme.accent.opacity(0.35)).frame(width: MacMetric.pt(170)).blur(radius: 40)
                 .scaleEffect(up ? 1.1 : 0.7)
-                .animation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true), value: up)
+                .animation(calm ? nil : .easeInOut(duration: 2.4).repeatForever(autoreverses: true), value: up)
             NegativeMark(size: MacMetric.pt(128))
                 .rotationEffect(.degrees(up ? 0 : -14))
                 .scaleEffect(up ? 1 : 0.5)
                 .offset(y: up ? 0 : 40)
-                .animation(.spring(duration: 0.9, bounce: 0.4).delay(0.15), value: up)
+                .animation(calm ? nil : .spring(duration: 0.9, bounce: 0.4).delay(0.15), value: up)
         }
-        .onAppear { up = true }
+        .onAppear { if ready { up = true } }
+        .onChange(of: ready) { _, ready in if ready { up = true } }
     }
 }
 

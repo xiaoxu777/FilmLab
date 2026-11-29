@@ -16,6 +16,8 @@
 //  from the library would. Two of the grid's actions are not offered here, because their dialogs are
 //  the library page's: Remove's confirmation and 组成半格组 (`MacLibraryGrid`).
 
+import Foundation
+import Observation
 import SwiftUI
 
 /// A picture on the develop page without the mouse: the same thing a click on its row does — its frame,
@@ -23,6 +25,9 @@ import SwiftUI
 @MainActor
 enum MacDevelopOpening {
     static func open(_ image: MacImage, store: any MacLibraryData, into open: @escaping (LibraryFrame.ID) -> Void) {
+        #if targetEnvironment(macCatalyst) && SPK_ENGINE
+        MacDevelopProxyPrefetch.current?.moving(to: image, in: store)
+        #endif
         // The picture this library last opened: a mode press with nothing chosen opens it
         // (`MacLibraryPage.modePicture`).
         MacLibraryBrowser.shared.lastOpened = image.id
@@ -34,6 +39,194 @@ enum MacDevelopOpening {
         }
     }
 }
+
+#if targetEnvironment(macCatalyst) && SPK_ENGINE
+/// One speculative proxy per idle visit, in the arrow's row order. Never inserts a frame, opens
+/// a session or submits a develop: a frameless neighbour borrows ImportService's normal recipe.
+@MainActor final class MacDevelopProxyPrefetch {
+    private(set) static weak var current: MacDevelopProxyPrefetch?
+    private weak var model: AppServices?
+    private var anchor: UUID?, source: UUID?, lastRow: MacImage.ID?
+    private var requestedRow: MacImage.ID?
+    private var direction = 1
+    private var work: Task<Void, Never>?
+    private var stopped: ProxyPrefetchTicket?
+    private var observation = UUID()
+    private var visit = UUID()
+    private var completed: Context?
+
+    init(model: AppServices) { self.model = model; Self.current = self }
+
+    func moving() {
+        anchor = nil; observation = UUID(); visit = UUID(); completed = nil; cancel(reason: "move")
+    }
+    func moving(to row: MacImage, in store: any MacLibraryData) {
+        // Keep the selected neighbour alive through frame adoption; prepare(.canvas) confirms
+        // the exact proxy key. Other moves cancel it normally.
+        if stopped?.source == row.url.standardizedFileURL { stopped?.claim() }
+        let rows = store.images
+        if let id = MacShellBar.shared.develop?.frameID, let i = index(id, in: rows),
+           let j = rows.firstIndex(where: { $0.id == row.id }), i != j { direction = j > i ? 1 : -1 }
+        requestedRow = row.id; moving()
+    }
+    private func cancel(force: Bool = false, reason: String = "context changed") {
+        stopped?.cancel(force: force, reason: reason)
+        if force || stopped?.isClaimed != true { work?.cancel() }
+    }
+    func editing(_ id: UUID) {
+        guard anchor == id else { return }
+        visit = UUID(); completed = nil
+        cancel(force: true, reason: "user edit")
+        observe()
+    }
+
+    func landed(_ id: UUID) {
+        guard let model, !model.isSnapshot, model.darkroom.makesPictures, model.openSession(id) != nil else { return }
+        // A second canvas pass/readback of this same photo does not invalidate its neighbour.
+        if anchor == id { observe(); schedule(); return }
+        cancel(reason: "different photo landed")
+        visit = UUID(); completed = nil
+        let rows = model.macLibrary.images, nextSource = model.macLibrary.selectedSourceID
+        if let i = index(id, in: rows), requestedRow != rows[i].id, source == nextSource,
+           let previous = lastRow.flatMap({ row in rows.firstIndex { $0.id == row } }), previous != i {
+            direction = i > previous ? 1 : -1
+        } else if source != nextSource { direction = 1 }
+        source = nextSource; lastRow = index(id, in: rows).map { rows[$0].id }; anchor = id
+        requestedRow = nil
+        observe(); schedule()
+    }
+
+    private func index(_ id: UUID, in rows: [MacImage]) -> Int? {
+        guard let frame = model?.library.frame(id) else { return nil }
+        return rows.firstIndex { row in
+            row.develop?.frameID == id || (row.url == frame.picture.fileURL && (row.isPrimaryVariant ? nil : row.variant) == frame.variant)
+        }
+    }
+
+    private struct Context: Equatable, Sendable {
+        var frame: UUID?, surface: String?, crop: Bool, held: Bool, edge: Bool
+        var source: UUID?, collection: String?, query: MacImageQuery
+        var next: MacImage.ID?, previewEdge: Int, decoder: String, allowed: Bool
+    }
+    /// Compare what matters, not notification frequency: the bar is republished during progress
+    /// and card completion without any navigation/edit change. Those must not kill the helper.
+    private func context() -> Context? {
+        guard let model, let anchor else { return nil }
+        let bar = MacShellBar.shared.develop, path = model.router.path
+        let session = model.openSession(anchor), held = session?.controlHeld
+        let frontend = model.scheduler.frontend, exporting = model.exporter.isExporting
+        let home = FilmLabHome.shared.shown || FilmLabHome.shared.welcome
+        let currentSource = model.macLibrary.selectedSourceID
+        let rows = model.macLibrary.actionRows, i = index(anchor, in: rows)
+        let next = i.map { $0 + direction }.flatMap { rows.indices.contains($0) ? rows[$0].id : nil }
+        let allowed = bar?.frameID == anchor && bar?.surface == .develop && bar?.inCrop == false
+            && MacShellPath.develop(path) != nil && model.router.cover == nil && model.router.sheets.isEmpty
+            && model.router.inlineCrop == nil && !home && !exporting && currentSource == source
+            && session != nil && held == false && frontend.scene == .active
+            && frontend.interaction == .idle && !frontend.cameraLive && !frontend.lowPower && frontend.thermal <= .fair
+        return Context(frame: bar?.frameID, surface: bar?.surface.rawValue, crop: bar?.inCrop ?? false,
+                       held: held ?? false, edge: session?.showsFilmEdge ?? false,
+                       source: currentSource, collection: model.macLibrary.selectedCollectionID, query: model.macLibrary.query,
+                       next: next, previewEdge: model.settings.previewLongEdge,
+                       decoder: model.settings.rawDecoder.rawValue, allowed: allowed)
+    }
+    private func allowed() -> Bool { context()?.allowed == true }
+    private func observe() {
+        let ticket = UUID(); observation = ticket
+        let before = context()
+        _ = withObservationTracking { context() } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.observation == ticket else { return }
+                if self.context() != before { self.cancel() }
+                self.observe(); self.schedule()
+            }
+        }
+    }
+    func scheduled(_ job: RenderJob, in scheduler: RenderQueue) {
+        guard model?.scheduler === scheduler else { return }
+        // GPU card renders and their progress are allowed beside the background RAW helper.
+        if job.kind.isCanvas, job.frameID != anchor { cancel(reason: "different-photo canvas submitted") }
+    }
+    func queueIdle(in scheduler: RenderQueue) {
+        guard model?.scheduler === scheduler else { return }; schedule()
+    }
+    func pressure(in scheduler: RenderQueue) {
+        guard model?.scheduler === scheduler else { return }; cancel(force: true, reason: "memory pressure"); moving()
+    }
+    private func fits(_ size: PixelSize, preview: PixelSize) -> Bool {
+        guard let model else { return false }
+        // Price a whole RAW preview (including a render we never run): conservative room for
+        // the helper's unpack/output plus CI/proxy scratch, beside the currently held canvas.
+        let job = RenderJob(frameID: UUID(), kind: .importDevelop, tier: .preview, canvas: preview,
+                            decodesOriginal: true, original: size, rawDecode: true)
+        return model.scheduler.budgetNow().budget.fits(model.scheduler.costModel.estimate(job, mode: .whole))
+    }
+    private func schedule() {
+        guard work == nil, let state = context(), state.allowed, completed != state, let model, let anchor,
+              let i = index(anchor, in: model.macLibrary.images) else { return }
+        let rows = model.macLibrary.images, j = i + direction
+        guard rows.indices.contains(j) else { return }
+        let row = rows[j], stop = ProxyPrefetchTicket(source: rows[j].url, owner: anchor), generation = visit
+        stopped = stop; observe()
+        work = Task(priority: .background) { [weak self] in
+            guard let self else { return }
+            defer {
+                let retry = Task.isCancelled
+                if !retry, visit == generation { completed = state }
+                work = nil; stopped = nil; observe()
+                // A new canvas can land before the previous async task unwinds. Always feed
+                // the latest visit then, including when its predecessor was taken over rather than cancelled.
+                if retry || visit != generation || context() != state { schedule() }
+            }
+            var began: Double?, frameID = row.develop?.frameID
+            let transient = frameID == nil
+            @MainActor func record(_ outcome: String, decoder: String = "", message: String = "") {
+                guard let began else { return }
+                let start = stop.startedAt ?? began
+                MacPerfProbe.shared?.prefetched(frame: frameID, source: row.url, seconds: Self.now() - start, startedAt: start,
+                                               outcome: outcome, transient: transient, decoder: decoder,
+                                               message: stop.cancellationReason ?? message,
+                                               claimed: stop.isClaimed)
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+                // Wait only for canvas decodes, never the whole queue of GPU stock cards.
+                while model.scheduler.snapshots.contains(where: { $0.job.kind.isCanvas && $0.job.decodesOriginal }) {
+                    guard !stop.isCancelled, allowed() else { return }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                guard !stop.isCancelled, allowed() else { return }
+                began = Self.now()
+                let size = row.pixelSize ?? model.library.frame(anchor)?.originalSize ?? PixelSize(width: 1, height: 1)
+                guard fits(size, preview: size.scaled(toLongEdge: model.settings.previewLongEdge)) else { record("memory"); return }
+                let frame: LibraryFrame
+                if let id = frameID, let kept = model.library.frame(id) { frame = kept }
+                else {
+                    // Header only (~60 ms for the measured ARW); no catalog adoption/save/history.
+                    let probe = await Task.detached(priority: .background) { ImportService.probe(row.url) }.value
+                    guard !Task.isCancelled, !stop.isCancelled else { record("cancelled"); return }
+                    guard let probe, probe.isRAW else { record("unsupported"); return }
+                    frame = ImportService(model: model).proxyFrame(probe); frameID = frame.id
+                }
+                guard !Task.isCancelled, !stop.isCancelled, allowed() else { record("cancelled"); return }
+                guard let ask = model.darkroom.neighbourProxy(frame, showsFilmEdge: model.openSession(anchor)?.showsFilmEdge ?? false),
+                      let proxy = ask.proxy else { record("unsupported"); return }
+                if model.originals.copies.hasProxy(proxy.url) { record("cached"); return }
+                guard fits(frame.originalSize, preview: frame.previewSize) else { record("memory"); return }
+                let report = try await model.darkroom.prefetchProxy(ask, ticket: stop)
+                // A valid atomic write may finish just as the user moves. Account for it without
+                // publishing pixels or deleting a proxy the foreground may already be reading.
+                if let event = report.proxy { model.originals.copies.noteProxy(event.url, bytes: event.bytes) }
+                if stop.isCancelled || Task.isCancelled { record("cancelled", decoder: report.how) }
+                else { record(report.proxy == nil ? "notWritten" : "ready", decoder: report.how) }
+            } catch {
+                record(Task.isCancelled || stop.isCancelled ? "cancelled" : "failed", message: String(describing: error))
+            }
+        }
+    }
+    private static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+}
+#endif
 
 /// What the picture bar's Export takes on the Mac (the owner, 2026-10-26: the browser replaces the
 /// filmstrip, so the browser is where a batch is chosen): the frames chosen in the browser, in its order;

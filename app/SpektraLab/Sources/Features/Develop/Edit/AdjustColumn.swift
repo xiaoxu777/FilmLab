@@ -89,6 +89,7 @@ struct AdjustColumn: View {
     /// What follows the tools, scrolling with them: 二级调色's effects on the Mac (`DevelopWorkspace.gradingHasEffects`).
     var tail: AnyView? = nil
     private var layout: AdjustLayout { .shared }
+    @Environment(\.accessibilityReduceMotion) private var reduce
 
     /// The section being dragged, and how far its layout place has moved under the pointer so far (the heights
     /// of the sections it has passed): its offset is the drag's travel less that.
@@ -96,7 +97,8 @@ struct AdjustColumn: View {
     @State private var passed: CGFloat = 0
     @State private var travel: CGFloat = 0
     /// Each section's height now, for when the dragged one has passed half of its neighbour.
-    @State private var heights: [AdjustTool: CGFloat] = [:]
+    private final class SectionHeights { var values: [AdjustTool: CGFloat] = [:] }
+    @State private var heights = SectionHeights()
 
     var body: some View {
         ScrollViewReader { reader in
@@ -104,8 +106,8 @@ struct AdjustColumn: View {
                 VStack(spacing: 0) {
                     ForEach(layout.order.filter(tools)) { t in
                         section(t)
-                            .id(t)
-                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { heights[t] = $0 }
+                            .id("filmlab.section.adjust." + t.rawValue)
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { heights.values[t] = $0 }
                             .offset(y: dragging == t ? travel - passed : 0)
                             .zIndex(dragging == t ? 1 : 0)
                     }
@@ -116,6 +118,7 @@ struct AdjustColumn: View {
                 .padding(.bottom, 12)
             }
             .scrollIndicators(.automatic)
+            .task { await FilmLabSectionChecks.focus(in: reader) }
             // A tool asked open from elsewhere (the page's navigation, the driver): open here, and in view.
             .onChange(of: session.pageNavigation.adjust, initial: true) { _, asked in
                 guard let asked else { return }
@@ -130,16 +133,17 @@ struct AdjustColumn: View {
     private func section(_ t: AdjustTool) -> some View {
         let open = layout.isOpen(t), lifted = dragging == t
         return VStack(spacing: 0) {
-            Rectangle().fill(Theme.rule).frame(height: 0.5)
             AdjustSectionHeader(session: session, tool: t, open: open, state: $state,
-                                toggle: { withAnimation(.easeOut(duration: 0.18)) { layout.toggle(t) } })
+                                toggle: { withAnimation(FilmLabSectionMotion.animation(reduce)) { layout.toggle(t) } })
                 .gesture(reorder(t))
-            if open {
+            FilmLabFoldBody(open: open) {
                 AdjustControl(session: session, tool: t, height: AdjustControl.columnHeight, state: $state)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
             }
         }
+        .filmLabAdjustmentCard()
+        .modifier(FilmLabSectionCheck(id: "adjust." + t.rawValue, open: open, toggle: { layout.toggle(t) }))
         .background(lifted ? Theme.card : Color.clear)
         .shadow(color: .black.opacity(lifted ? 0.25 : 0), radius: 8, y: 2)
         .accessibilityElement(children: .contain)
@@ -155,10 +159,10 @@ struct AdjustColumn: View {
                 while true {
                     guard let i = layout.order.firstIndex(of: t) else { break }
                     let y = travel - passed
-                    if y > 0, i + 1 < layout.order.count, let h = heights[layout.order[i + 1]], y > h / 2 {
+                    if y > 0, i + 1 < layout.order.count, let h = heights.values[layout.order[i + 1]], y > h / 2 {
                         withAnimation(.easeOut(duration: 0.15)) { layout.shift(t, by: 1) }
                         passed += h
-                    } else if y < 0, i > 0, let h = heights[layout.order[i - 1]], -y > h / 2 {
+                    } else if y < 0, i > 0, let h = heights.values[layout.order[i - 1]], -y > h / 2 {
                         withAnimation(.easeOut(duration: 0.15)) { layout.shift(t, by: -1) }
                         passed -= h
                     } else { break }
@@ -170,7 +174,7 @@ struct AdjustColumn: View {
     }
 
     private func scroll(to t: AdjustTool, _ reader: ScrollViewProxy) {
-        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.2)) { reader.scrollTo(t, anchor: .top) } }
+        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.2)) { reader.scrollTo("filmlab.section.adjust." + t.rawValue, anchor: .top) } }
     }
 }
 
@@ -200,7 +204,7 @@ struct AdjustSectionHeader: View {
     var body: some View {
         let atRest = session.adjustIsAtRest(tool)
         // The chrome is the column's one folding header (`FoldHeader`), which Develop's sections share.
-        FoldHeader(open: open, symbol: tool.symbol, toggle: toggle) {
+        FilmLabAdjustmentHeader(open: open, symbol: tool.symbol, toggle: toggle) {
             centre
             if !atRest { Circle().fill(Theme.accent).frame(width: 5, height: 5).accessibilityHidden(true) }
         } accessory: {
@@ -231,7 +235,7 @@ struct AdjustSectionHeader: View {
     }
 
     @ViewBuilder private var centre: some View {
-        let title = FoldTitle(tool.title, open: open)
+        let title = FilmLabSectionTitle(tool.title, open: open)
         switch tool {
         case .tone where open:
             menu(state.tone.title) {

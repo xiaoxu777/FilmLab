@@ -50,8 +50,10 @@ final class FilmLabHome {
     /// 普通版 or 专业版. Turning 专业版 off while 编辑 is in front goes to 冲洗 (编辑 is 专业版's).
     func setPro(_ on: Bool) {
         guard on != ProMode.shared.on else { return }
-        withAnimation(.smooth(duration: 0.25)) { ProMode.shared.on = on }
-        if !on, let dev = MacShellBar.shared.develop, dev.surface == .edit { dev.chooseSurface(.develop) }
+        withAnimation(FilmLabSpring.slide(reduce: UIAccessibility.isReduceMotionEnabled)) {
+            ProMode.shared.on = on
+            if !on, let dev = MacShellBar.shared.develop, dev.surface == .edit { dev.chooseSurface(.develop) }
+        }
     }
 }
 
@@ -59,6 +61,7 @@ final class FilmLabHome {
 
 /// 普通 | 专业, a capsule with a sliding thumb. `large` is the home page's and the welcome's.
 struct ProModeSwitch: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     var large = false
     @Namespace private var thumb
 
@@ -71,6 +74,7 @@ struct ProModeSwitch: View {
         .padding(2)
         .background(RoundedRectangle(cornerRadius: MacMetric.pt(large ? 9 : 8), style: .continuous).fill(Theme.card))
         .fixedSize()
+        .animation(FilmLabSpring.select(reduce: reduce), value: pro)
         .help(L("Simple shows the everyday controls; Pro shows every tool."))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("Simple or Pro"))
@@ -89,12 +93,12 @@ struct ProModeSwitch: View {
             .background {
                 if selected {   // design A: selection is white, a rounded tab in a rounded tray
                     RoundedRectangle(cornerRadius: MacMetric.pt(large ? 7 : 6), style: .continuous).fill(Theme.selection)
-                        .matchedGeometryEffect(id: "thumb", in: thumb)
+                        .matchedGeometryEffect(id: "thumb", in: thumb, properties: FilmLabSpring.reduced(reduce) ? [] : .frame)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -106,7 +110,7 @@ struct FilmLabHomeButton: View {
             Image(systemName: "house").font(MacMetric.font(14)).foregroundStyle(Theme.secondaryText)
                 .frame(width: MacMetric.pt(26), height: MacMetric.pt(22)).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle(scale: 0.97))
         .help(L("Home"))
         .accessibilityLabel(L("Home"))
         .accessibilityIdentifier("filmlab.bar.home")
@@ -217,8 +221,8 @@ struct FilmLabHomeView: View {
             NegativeMark(size: MacMetric.pt(30))
             VStack(alignment: .leading, spacing: MacMetric.pt(1)) {
                 Text(Brand.name).font(MacMetric.font(19, .bold)).foregroundStyle(Theme.text)
-                Text(hasProjects ? L("Welcome back.")
-                                 : L("Hasselblad files in, film out."))
+                Text(FilmLabGreeting.name.map { L("Hello, \($0).") }
+                     ?? (hasProjects ? L("Welcome back.") : L("Hasselblad files in, film out.")))
                     .font(MacMetric.font(12)).foregroundStyle(Theme.dim).lineLimit(1)
             }
             Spacer(minLength: MacMetric.pt(16))
@@ -335,23 +339,31 @@ struct FilmLabHomeView: View {
     }
 
     private func footer(_ store: any MacLibraryData) -> some View {
-        HStack(spacing: MacMetric.pt(14)) {
-            ProModeSwitch(large: true)
-            Text(ProMode.shared.on ? L("Pro: adds curves, glow, local edits and more.")
-                                   : L("Simple: film, brightness and warmth, grain, export."))
-                .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
-                .lineLimit(2)
-                .contentTransition(.opacity)
-            Spacer(minLength: MacMetric.pt(12))
+        let description = Text(ProMode.shared.on ? L("Pro: adds curves, glow, local edits and more.")
+                                                : L("Simple: film, brightness and warmth, grain, export."))
+            .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
+            .lineLimit(2)
+            .contentTransition(.opacity)
+        let tour = Button { withAnimation(.easeInOut(duration: 0.4)) { home.welcome = true } } label: {
+            Label(L("Show the Welcome Tour"), systemImage: "play.circle")
+                .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityIdentifier("filmlab.home.tour")
+        let refusal = Group {
             if let refused, !store.sources.isEmpty {
-                Text(L(shown: refused)).font(MacMetric.font(12)).foregroundStyle(Theme.danger).lineLimit(1)
+                Text(L(shown: refused)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
+                    .lineLimit(2)
             }
-            Button { withAnimation(.easeInOut(duration: 0.4)) { home.welcome = true } } label: {
-                Label(L("Show the Welcome Tour"), systemImage: "play.circle")
-                    .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("filmlab.home.tour")
+        }
+        return HStack(spacing: MacMetric.pt(14)) {
+            ProModeSwitch(large: true)
+            description
+            tour
+            Spacer(minLength: MacMetric.pt(12))
+            refusal
+            FilmLabHomeLineView().layoutPriority(1)
         }
         .padding(.top, MacMetric.pt(12))
         .overlay(alignment: .top) { Rectangle().fill(Theme.rule.opacity(0.6)).frame(height: 0.5) }
@@ -619,10 +631,12 @@ final class ProjectCovers {
 
 /// A button that sinks a little while pressed.
 struct PressScale: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(.spring(duration: 0.2), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !FilmLabSpring.reduced(reduce) ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(FilmLabSpring.press(reduce: reduce), value: configuration.isPressed)
     }
 }
 

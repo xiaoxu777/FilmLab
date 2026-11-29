@@ -2,8 +2,8 @@
 //
 //  The choice is seen, not read: each card is this picture laid in that format's film (`FilmCanvasView`, as the Film
 //  Edge flow's cards draw it, larger), three across, named as a person who never shot film would name it ("6×6 方画幅",
-//  "正方形": `FilmEdgeFormat.everydayName` / `everydayShape`). 普通版 offers the everyday formats; 专业版 every format
-//  behind the filter, then 更多细节 (the five edge tools, `EdgeStepPanel(flat:)`). Both offer 方向 and 调整画面位置. The film's own 尺寸
+//  "正方形": `FilmEdgeFormat.everydayName` / `everydayShape`). Both versions offer every format behind the filter;
+//  专业版 adds 更多细节 (the five edge tools, `EdgeStepPanel(flat:)`). Both offer 方向 and 调整画面位置. The film's own 尺寸
 //  (`FilmSizeSection`: the size the film is developed as while no edge is on) follows the section in the column.
 //
 //  **换一台相机** (the owner, 2026-11-25: "片边的换一台相机的功能怎么没了，记得加上去，同时写的通俗易懂一点"): the camera
@@ -31,8 +31,6 @@ struct FilmLabEdgeSection: View {
     private var appliesFilm: Bool { session.edit.appliesFilm }
     private var pro: Bool { !FeatureFlags.simpleWindow }
 
-    /// 普通版's cards: the formats most people mean by a film edge. The chosen one is always among them.
-    private static let everyday: [FilmEdgeFormat] = [.f135, .half, .f6x6, .f645, .f6x7, .xpan]
     @State private var diceTurns = 0.0
 
     private var filter: FilmEdgeFormat.Filter {
@@ -41,10 +39,7 @@ struct FilmLabEdgeSection: View {
     }
 
     private var cards: [FilmEdgeFormat] {
-        if pro { return filter.formats() }
-        var list = Self.everyday.filter(FilmEdgeFormat.offered.contains)
-        if !list.contains(edge.format) { list.append(edge.format) }
-        return list
+        filter.formats()
     }
 
     private var pictureAspect: Double {
@@ -58,13 +53,8 @@ struct FilmLabEdgeSection: View {
                                   isOn: Binding(get: { edge.active && appliesFilm }, set: { setFilmEdge($0) }),
                                   enabled: appliesFilm, id: "film-edge") {
             VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    FilmLabPersonalizeLabel(L("Camera"))
-                    Text(L("Each kind of camera leaves a different frame and border on the film."))
-                        .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if pro {
+                FilmLabPersonalizeLabel(L("Camera"))
+                Group {
                     SegmentedSwitch(options: FilmEdgeFormat.Filter.offered(),
                                     selection: Binding(get: { filter }, set: { f in
                                         withAnimation(.easeOut(duration: 0.18)) { DevelopPanelPrefs.shared.filmEdgeFilter = f }

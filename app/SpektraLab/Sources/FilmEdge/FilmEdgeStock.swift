@@ -97,6 +97,7 @@ struct EdgeLook: Sendable {
         "kodak_ektachrome_100": EdgeLook(k135: .kodak, k120: .kodak, dx: 382,
                                          ink135: (1, 0.95, 0.92), ink120: (1, 0.95, 0.92)),
         "fujifilm_c200": EdgeLook(k135: .kodak, k120: .kodak, lightNumbers: true, dx: 1550, ink135: (1, 0.77, 0.51)),
+        "fujifilm_400": EdgeLook(k135: .kodak, k120: .kodak, dx: 1537),
         "fujifilm_xtra_400": EdgeLook(k135: .fujiNeg, k120: .fuji, dx: 628,
                                       ink135: (1, 0.95, 0.57), ink120: (1, 0.95, 0.57)),
         "fujifilm_pro_400h": EdgeLook(k135: .fujiNeg, k120: .fuji, code: "EFCDCD", dx: 584,
@@ -219,6 +220,8 @@ enum EdgeWords {
         "kodak_portra_400vc": ("KODAK 400VC", "KODAK 400VC-3"),
         "kodak_ektachrome_100": ("KODAK E100", "KODAK E100"),
         "fujifilm_c200": ("FUJI 200", "FUJI 200"),
+        // Fujifilm 400 is not X-TRA 400: its data sheet AF3-0262E (§13, type designation and the 135 drawing).
+        "fujifilm_400": ("FUJI 400", "FUJI 400"),
         "fujifilm_xtra_400": ("S-400", "FUJI S-400"),
         "fujifilm_pro_400h": ("PRO400H", "FUJI PRO400H"),
         "fujifilm_provia_100f": ("FUJI RDPIII", "FUJI RDPIII"),

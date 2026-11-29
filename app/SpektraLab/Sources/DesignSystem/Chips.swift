@@ -15,6 +15,7 @@ import SwiftUI
 
 /// `chip`: a capsule that is white when on and card-coloured when off.
 struct Chip: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let title: String
     var on = false
     var height: CGFloat = 30
@@ -36,6 +37,7 @@ struct Chip: View {
                 .frame(height: height)
                 .background(Capsule().fill(on ? Theme.selection : fill))
                 .contentShape(Capsule())
+                .animation(FilmLabSpring.select(reduce: reduce), value: on)
         }
         .buttonStyle(PressStyle())
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -45,6 +47,7 @@ struct Chip: View {
 /// A row of chips where exactly one is on: a tab's tools (Brightness ·
 /// Filtration · Pre-flash), the crop's aspects.
 struct ChipRow<Option: Hashable>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let options: [Option]
     @Binding var selection: Option
     let title: (Option) -> String
@@ -57,16 +60,18 @@ struct ChipRow<Option: Hashable>: View {
         HStack(spacing: spacing) {
             ForEach(options, id: \.self) { option in
                 Chip(title: title(option), on: option == selection, height: height, size: size, padding: padding) {
-                    withAnimation(.easeOut(duration: 0.15)) { selection = option }
+                    selection = option
                 }
             }
         }
+        .animation(FilmLabSpring.select(reduce: reduce), value: selection)
     }
 }
 
 /// `tabs_row`: the six physical stages, spread across the page. The chosen
 /// tab wears the white capsule; the rest are words.
 struct TabStrip<Tab: Hashable>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
     let tabs: [Tab]
     @Binding var selection: Tab
     let title: (Tab) -> String
@@ -90,17 +95,18 @@ struct TabStrip<Tab: Hashable>: View {
                     .background {
                         if on {
                             Capsule().fill(Theme.selection)
-                                .matchedGeometryEffect(id: "tab", in: capsule)
+                                .matchedGeometryEffect(id: "tab", in: capsule, properties: FilmLabSpring.reduced(reduce) ? [] : .frame)
                         }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
                         guard !on else { onReselect?(); return }
-                        withAnimation(.easeOut(duration: 0.18)) { selection = tab }
+                        selection = tab
                     }
                     .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
             }
         }
         .padding(.horizontal, 12)
+        .animation(FilmLabSpring.select(reduce: reduce), value: selection)
     }
 }

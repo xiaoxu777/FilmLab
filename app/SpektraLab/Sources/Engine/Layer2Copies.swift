@@ -63,6 +63,17 @@ final class Layer2Copies {
     @ObservationIgnored private weak var library: FrameCatalog?
     @ObservationIgnored private var held: Set<UUID> = []
     @ObservationIgnored private var soon: Task<Void, Never>?
+    @ObservationIgnored private var soonAt = Date.distantFuture
+    @ObservationIgnored private var frameObserver: UUID?
+    @ObservationIgnored private var dirty: Set<UUID> = []
+    private struct Retry { var name: String; var failures: Int; var after: Date }
+    @ObservationIgnored private var retries: [UUID: Retry] = [:]
+    @MainActor @Observable fileprivate final class CopyCell { var value: Copy?; init(_ value: Copy?) { self.value = value } }
+    @ObservationIgnored fileprivate var copyCells: [UUID: CopyCell] = [:]
+    fileprivate func copyCell(_ id: UUID) -> CopyCell {
+        if let cell = copyCells[id] { return cell }
+        let cell = CopyCell(copies[id]); copyCells[id] = cell; return cell
+    }
     @ObservationIgnored private var making: UUID?
     @ObservationIgnored private let worker = DispatchQueue(label: "com.spektralab.layer2.copies", qos: .utility)
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "layer2")
@@ -78,7 +89,7 @@ final class Layer2Copies {
     /// is made, so a tile does not go back to the unedited picture for the
     /// length of a copy. Nil everywhere else: the develop, as before.
     func served(_ frame: LibraryFrame) -> PictureRef? {
-        guard frame.edit.finishedActs(isComposite: frame.isComposite), let copy = copies[frame.id], let developed = frame.developed,
+        guard frame.edit.finishedActs(isComposite: frame.isComposite), let copy = copyCell(frame.id).value, let developed = frame.developed,
               copy.of == developed.stamp else { return nil }
         return copy.picture
     }
@@ -119,14 +130,21 @@ final class Layer2Copies {
     private func unmarkedStripCopy(_ frame: LibraryFrame) -> PictureRef? {
         // `served` deliberately allows a previous Layer 2 copy while its replacement is made; it can still have
         // the watermark just deleted. The strip's undecorated path may borrow only a copy made without marks.
-        guard let copy = copies[frame.id], !copy.key.contains("|wm ") else { return nil }
+        guard let copy = copyCell(frame.id).value, !copy.key.contains("|wm ") else { return nil }
         return served(frame)
     }
 
     /// The library to keep copies for: watched from now on, its copies found
     /// on disk, and what is left of others swept.
     func watch(_ library: FrameCatalog) {
+        if let frameObserver { self.library?.removeFrameObserver(frameObserver) }
         self.library = library
+        dirty = Set(library.frames.map(\.id))
+        frameObserver = library.observeFrames { [weak self] id, before, after in
+            // A progress fraction does not change an edited copy's pixels.
+            guard before?.edit != after?.edit || before?.developed != after?.developed || before?.picture != after?.picture || before?.id != after?.id else { return }
+            self?.dirty.insert(id); self?.reconcileSoon()
+        }
         let names = Set(library.frames.compactMap { f -> String? in
             guard let w = wanted(f) else { return nil }
             return w.name
@@ -146,14 +164,16 @@ final class Layer2Copies {
     /// It lifted: the copy is asked for, a moment later.
     func release(_ id: UUID) {
         held.remove(id)
+        dirty.insert(id)
         reconcileSoon()
     }
 
     private func track() {
         guard let library else { return }
         // The watermark library too: a mark deleted or renamed in Settings is another copy of every frame that places it.
-        withObservationTracking { _ = library.frames; _ = (WatermarkComposite.library as? WatermarkStore)?.marks } onChange: { [weak self] in
+        withObservationTracking { _ = (WatermarkComposite.library as? WatermarkStore)?.marks } onChange: { [weak self] in
             Task { @MainActor in
+                if let self, let library = self.library { self.dirty.formUnion(library.frames.map(\.id)) }
                 self?.reconcileSoon()
                 self?.track()
             }
@@ -161,10 +181,14 @@ final class Layer2Copies {
     }
 
     func reconcileSoon(after seconds: Double = 0.5) {
-        soon?.cancel()
+        let due = Date().addingTimeInterval(seconds)
+        // A delayed retry must not hold a newly edited photo behind its backoff.
+        guard soon == nil || due < soonAt else { return }
+        soon?.cancel(); soonAt = due
         soon = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
+            self?.soon = nil
             self?.reconcile()
         }
     }
@@ -203,31 +227,30 @@ final class Layer2Copies {
     /// no longer carries an edit.
     func reconcile() {
         guard let library else { return }
-        var next: (id: UUID, source: URL, of: String, key: String, name: String, adjustments: Adjustments, layers: FinishedLayers?,
-                   marks: WatermarkComposite.Laid?)?
-        for frame in library.frames {
-            guard let w = wanted(frame) else {
-                if copies[frame.id] != nil { drop(frame.id) }
-                continue
-            }
-            if copies[frame.id]?.name == w.name { continue }
+        guard making == nil else { return }
+        var deferred: Set<UUID> = []
+        defer { dirty.formUnion(deferred) }
+        // Pop one dirty frame at a time. Completing one copy never rescans the whole library.
+        while let id = dirty.popFirst() {
+            guard let frame = library.frame(id) else { drop(id); keys[id] = nil; stripDevelops[id] = nil; retries[id] = nil; continue }
+            guard let w = wanted(frame) else { drop(id); retries[id] = nil; continue }
+            if copies[id]?.name == w.name { retries[id] = nil; continue }
+            if let retry = retries[id], retry.name == w.name {
+                // Three retries (1/2/4 s), then wait for genuinely new pixels/settings.
+                guard retry.failures <= 3 else { continue }
+                let delay = retry.after.timeIntervalSinceNow
+                if delay > 0 { deferred.insert(id); reconcileSoon(after: delay); continue }
+            } else { retries[id] = nil }
             let url = ImportService.previews.appendingPathComponent(w.name)
             if FileManager.default.fileExists(atPath: url.path) {
-                take(frame.id, Copy(picture: .file(url), of: w.of, key: w.key, name: w.name))
-                continue
+                take(id, Copy(picture: .file(url), of: w.of, key: w.key, name: w.name)); continue
             }
-            if next == nil, !held.contains(frame.id) {
-                next = (frame.id, w.source, w.of, w.key, w.name, frame.edit.adjustments, w.layers, w.marks)
-            }
+            if held.contains(id) { deferred.insert(id); continue }
+            guard canRun() else { deferred.insert(id); reconcileSoon(after: 1); return }
+            make(id, source: w.source, of: w.of, key: w.key, name: w.name, adjustments: frame.edit.adjustments,
+                 layers: w.layers, marks: w.marks)
+            return
         }
-        // A frame gone from the library takes its copy with it.
-        let here = Set(library.frames.map(\.id))
-        for id in copies.keys where !here.contains(id) { drop(id) }
-        keys = keys.filter { here.contains($0.key) }
-        guard let next, making == nil else { return }
-        guard canRun() else { reconcileSoon(after: 1); return }
-        make(next.id, source: next.source, of: next.of, key: next.key, name: next.name, adjustments: next.adjustments, layers: next.layers,
-             marks: next.marks)
     }
 
     private func make(_ id: UUID, source: URL, of stamp: String, key: String, name: String, adjustments: Adjustments,
@@ -246,12 +269,19 @@ final class Layer2Copies {
                 case .success:
                     // Still what the frame wants (it may have moved on meanwhile): taken. Else it goes.
                     if let frame = self.library?.frame(id), let w = self.wanted(frame), w.name == name {
+                        self.retries[id] = nil
                         self.take(id, Copy(picture: .file(target), of: stamp, key: key, name: name))
                         self.log.info("layer 2: an edited copy of \(Log.frame(id), privacy: .public) in \(ms, format: .fixed(precision: 0)) ms")
                     } else {
                         try? FileManager.default.removeItem(at: target)
                     }
                 case .failure(let error):
+                    if let frame = self.library?.frame(id), self.wanted(frame)?.name == name {
+                        let previous = self.retries[id]
+                        let failures = (previous?.name == name ? previous?.failures ?? 0 : 0) + 1
+                        self.retries[id] = Retry(name: name, failures: failures, after: Date().addingTimeInterval(pow(2, Double(min(failures - 1, 2)))))
+                        if failures <= 3 { self.dirty.insert(id) }
+                    }
                     self.log.error("layer 2: no edited copy of \(Log.frame(id), privacy: .public): \(String(describing: error), privacy: .public)")
                 }
                 self.reconcileSoon(after: 0.1)
@@ -262,12 +292,14 @@ final class Layer2Copies {
     private func take(_ id: UUID, _ copy: Copy) {
         let old = copies[id]
         copies[id] = copy
+        copyCell(id).value = copy
         if let old, old.name != copy.name, let url = old.picture.fileURL {
             worker.async { try? FileManager.default.removeItem(at: url) }
         }
     }
 
     private func drop(_ id: UUID) {
+        copyCell(id).value = nil
         guard let old = copies.removeValue(forKey: id), let url = old.picture.fileURL else { return }
         worker.async { try? FileManager.default.removeItem(at: url) }
     }

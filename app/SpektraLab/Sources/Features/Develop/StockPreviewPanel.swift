@@ -88,34 +88,12 @@ struct FilmLabKeptStockPanel<Content: View>: View, Equatable {
         // Keep that layer even before the first cached drawing, so a launch in 个性化 can animate its first 冲洗.
         .transaction { $0.animation = nil; $0.disablesAnimations = true }
         .compositingGroup()
-        .modifier(FilmLabKeptStockArrival(gone: shown ? 0 : 1, shown: shown, arriving: arriving))
-        .animation(shown && arriving ? FilmLabModeMotion.animation(reduce: FilmLabModeMotion.calm) : nil, value: shown)
+        .modifier(FilmLabKeptStockArrival(shown: shown, arriving: arriving))
         .allowsHitTesting(shown)
         .accessibilityHidden(!shown)
         // pauseRequests() above is plain storage; observable image releases happen outside body evaluation.
         .onChange(of: shown) { _, on in if !on { memory.activity.release() } }
         .onDisappear { memory.activity.pauseRequests(); memory.activity.release() }
-    }
-}
-
-/// Only the already-composited drawing interpolates; hiding cuts even if an arrival was still running.
-private struct FilmLabKeptStockArrival: ViewModifier, Animatable {
-    var gone: CGFloat
-    let shown: Bool
-    let arriving: Bool
-
-    var animatableData: CGFloat {
-        get { gone }
-        set { gone = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        let opacity = !shown ? 0 : arriving ? FilmLabModeMotion.opacity(gone: gone, leaving: false) : 1
-        let shift: CGFloat = shown && arriving && !FilmLabModeMotion.calm ? 28 * FilmLabModeMotion.direction * gone : 0
-        let _ = FilmLabColumnProbe.motion("keptStock", gone: gone, opacity: opacity, phase: shown ? "arriving" : "hidden")
-        // Drawn shifted, not laid out shifted: an `.offset` reran the panel's GeometryReader, which rebuilt the
-        // whole drawing every frame of the arrival (`FilmLabModeSlideEffect`).
-        content.opacity(opacity).visualEffect { [shift] effect, _ in effect.offset(x: shift) }
     }
 }
 
@@ -241,7 +219,11 @@ struct StockPreviewPanel: View {
     private var prefs: DevelopPanelPrefs { .shared }
     private var filmFolded: Bool { foldable && prefs.filmRowCollapsed }
     private var paperFolded: Bool { foldable && prefs.paperRowCollapsed }
+    @Environment(\.accessibilityReduceMotion) private var reduceSections
     @State private var visible: Set<String> = []
+    // Keep demand through the fold; the clipped body's cancellable delay releases it afterwards.
+    @State private var filmClosing = false
+    @State private var paperClosing = false
     /// The shelf each strip is narrowed to (`StockShelf`) by kind; All when the page opens. Favourites is the row's
     /// own and stays once chosen (`StockShelfMemory`), so the shelf a row shows is `filmShelf` / `paperShelf`.
     @State private var filmKind = StockShelf.all
@@ -297,9 +279,8 @@ struct StockPreviewPanel: View {
         .onChange(of: paperShelf) { _, _ in show() }
         // A star put on or taken off changes what the Favourites shelf holds.
         .onChange(of: StockPersonal.shared.revision) { _, _ in show() }
-        // A folded strip's cards are not on screen: they are not asked for.
-        .onChange(of: filmFolded) { _, folded in if folded { visible.subtract(filmCards.map(\.slot)) } }
-        .onChange(of: paperFolded) { _, folded in if folded { visible.subtract(paperCards.map(\.slot)) } }
+        .onChange(of: filmFolded) { _, folded in filmClosing = folded && room != nil; show() }
+        .onChange(of: paperFolded) { _, folded in paperClosing = folded && room != nil; show() }
         // SwiftUI may retain this panel and its unchanged geometry when a
         // different step covers it. Keep the viewport, but release the card
         // references/jobs; on return no preference change is guaranteed.
@@ -346,8 +327,10 @@ struct StockPreviewPanel: View {
     /// What the two heights are decided in (`StripSplit`): the room the column shows, the two headers and the open
     /// strips' grips, each strip from a maker's header over one row to its cards, and what is left on screen under
     /// strips nobody dragged — Decode's header and its shortest part (its header alone when folded), the switch.
-    private var gridRoom: StripSplit.Room {
-        let w = Double(width)
+    private var gridRoom: StripSplit.Room { gridRoom(filmFolded: filmFolded, paperFolded: paperFolded) }
+
+    private func gridRoom(filmFolded: Bool, paperFolded: Bool) -> StripSplit.Room {
+        let w = Double(max(0, width - 8))
         func section(_ cards: [StockPreviewCard], folded: Bool, dragged: Double?, standard: Double) -> StripSplit.Section {
             let groups = memo.groups(cards).map { (headed: !$0.brand.isEmpty, count: $0.cards.count) }
             return .init(open: !folded, min: StockGridRule.minHeight(width: w),
@@ -357,8 +340,8 @@ struct StockPreviewPanel: View {
         let grips = (filmFolded ? 0 : StripSplitGrip.height + StockShelfChips.height) + (paperFolded ? 0 : StripSplitGrip.height)
         let decodeLeast: CGFloat = decode == nil ? 60 : prefs.decodeCollapsed ? DecodeSection.foldedHeight : DecodeSection.stackedHeight
         let foot = (session.pair == nil ? Self.switchHeight : 0) + (status == nil ? 0 : StatusFoot.height)
-        return StripSplit.Room(room: Double(room ?? 0), chrome: Double(2 * header + grips), lead: Double(header + StripSplitGrip.height),
-                               restMin: Double(decodeLeast + foot),
+        return StripSplit.Room(room: Double(room ?? 0), chrome: Double(2 * header + grips + 12), lead: Double(header + StripSplitGrip.height),
+                               restMin: Double(decodeLeast + foot + (decode == nil ? 0 : 6)),
                                film: section(filmCards, folded: filmFolded, dragged: heights.film, standard: StockGridRule.defaultFilm(width: w)),
                                paper: section(paperCards, folded: paperFolded, dragged: heights.paper, standard: StockGridRule.defaultPaper(width: w)))
     }
@@ -373,41 +356,58 @@ struct StockPreviewPanel: View {
     private var gridColumn: some View {
         let layout = gridRoom
         let split = StripSplit.resolve(layout)
+        // A folded grid still gets its expanded viewport. StripSplit correctly returns zero for
+        // layout, but feeding that zero into the retained grid would unmount rows/forget images.
+        let filmHeight = filmFolded ? StripSplit.resolve(gridRoom(filmFolded: false, paperFolded: paperFolded)).film : split.film
+        let paperHeight = paperFolded ? StripSplit.resolve(gridRoom(filmFolded: filmFolded, paperFolded: false)).paper : split.paper
         return VStack(spacing: 0) {
             // FilmLab 暗房 (design A): the film's shelves as a row of chips under its header, not a menu.
-            ColumnSectionHeader(title: L("Film"), folded: filmFolded, id: "film", value: chosenText(0),
+            VStack(spacing: 0) {
+            FilmLabSectionHeader(title: L("Film"), folded: filmFolded, id: "film", value: chosenText(0),
                                 toggleFold: { prefs.filmRowCollapsed.toggle() }) {
                 if let crop { cropButton(crop).rowEnabled(appliesFilm) }
             }
             .filmLabColumnTag("stock.firstSection")
             .filmLabColumnSection(.film)
-            if !filmFolded {
+            FilmLabStockFoldBody(open: !filmFolded,
+                                 height: filmHeight + StockShelfChips.height + StripSplitGrip.height,
+                                 didClose: { filmClosing = false; show() }) { fullHeight in
                 StockShelfChips(shelves: StockShelf.film, shelf: memory.binding(.film, kind: $filmKind), all: memo.films)
                     .rowEnabled(appliesFilm)
-                filmGrid.frame(height: split.film).rowEnabled(appliesFilm)
+                filmGrid.frame(height: max(0, fullHeight - StockShelfChips.height - StripSplitGrip.height)).rowEnabled(appliesFilm)
                 grip(.film, layout, shown: split.film).filmLabColumnSection(.film)
             }
-            ColumnSectionHeader(title: L("Paper"), folded: paperFolded, id: "paper", value: chosenText(1),
+            }
+            .filmLabAdjustmentCard()
+            VStack(spacing: 0) {
+            FilmLabSectionHeader(title: L("Paper"), folded: paperFolded, id: "paper", value: chosenText(1),
                                 toggleFold: { prefs.paperRowCollapsed.toggle() }) {
                 paperPill(small: true).rowEnabled(appliesFilm)
             }
             .filmLabColumnSection(.paper)
-            if !paperFolded {
-                paperGrid.frame(height: split.paper).rowEnabled(appliesFilm)
+            FilmLabStockFoldBody(open: !paperFolded, height: paperHeight + StripSplitGrip.height,
+                                 didClose: { paperClosing = false; show() }) { fullHeight in
+                paperGrid.frame(height: max(0, fullHeight - StripSplitGrip.height)).rowEnabled(appliesFilm)
                 grip(.paper, layout, shown: split.paper).filmLabColumnSection(.paper)
             }
+            }
+            .filmLabAdjustmentCard()
             rest
         }
+        // All three folds change the film/paper split. Scope this below the kept panel's animation firewall.
+        .animation(reduceSections || FilmLabModeMotion.calmCheck ? nil : FilmLabSectionMotion.animation(false),
+                   value: [filmFolded, paperFolded, prefs.decodeCollapsed])
+        .transaction { $0.disablesAnimations = false }
     }
 
     // A new shelf is a new grid: it starts at its chosen card, or at its first.
     private var filmGrid: some View {
         StockGrid(session: session, strip: strip, cards: filmCards, selected: session.edit.params.filmStock,
-                  width: width, name: "film", visible: $visible, active: appliesFilm, panelActivity: activity, panelVisit: panelVisit).id(filmShelf)
+                  width: max(0, width - 8), name: "film", visible: $visible, active: appliesFilm, panelActivity: activity, panelVisit: panelVisit).id(filmShelf)
     }
     private var paperGrid: some View {
         StockGrid(session: session, strip: strip, cards: paperCards, selected: chosenPaper,
-                  width: width, name: "paper", visible: $visible, serves: serves, active: appliesFilm, panelActivity: activity, panelVisit: panelVisit).id(paperShelf)
+                  width: max(0, width - 8), name: "paper", visible: $visible, serves: serves, active: appliesFilm, panelActivity: activity, panelVisit: panelVisit).id(paperShelf)
     }
 
     /// A strip's grip, under its cards: it sizes the strip above it and nothing else (`StripSplit.drag`). Each step
@@ -434,7 +434,6 @@ struct StockPreviewPanel: View {
             .accessibilityIdentifier("v5.develop.apply-film")
         if foldable {
             VStack(spacing: 0) {
-                FoldRule()
                 HStack {
                     Text(L("Apply Film Emulation")).font(Theme.Font.ui(12.5, .semibold)).foregroundStyle(Theme.text)
                         .lineLimit(1)
@@ -444,6 +443,7 @@ struct StockPreviewPanel: View {
                 .padding(.horizontal, 16)
                 .frame(height: FoldHeader<EmptyView, EmptyView>.height)
             }
+            .filmLabAdjustmentCard()
         } else {
             HStack {
                 Text(L("Apply Film Emulation")).font(Theme.Font.ui(13, .semibold)).foregroundStyle(Theme.text)
@@ -520,7 +520,9 @@ struct StockPreviewPanel: View {
         guard appliesFilm else { release(); return }
         activity.claim(strip, by: client)
         if strip.edit != session.edit { strip.edit = session.edit }
-        StripClients.show(cards.filter { visible.contains($0.slot) }, on: strip, by: client)
+        StripClients.show(cards.filter {
+            visible.contains($0.slot) && ($0.strip == .film ? !filmFolded || filmClosing : !paperFolded || paperClosing)
+        }, on: strip, by: client)
     }
 
     private func release() { activity.release() }

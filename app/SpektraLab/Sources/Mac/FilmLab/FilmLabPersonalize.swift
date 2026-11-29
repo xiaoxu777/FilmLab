@@ -7,8 +7,8 @@
 //
 //  The column (`FilmLabPersonalizeColumn`) is three sections, each a name with a switch and, when on, its choices as
 //  pictures (the owner, of the old export presets: "用户不会去看这些小方块。视觉上就要对"):
-//  - **片边** (`FilmLabEdgeSection`): this photo drawn in each film format, three across; 专业版 adds the filter, the edge
-//    tools and 调整取景. 底片画幅 belongs with 颗粒·光晕 in the grading column (`FilmLabGradeTabs`).
+//  - **片边** (`FilmLabEdgeSection`): this photo drawn in each film format, three across, with the filter in both versions;
+//    专业版 adds the edge tools. 底片画幅 belongs with 颗粒·光晕 in the grading column (`FilmLabGradeTabs`).
 //  - **日期后背**: the faces as cards, the corner, the size and the brightness (`DateStepPanel(flat:)`).
 //  - **水印** (`FilmLabMarkSection`): the library's marks as tiles, a mark made from typed text, where it sits, how big.
 //  Under them, when the export will take more than this picture, one row puts all three onto the others.
@@ -40,6 +40,13 @@ struct FilmLabPersonalizeColumn: View {
     @State private var checkScrollRoom: CGFloat = 0
 
     private var single: Bool { frame.pair == nil && session.pair == nil }
+    private var checkScrollTarget: String? {
+        if FilmLabPersonalizeCheck.datePosition {
+            let back = session.edit.dateBack, edge = session.edit.filmEdge
+            return FilmEdgeOptions.corner(back, edge) && back.prints(back.style, filmEdge: edge) ? "date-position" : "date-back"
+        }
+        return FilmLabPersonalizeCheck.scrollTarget
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,12 +61,13 @@ struct FilmLabPersonalizeColumn: View {
                         if session.takesWatermarks { FilmLabMarkSection(session: session, frame: frame, width: width) }
                     }
                     .frame(maxWidth: .infinity, alignment: .top)
-                    .padding(.bottom, FilmLabPersonalizeCheck.scrollTarget == nil ? 12 : max(12, checkScrollRoom))
+                    .padding(.bottom, checkScrollTarget == nil ? 12 : max(12, checkScrollRoom))
                 }
                 .scrollIndicators(.hidden)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { if FilmLabPersonalizeCheck.scrollTarget != nil { checkScrollRoom = $0 } }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { if checkScrollTarget != nil { checkScrollRoom = $0 } }
                 .task(id: frame.id) {
-                    guard let target = FilmLabPersonalizeCheck.scrollTarget,
+                    await FilmLabPersonalizeCheck.applyDate(session, frame: frame)
+                    guard let target = checkScrollTarget,
                           await FilmLabPersonalizeCheck.settle(session, frameID: frame.id) else { return }
                     // Edge edits can change the heights above the requested section; let that layout finish too.
                     guard await FilmLabPersonalizeCheck.settle(session, frameID: frame.id),
@@ -81,6 +89,7 @@ struct FilmLabPersonalizeSection<Content: View>: View {
     let symbol: String
     /// What it is set to, under the name ("135 · 整条"); nil while off.
     var value: String? = nil
+    var offValue: String? = nil
     @Binding var isOn: Bool
     var enabled = true
     let id: String
@@ -96,7 +105,7 @@ struct FilmLabPersonalizeSection<Content: View>: View {
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(Theme.Font.ui(15, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                    Text(isOn ? (value ?? L("On")) : L("Off"))
+                    Text(isOn ? (value ?? L("On")) : (offValue ?? L("Off")))
                         .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim).lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 8)
@@ -147,6 +156,7 @@ struct FilmLabDateSection: View {
     var body: some View {
         FilmLabPersonalizeSection(title: L("Date Back"), symbol: "calendar",
                                   value: back.style.label,
+                                  offValue: printsNothing ? L("This camera prints no date") : nil,
                                   isOn: Binding(get: { back.active && !printsNothing && appliesFilm }, set: { setDate($0) }),
                                   enabled: appliesFilm && !printsNothing, id: "date-back") {
             DateStepPanel(frame: frame, draft: FilmLabEdgeDraft.binding(session), control: .constant(.corner), width: width,
@@ -170,6 +180,7 @@ struct FilmLabDateSection: View {
     }
 
     private func pickFace(_ face: DateBackFace) {
+        guard FilmEdgeOptions.face(face, back, edge) else { return }
         var b = back
         b.tap(face)
         guard b != back else { return }

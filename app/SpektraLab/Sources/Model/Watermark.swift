@@ -73,18 +73,22 @@ struct WatermarkPlacement: Codable, Equatable, Hashable, Sendable, Identifiable 
     /// 填充 (the owner, 2026-11-16: "native style or new filled color"): nil draws the PNG's own colours
     /// (原样); a colour fills the mark's alpha with it, "#RRGGBB" in sRGB (`WatermarkFill`). Written only when set.
     var fill: String? = nil
+    /// A soft dark shadow, baked with the mark by the shared Swift compositor; old placements default off.
+    var shadow = false
 
     init(id: UUID = UUID(), mark: UUID, stage: WatermarkStage = .full, anchor: DateBackCorner = .br,
-         dx: Double, dy: Double, size: Double, rotation: Double = 0, opacity: Double = 1, on: Bool = true, fill: String? = nil) {
+         dx: Double, dy: Double, size: Double, rotation: Double = 0, opacity: Double = 1, on: Bool = true, fill: String? = nil,
+         shadow: Bool = false) {
         self.id = id; self.mark = mark; self.stage = stage; self.anchor = anchor
         self.dx = dx; self.dy = dy; self.size = size; self.rotation = rotation; self.opacity = opacity; self.on = on
         self.fill = WatermarkFill.normalised(fill)
+        self.shadow = shadow
     }
 
     /// The keys as they are written: nine always, and `on` and `fill` only when not at rest.
     enum CodingKeys: String, CodingKey {
         case id = "id", mark = "mark", stage = "stage", anchor = "anchor", dx = "dx", dy = "dy", size = "size",
-            rotation = "rotation", opacity = "opacity", on = "on", fill = "fill"
+            rotation = "rotation", opacity = "opacity", on = "on", fill = "fill", shadow = "shadow"
     }
 
     /// Lenient where a newer build might write a word this one does not know (a stage, a corner): it falls back
@@ -103,6 +107,7 @@ struct WatermarkPlacement: Codable, Equatable, Hashable, Sendable, Identifiable 
         on = (try? c.decodeIfPresent(Bool.self, forKey: .on)) ?? true
         // A word this build cannot read as a colour draws the PNG's own (and is not written back).
         fill = WatermarkFill.normalised((try? c.decodeIfPresent(String.self, forKey: .fill)) ?? nil)
+        shadow = (try? c.decodeIfPresent(Bool.self, forKey: .shadow)) ?? false
     }
 
     /// The nine keys, every one of them, as a synthesised coder writes them; `on` only when off.
@@ -119,6 +124,7 @@ struct WatermarkPlacement: Codable, Equatable, Hashable, Sendable, Identifiable 
         try c.encode(opacity, forKey: .opacity)
         if !on { try c.encode(on, forKey: .on) }
         if let fill { try c.encode(fill, forKey: .fill) }
+        if shadow { try c.encode(shadow, forKey: .shadow) }
     }
 
     /// The same place, size, turn and opacity of the same mark: what a paste compares, ids aside.

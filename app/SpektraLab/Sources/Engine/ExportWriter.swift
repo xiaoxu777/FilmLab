@@ -42,11 +42,24 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import os
+
+#if canImport(UIKit)
+struct ExportEncodingAdmission: Equatable, Sendable {
+    var reserve: CostEstimate
+    var frontend: FrontendState
+    var tuning: BudgetTuning
+}
+#endif
 
 /// What an export job makes of its develop, and where: captured when the job
 /// is submitted, and acted on by the engine's host when the render lands
 /// (`EngineHost.deliver`).
 struct ExportOrder: Equatable, Sendable {
+    #if canImport(UIKit)
+    /// App scheduling stays out of the standalone macOS writer/self-test dependency graph.
+    var encodingAdmission: ExportEncodingAdmission? = nil
+    #endif
     var format: ExportRecipe.Format
     var colour: ExportRecipe.Colour
     var quality: Int
@@ -317,3 +330,162 @@ enum ExportWriter {
         return out
     }
 }
+
+#if canImport(UIKit)
+protocol ImageEncodingWork: AnyObject, Sendable {
+    var reservedBytes: UInt64 { get }
+    func perform()
+}
+/// The image's provider owns an independent output MTLBuffer (OutputTransform.image), or owned
+/// turned/cropped storage. It never borrows the engine result. Only the worker reads/releases image;
+/// cancellation and the result are lock protected. ImageIO itself cannot be interrupted mid-finalize.
+final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
+    private var image: CGImage?
+    private let order: ExportOrder
+    private let map: HDRGainMap.Attachment?
+    let reservedBytes: UInt64
+    private let lock = NSLock()
+    private let done = DispatchGroup()
+    private var cancelled = false
+    private var started = false
+    private var outcome: ExportOutcome?
+    private var detail: String?
+    private var retryable = false
+    init(image: CGImage, order: ExportOrder, map: HDRGainMap.Attachment?) {
+        self.image = image; self.order = order; self.map = map
+        reservedBytes = UInt64(image.bytesPerRow * image.height) * 3 + UInt64(map?.map.codes.count ?? 0) * 2 + (64 << 20)
+        done.enter()
+    }
+    func cancel() {
+        lock.lock(); cancelled = true
+        let result = outcome
+        if result != nil { outcome = .failed("Stopped") }
+        lock.unlock()
+        if case .written(let w)? = result { try? FileManager.default.removeItem(at: w.url) }
+    }
+    var result: ExportOutcome? { lock.lock(); defer { lock.unlock() }; return outcome }
+    var failureDetail: String? { lock.lock(); defer { lock.unlock() }; return detail }
+    var needsSerialRetry: Bool { lock.lock(); defer { lock.unlock() }; return retryable && !cancelled }
+    func value() async -> ExportOutcome {
+        await withCheckedContinuation { c in
+            done.notify(queue: .global(qos: .userInitiated)) { [self] in c.resume(returning: result ?? .failed("The file was not written")) }
+        }
+    }
+    @discardableResult func run() -> ExportOutcome {
+        // Admission failure and worker completion share one ticket: only one initial encode may run.
+        lock.lock(); let alreadyStarted = started; started = true; lock.unlock()
+        if alreadyStarted { done.wait(); return result ?? .failed("The file was not written") }
+        let made = encode()
+        // A failed write keeps its owned pixels for one serial retry, bounded by the batch's
+        // three flights. Live memory admission sees these retained pixels while it drains.
+        lock.lock(); let retry = retryable && !cancelled; lock.unlock()
+        if !retry { image = nil }
+        let final = accept(made)
+        done.leave(); return final
+    }
+    /// Only after value() completed and other encoders drained, on the serial engine lane.
+    func retrySerial() -> ExportOutcome {
+        lock.lock(); let retry = retryable && !cancelled; retryable = false; lock.unlock()
+        guard retry else { return result ?? .failed("Stopped") }
+        let made = encode()
+        image = nil
+        lock.lock(); retryable = false; lock.unlock()
+        return accept(made)
+    }
+    private func encode() -> ExportOutcome {
+        autoreleasepool {
+            lock.lock(); let stopped = cancelled; lock.unlock()
+            guard !stopped, let image else { return .failed("Stopped") }
+            do {
+                let written: ExportWriter.Written
+                do {
+                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
+                                                     metadataFrom: order.metadataFrom, gainMap: map, layout: order.hdrLayout)
+                } catch where map != nil {
+                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url, metadataFrom: order.metadataFrom)
+                }
+                #if DEBUG
+                if let map, written.hdr != nil { HDRGainMap.exportWitness?(written.url, map) }
+                #endif
+                Log.note(.export, "file encoded", ["write_s": written.seconds, "phases": written.phases, "hdr": written.hdr ?? "none"])
+                Logger(subsystem: "com.spektralab.mac", category: "export").info("encoded \(self.order.url.lastPathComponent, privacy: .public) in \(written.seconds) s")
+                return .written(written)
+            } catch {
+                let message = String(describing: error)
+                lock.lock(); detail = message
+                if let failure = error as? ExportWriter.Failure, case .write = failure { retryable = true }
+                lock.unlock()
+                Log.error(.export, "file encoding failed", ["file": order.url.lastPathComponent, "why": message])
+                Logger(subsystem: "com.spektralab.mac", category: "export").error("encoding \(self.order.url.lastPathComponent, privacy: .public) failed: \(message, privacy: .public)")
+                return .failed((error as? ExportWriter.Failure)?.text ?? "The file could not be written")
+            }
+        }
+    }
+    private func accept(_ made: ExportOutcome) -> ExportOutcome {
+        lock.lock()
+        if cancelled {
+            if case .written(let w) = made { try? FileManager.default.removeItem(at: w.url) }
+            outcome = .failed("Stopped")
+        } else {
+            outcome = made
+            if case .written = made { detail = nil }
+        }
+        let final = outcome!
+        lock.unlock()
+        return final
+    }
+    func perform() { _ = run() }
+}
+
+/// Separate pools still account for each other's retained pixels and codec scratch.
+final class ImageEncodingReservations: @unchecked Sendable {
+    private let lock = NSLock()
+    private let workers = DispatchGroup()
+    private var bytes: UInt64 = 0
+    func reserve(_ count: UInt64, admission: ExportEncodingAdmission) -> Bool {
+        let budget = MemoryBudget.compute(MemoryProbe.read(), frontend: admission.frontend, tuning: admission.tuning, asked: true)
+        lock.lock(); defer { lock.unlock() }
+        var price = admission.reserve
+        price.peakBytes += bytes + count; price.phoneBytes += bytes + count
+        guard budget.fits(price) else { return false }
+        bytes += count; workers.enter(); return true
+    }
+    func release(_ count: UInt64) {
+        lock.lock(); bytes -= count; lock.unlock(); workers.leave()
+    }
+    func waitUntilIdle() { workers.wait() }
+}
+
+/// Two slots per purpose. A full pool refuses admission, never the item: the caller drains and
+/// performs the same ticket on the serial engine lane, preserving the old low-memory path.
+final class ExportEncodingQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = 0
+    private let reservations: ImageEncodingReservations
+    private let queue: OperationQueue
+    init(name: String, reservations: ImageEncodingReservations) {
+        self.reservations = reservations
+        queue = OperationQueue(); queue.name = name; queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+    }
+    func submit<Work: ImageEncodingWork>(_ work: Work, admission: ExportEncodingAdmission) -> Bool {
+        lock.lock()
+        guard active < 2, reservations.reserve(work.reservedBytes, admission: admission) else { lock.unlock(); return false }
+        active += 1; lock.unlock()
+        queue.addOperation { [self, work] in
+            work.perform()
+            lock.lock(); active -= 1; lock.unlock()
+            reservations.release(work.reservedBytes)
+        }
+        return true
+    }
+    func serial(_ work: ExportEncodingWork) -> ExportOutcome {
+        // A rejected third encoder must not run beside two workers, nor evade the memory check.
+        // Delivery is serial on the engine lane, so no new worker can be admitted during this wait.
+        reservations.waitUntilIdle()
+        return work.run()
+    }
+    func waitUntilIdle() { reservations.waitUntilIdle() }
+}
+
+#endif

@@ -48,7 +48,7 @@ struct DevelopWorkspace: View {
     var navigation: DevelopPageNavigation { session.pageNavigation }
     var hasOriginal: Bool { frame.originalPicture != nil || session.developed != nil || frame.developed != nil }
     var pair: HalfFramePair? { FeatureFlags.halfFramePair ? session.pair : nil }
-    var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
+    var motion: Animation? { FilmLabSpring.reduced(reduceMotion) ? nil : FilmLabSpring.slide(reduce: false) }
 
     var body: some View {
         #if DEBUG && SPK_ENGINE

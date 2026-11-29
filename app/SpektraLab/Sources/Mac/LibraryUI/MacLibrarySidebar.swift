@@ -57,7 +57,7 @@ struct MacLibrarySidebar: View {
             }
             // The previews under way (a paste's, the Light Table's, Export's): how many, and Stop
             // (2026-11-05). Their tiles carry the ring; stopped, they keep the old preview, marked.
-            if library.developingCount > 0 { developingLine }
+            OwnReads { if library.developingCount > 0 { developingLine } }
             Rectangle().fill(Theme.wall).frame(height: 1)
             bottomBar.filmLabArrive(13)
         }
@@ -163,11 +163,11 @@ struct MacLibrarySidebar: View {
                 .padding(.vertical, MacMetric.pt(6))
                 .filmLabArrive(1)
             ScrollView {
-                FilmLabRollFilters(rows: store.images)
+                FilmLabRollFilters()
                     .padding(.bottom, MacMetric.pt(8))
             }
             .scrollIndicators(.automatic)
-            chosenFoot.filmLabArrive(12)
+            OwnReads { chosenFoot }.filmLabArrive(12)
         }
         // The whole project, whatever collection of its tree was chosen before the tree left the sidebar.
         .task(id: store.selectedSourceID) { await showWholeProject() }
@@ -265,7 +265,10 @@ struct MacLibrarySidebar: View {
         var size = i.url.pathExtension.uppercased()
         if let s = i.pixelSize, s.width > 0 { size = "\(s.width) × \(s.height) · " + size }
         rows.append((L("Size"), size))
-        if let d = i.develop {
+        let develop = i.develop.map { info in
+            library.presentationFrame(info.frameID).map { CatalogSourcesStore.developInfo($0) } ?? info
+        }
+        if let d = develop {
             rows.append((L("Film"), [d.film, d.paper].compactMap { $0 }.joined(separator: " → ")))
         } else {
             rows.append((L("Film"), L("Not developed")))
@@ -660,7 +663,10 @@ struct MacLibrarySidebar: View {
         rows.append((L("Colour Label"), MacWords.colorName(i.colorLabel?.rawValue ?? 0)))
         // Which of the image's variants this cell is (PRD-G §3), as the badge line numbers it.
         if i.variantCount > 1 { rows.append((L("Variant"), L("\(i.variantNumber) of \(i.variantCount)"))) }
-        if let d = i.develop {
+        let develop = i.develop.map { info in
+            library.presentationFrame(info.frameID).map { CatalogSourcesStore.developInfo($0) } ?? info
+        }
+        if let d = develop {
             rows.append((L("Film"), [d.film, d.paper].compactMap { $0 }.joined(separator: " · ")))
         } else {
             rows.append((L("Film"), L("Not developed")))

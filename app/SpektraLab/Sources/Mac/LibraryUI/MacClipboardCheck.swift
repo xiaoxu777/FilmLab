@@ -388,13 +388,14 @@ enum MacClipboardCheck {
                 await MacLibraryActions.shared.pastesLanded()
                 probing = false
                 await probe.value
-                let queued = manyFrames().filter { $0.develop.isBusy || !model.darkroom.needsDevelop($0) }.count
+                let queued = manyFrames().filter { $0.develop.isBusy || MacLibraryActions.shared.previewIsOwed($0.id) || !model.darkroom.needsDevelop($0) }.count
                 let sorted = lags.sorted()
                 r.note("Develop Previews over \(many)", ["asked": asked, "fed_after_s": Date().timeIntervalSince(t1), "queued_or_fresh": queued,
                                                         "main_lag_worst_ms": (sorted.last ?? 0) * 1000,
                                                         "main_lag_p95_ms": (sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, sorted.count * 95 / 100)]) * 1000,
                                                         "lag_samples": lags.count])
-                r.check(asked == many && queued == many, "Develop Previews queues every one owed (\(asked) asked, \(queued) queued or made)")
+                r.check(previewJobs() <= 5, "the preview feed holds at most five jobs (\(previewJobs()))")
+                r.check(asked == many && queued == many, "Develop Previews retains every one owed (\(asked) asked, \(queued) owed, queued or made)")
 
                 // 9c. While they develop: the main thread's lag over 5 s of it.
                 var steady: [Double] = []

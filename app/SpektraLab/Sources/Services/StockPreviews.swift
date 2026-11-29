@@ -98,6 +98,7 @@ final class StockStrip {
     @ObservationIgnored weak var owner: StockPreviews?
     /// Each shown card's plan for the edit as it stands (`EngineRouter.cardPlan`); nil: none can be made.
     @ObservationIgnored fileprivate var plans: [String: EngineRouter.CardPlan?] = [:]
+    @ObservationIgnored fileprivate var feedPlan: EngineRouter.CardPlan?
     @ObservationIgnored fileprivate var lastShown = Date.distantPast
     @ObservationIgnored fileprivate var settling: Task<Void, Never>?
     @ObservationIgnored fileprivate var editPending = false
@@ -144,9 +145,11 @@ final class StockStrip {
 
     /// Ask again for what could not be made: the original has come from Photos.
     func refresh() {
-        plans = [:]
-        for (id, state) in states where state == .failed { states[id] = .rendering(previous: nil) }
         owner?.retry(self)
+    }
+
+    fileprivate func resetFailures() {
+        for (id, state) in states where state == .failed { states[id] = .rendering(previous: nil) }
     }
 
     fileprivate func set(_ card: StockPreviewCard, _ state: StockPreviewState) {
@@ -175,6 +178,8 @@ final class StockPreviews {
     /// `Previews/Stocks`; nil keeps nothing on disk (the drawings' library, a test).
     @ObservationIgnored let folder: URL?
     @ObservationIgnored private var strips: [LibraryFrame.ID: StockStrip] = [:]
+    @ObservationIgnored private var refreshes: [LibraryFrame.ID: StockStrip] = [:]
+    @ObservationIgnored private var pumpPending = false
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "strips")
 
     // memory
@@ -274,7 +279,16 @@ final class StockPreviews {
     /// same. Told whenever what the cards are opened from may have moved.
     private func feed(_ strip: StockStrip) {
         guard let frame = library.frame(strip.frameID) else { return }
-        darkroom.feedStrip(source, frame: frame.id, plan: darkroom.cardPlan(frame, edit: strip.edit))
+        let plan = darkroom.cardPlan(frame, edit: strip.edit)
+        // Compare the whole plan, including source/decode/piece/lens, rather than just the edit or developed stamp.
+        // A stamp callback for the same pixels must not throw away every visible card's already-prepared wire.
+        if plan != strip.feedPlan {
+            strip.plans = [:]
+            for f in inFlight where f.frame == strip.frameID { scheduler.cancel(f.job) }
+            strip.feedPlan = plan
+        }
+        // Even an unchanged plan is re-fed: Photos may just have made the same source readable again.
+        darkroom.feedStrip(source, frame: frame.id, plan: plan)
     }
 
     // MARK: what the strips tell
@@ -289,10 +303,9 @@ final class StockPreviews {
     fileprivate func resume() { pump() }
 
     fileprivate func retry(_ strip: StockStrip) {
-        let prefix = strip.frameID.uuidString + "|"
-        failed = Set(failed.filter { !$0.hasPrefix(prefix) })
-        feed(strip)
-        shownChanged(strip)
+        guard strips[strip.frameID] === strip else { return }
+        refreshes[strip.frameID] = strip
+        pump()
     }
 
     fileprivate func editChanged(_ strip: StockStrip) {
@@ -326,6 +339,7 @@ final class StockPreviews {
         strip.settling?.cancel(); strip.settling = nil; strip.editPending = false
         strip.pageWait?.cancel(); strip.pageWait = nil
         strips[strip.frameID] = nil
+        refreshes[strip.frameID] = nil
         darkroom.feedStrip(nil, frame: strip.frameID, plan: nil)
         for f in inFlight where f.frame == strip.frameID { scheduler.cancel(f.job) }
         if run?.frame == strip.frameID { endRun("left") }
@@ -394,6 +408,28 @@ final class StockPreviews {
     /// The next card to make, or to read back: from the strips shown last, in
     /// the order their cards are on screen. Two cards in the scheduler at most (`depth`).
     private func pump() {
+        // Appearance, visible rows and the page's stamp/source callbacks can all arrive in one update. Prepare
+        // their final inputs once on the next main turn, before doing any cache publication or scheduler work.
+        guard !pumpPending else { return }
+        pumpPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pumpPending = false
+            let refreshes = self.refreshes
+            self.refreshes = [:]
+            for strip in refreshes.values where self.strips[strip.frameID] === strip {
+                let prefix = strip.frameID.uuidString + "|"
+                self.failed = Set(self.failed.filter { !$0.hasPrefix(prefix) })
+                // Negative plans and failed makes must be retried even if the source's name has not moved.
+                strip.plans = strip.plans.filter { $0.value != nil }
+                strip.resetFailures()
+                self.feed(strip)
+            }
+            self.pumpNow()
+        }
+    }
+
+    private func pumpNow() {
         // FilmLab: no card while a finger is on a control, and the one being made gives way as the finger lands. The
         // canvas has the GPU to itself for as long as the drag lasts; the frontend's change back to idle wakes this
         // (`observeFrontend`), and a cancelled card is asked for again then.

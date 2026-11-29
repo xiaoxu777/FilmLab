@@ -14,9 +14,9 @@ struct PressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var calm
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed && !calm ? scale : 1)
+            .scaleEffect(configuration.isPressed && !FilmLabSpring.reduced(calm) ? scale : 1)
             .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(FilmLabSpring.press(reduce: calm), value: configuration.isPressed)
     }
 }
 

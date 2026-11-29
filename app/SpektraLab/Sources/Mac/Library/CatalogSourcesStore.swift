@@ -20,6 +20,13 @@ import Observation
 import UIKit
 import UniformTypeIdentifiers
 
+/// A row list's identity and actionable metadata, separate from its frequently changing develop columns.
+struct MacLibraryRowsRevision: Equatable, Sendable {
+    var identities: Int
+    var metadata: Int
+    var filter = 0
+}
+
 @MainActor
 @Observable
 final class CatalogSourcesStore: MacLibraryData {
@@ -31,17 +38,72 @@ final class CatalogSourcesStore: MacLibraryData {
     private(set) var selectedCollectionID: MacCollection.ID?
     private(set) var watchedFolders: [MacWatchedFolder] = []
     private(set) var query = MacImageQuery.remembered()
-    private(set) var images: [MacImage] = []
+    private(set) var images: [MacImage] = [] { didSet { rowsPublished(previous: oldValue) } }
+    private(set) var actionRows: [MacImage] = []
+    private(set) var rowIdentityRevision = 0
+    private(set) var rowActionRevision = 0
+    private(set) var rowColumnsRevision = 0
+    var rowsRevision: MacLibraryRowsRevision { .init(identities: rowIdentityRevision, metadata: rowActionRevision) }
+    @ObservationIgnored private var actionKeys: [MacImage] = []
+    @ObservationIgnored private var publishingColumns = false
+    @ObservationIgnored private var rowsByFrame: [UUID: Set<Int>] = [:]
+    @ObservationIgnored private var rowsByJoin: [String: Set<Int>] = [:]
+    @ObservationIgnored private var rowDeveloped: [Bool] = []
+    @ObservationIgnored private var dirtyFrames: Set<UUID> = []
+    @ObservationIgnored private var dirtyRows: Set<Int> = []
     private(set) var total = 0
-    /// Whether the helper has images the loaded cells are not of yet: `total` counts images and `images` holds a cell
-    /// per variant (PRD-G), so the two are not compared.
+    private(set) var undevelopedCount = 0
+    @ObservationIgnored private var frameObserver: UUID?
     var hasMore: Bool { loadedImageCount < total }
-    /// How many of the helper's images the loaded cells are: an image's cells are adjacent, so each run of one image
-    /// counts once (a filter never hides every cell of an image it matched, `cells`). The next page's offset.
-    var loadedImageCount: Int {
-        var n = 0
-        for i in images.indices where i == 0 || images[i].id.image != images[i - 1].id.image { n += 1 }
-        return n
+    /// Page offset counts images rather than variants; a develop-column publication never changes it.
+    private(set) var loadedImageCount = 0
+
+    private func actionKey(_ image: MacImage) -> MacImage {
+        var row = image
+        if let info = row.develop { row.develop = MacDevelopInfo(frameID: info.frameID, film: nil, paper: nil, state: .notDeveloped) }
+        return row
+    }
+    private func rowsPublished(previous: [MacImage]) {
+        rowColumnsRevision &+= 1
+        guard !publishingColumns else { return }
+        // Only row replacement/metadata edits inspect whole lists, never a preview landing.
+        if previous.map(\.id) != images.map(\.id) { rowIdentityRevision &+= 1 }
+        let keys = images.map { actionKey($0) }
+        if keys != actionKeys { actionKeys = keys; actionRows = images; rowActionRevision &+= 1 }
+        refreshFrameIndex()
+        rowsByFrame.removeAll(keepingCapacity: true); rowsByJoin.removeAll(keepingCapacity: true)
+        dirtyRows.removeAll(); rowDeveloped = []
+        var loaded = 0, undeveloped = 0
+        for i in images.indices {
+            let row = images[i], path = keyed(row.url.path)
+            if i == 0 || row.id.image != images[i - 1].id.image { loaded += 1 }
+            if let variant = row.variant { rowsByJoin[Self.variantKey(path, variant), default: []].insert(i) }
+            if row.isPrimaryVariant { rowsByJoin[path, default: []].insert(i) }
+            let id = row.develop?.frameID ?? frameID(of: row)
+            if let id {
+                rowsByFrame[id, default: []].insert(i)
+                variantNumbers[id] = row.variantCount > 1 ? row.variantNumber : 1
+            }
+            let developed = id.map { model?.library.hasDeveloped($0) == true } ?? false
+            rowDeveloped.append(developed)
+            if !developed { undeveloped += 1 }
+        }
+        // A rating edit or same-source reload can land inside the coalescing window. Keep its
+        // pending frame events, but resolve row positions again against the replacement list.
+        for id in dirtyFrames { if let frame = model?.library.frame(id) { markDirtyJoin(frame) } }
+        if loadedImageCount != loaded { loadedImageCount = loaded }
+        if undevelopedCount != undeveloped { undevelopedCount = undeveloped }
+        refreshDevelopInfoSoon()
+    }
+
+    @ObservationIgnored private var pickedKey: (browser: ObjectIdentifier, rows: Int, selection: Int)?
+    @ObservationIgnored private var picked: [MacImage] = []
+    func pickedRows(_ browser: MacLibraryBrowser) -> [MacImage] {
+        if pickedKey?.browser != ObjectIdentifier(browser) || pickedKey?.rows != rowActionRevision || pickedKey?.selection != browser.selectionRevision {
+            picked = browser.picked(in: actionRows)
+            pickedKey = (ObjectIdentifier(browser), rowActionRevision, browser.selectionRevision)
+        }
+        return picked
     }
     private(set) var facets: MacFacets = .empty
     private(set) var activity = MacLibraryActivity()
@@ -91,6 +153,7 @@ final class CatalogSourcesStore: MacLibraryData {
         return k
     }
     @ObservationIgnored private var frameIndexCount = -1
+    @ObservationIgnored private var frameIndexRevision = -1
     /// Pairs whose row is being added (`MacPairRows.swift`): one `images.add` each, however often kept.
     @ObservationIgnored var pairPlacing: Set<LibraryFrame.ID> = []
     /// The helper uuids of a source's pictures that have a frame, as of a frame count.
@@ -107,6 +170,15 @@ final class CatalogSourcesStore: MacLibraryData {
     init(model: AppServices?, host: LibraryHost = CaptureOneSource.host) {
         self.model = model
         self.host = host
+        // The catalog owns these events. A hidden/missed SwiftUI onChange must not leave
+        // badges and the sidebar frozen at their launch-time develop join.
+        frameObserver = model?.library.observeFrames { [weak self] id, before, after in
+            guard before?.id != after?.id || before?.developed != after?.developed || before?.edit != after?.edit ||
+                  before?.picture != after?.picture || before?.variant != after?.variant ||
+                  before?.develop.isBusy != after?.develop.isBusy ||
+                  (before?.develop.isBusy != true && after?.develop.isBusy != true && before?.develop != after?.develop) else { return }
+            self?.markDevelopInfo(id, before: before, after: after)
+        }
     }
 
     // MARK: - start
@@ -467,24 +539,47 @@ final class CatalogSourcesStore: MacLibraryData {
 
     // MARK: - rows
 
+    private struct RowContext: Equatable {
+        var source: UUID?, collection: String?, query: MacImageQuery
+    }
+    @ObservationIgnored private var rowContext: RowContext?
+    @ObservationIgnored private var rowReloads: Set<Int> = []
+    private var currentRowContext: RowContext { RowContext(source: selectedSourceID, collection: selectedCollectionID, query: query) }
+
     func reload(keepingRows: Bool = false) async {
         generation += 1
         let g = generation
         let revision = metadataRevision
-        if !keepingRows { images = []; total = 0 }
+        let context = RowContext(source: selectedSourceID, collection: selectedCollectionID, query: query)
+        let sameRows = rowContext == context
+        let keepCount = sameRows ? loadedImageCount : 0
+        if !keepingRows, !sameRows { images = []; total = 0 }
+        rowContext = context
+        // Same-source refreshes retain the old rows AND page count until their replacement is ready.
+        // An empty intermediate array removed the grid; replacing 1,500 rows with page one also clamped scrolling.
         guard let s = selectedSource, s.isHelperBacked else { return }
+        rowReloads.insert(g)
+        defer { rowReloads.remove(g) }
         do {
             let h = try await handle(s)
             let q = try await libraryQuery(s, h)
             let page = try await client.images(h, q, offset: 0, limit: pageSize)
             guard g == generation else { return }
+            var listed = page.images, listedTotal = page.total
+            while sameRows, listed.count < min(max(keepCount, loadedImageCount), listedTotal) {
+                let more = try await client.images(h, q, offset: listed.count, limit: pageSize)
+                guard g == generation else { return }
+                guard !more.images.isEmpty else { break }
+                listed.append(contentsOf: more.images); listedTotal = more.total
+            }
+            guard g == generation else { return }
             // A header refresh may have read the page before an accepted metadata edit. Read again
             // instead of letting its older snapshot replace the rating/label the person just chose.
             guard revision == metadataRevision else { await reload(keepingRows: true); return }
             refreshFrameIndex()
-            images = page.images.flatMap { cells($0, source: s) }
-            noteVariantNumbers()
-            total = page.total
+            images = listed.flatMap { cells($0, source: s) }
+            total = listedTotal
+            activity.problem = nil
             let f = try await client.facets(h, q)
             guard g == generation else { return }
             guard revision == metadataRevision else { await refreshFacets(); return }
@@ -517,23 +612,38 @@ final class CatalogSourcesStore: MacLibraryData {
         do {
             let h = try await handle(s)
             let q = try await libraryQuery(s, h)
-            let page = try await client.images(h, q, offset: loadedImageCount, limit: pageSize)
-            guard g == generation else { return }
+            let offset = loadedImageCount
+            let page = try await client.images(h, q, offset: offset, limit: pageSize)
+            // A same-source reload can restore this page while its request is in flight.
+            guard g == generation, loadedImageCount == offset else { return }
             guard revision == metadataRevision else { await reload(keepingRows: true); return }
             refreshFrameIndex()
             images += page.images.flatMap { cells($0, source: s) }
-            noteVariantNumbers()
             total = page.total
+            activity.problem = nil
         } catch {
-            failed(s, error)
+            if g == generation { failed(s, error) }
         }
     }
 
     func loadAll() async {
-        var before = -1
-        while hasMore, loadedImageCount != before {
-            before = loadedImageCount
+        let context = currentRowContext
+        // A same-source reload invalidates a page request, not the person's All intent.
+        // Wait for its listing, then continue from the replacement rows' current offset.
+        while !Task.isCancelled, currentRowContext == context {
+            if rowReloads.contains(generation) {
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            guard hasMore, activity.problem == nil else { return }
+            let before = loadedImageCount, g = generation
             await loadMore()
+            guard !Task.isCancelled, currentRowContext == context else { return }
+            if g != generation || rowReloads.contains(generation) { continue }
+            if hasMore, loadedImageCount == before {
+                if activity.problem == nil { activity.problem = L("This library cannot be shown") }
+                return
+            }
         }
     }
 
@@ -633,8 +743,9 @@ final class CatalogSourcesStore: MacLibraryData {
     // MARK: - the join with the app's library
 
     private func refreshFrameIndex() {
-        guard let frames = model?.library.frames else { return }
-        guard frames.count != frameIndexCount else { return }
+        guard let library = model?.library else { return }
+        guard library.structureRevision != frameIndexRevision || library.frames.count != frameIndexCount else { return }
+        let frames = library.frames
         var index: [String: LibraryFrame.ID] = [:]
         var paths: Set<String> = []
         for f in frames {
@@ -650,6 +761,7 @@ final class CatalogSourcesStore: MacLibraryData {
         frameIndex = index
         framedPaths = paths
         frameIndexCount = frames.count
+        frameIndexRevision = library.structureRevision
     }
 
     /// The index's key of a variant's frame: the file's key, then its variant uuid.
@@ -695,31 +807,91 @@ final class CatalogSourcesStore: MacLibraryData {
                               state: state)
     }
 
-    /// Re-reads the develop column of the loaded rows: after a return from Develop, say.
-    func refreshDevelopInfo() {
-        frameIndexCount = -1
-        refreshFrameIndex()
-        // Only the rows that changed: writing an equal value still tells every view of `images` to draw again.
-        for i in images.indices where selectedSource?.kind != .appLibrary {
-            let info = developInfo(path: images[i].url.path, variant: images[i].variant, primary: images[i].isPrimaryVariant)
-            if images[i].develop != info { images[i].develop = info }
+    private func markDevelopInfo(_ id: UUID, before: LibraryFrame?, after: LibraryFrame?) {
+        dirtyFrames.insert(id)
+        // New/deleted frames also reach frameless rows; explicit variant joins win during the flush.
+        for frame in [before, after].compactMap({ $0 }) { markDirtyJoin(frame) }
+        refreshDevelopInfoSoon()
+    }
+
+    private func markDirtyJoin(_ frame: LibraryFrame) {
+        let url = frame.isPair ? Self.pairFile(frame) : frame.isDouble ? Self.doubleFile(frame) : frame.picture.fileURL
+        guard let url else { return }
+        let path = keyed(url.path)
+        let join = frame.variant.map { Self.variantKey(path, $0) } ?? path
+        dirtyRows.formUnion(rowsByJoin[join] ?? [])
+    }
+
+    @ObservationIgnored private var developRefresh: Task<Void, Never>?
+    func refreshDevelopInfoSoon() {
+        guard developRefresh == nil, !dirtyFrames.isEmpty || !dirtyRows.isEmpty else { return }
+        developRefresh = Task { [weak self] in
+            while let self, !self.dirtyFrames.isEmpty || !self.dirtyRows.isEmpty {
+                let paste = MacLibraryActions.shared.pasteProgress?.isFinished == false
+                try? await Task.sleep(for: .seconds(paste ? 2 : 1))
+                guard !Task.isCancelled else { break }
+                self.refreshDevelopInfo(changedOnly: true)
+            }
+            self?.developRefresh = nil
         }
-        noteVariantNumbers()
+    }
+
+    /// Explicit disk/catalog refreshes can discover missing files without a frame mutation.
+    func refreshDevelopInfo() { refreshDevelopInfo(changedOnly: false) }
+
+    func refreshDevelopInfo(changedOnly: Bool) {
+        refreshFrameIndex()
+        var affected = dirtyRows
+        for id in dirtyFrames { affected.formUnion(rowsByFrame[id] ?? []) }
+        dirtyRows.removeAll(keepingCapacity: true); dirtyFrames.removeAll(keepingCapacity: true)
+        if !changedOnly { affected = Set(images.indices) }
+        guard !affected.isEmpty, let library = model?.library else { return }
+        var next = images, actions = actionRows, keys = actionKeys
+        var changed = false, actionsChanged = false
+        for i in affected where images.indices.contains(i) && selectedSource?.kind != .appLibrary {
+            let row = images[i], oldID = row.develop?.frameID
+            let info = developInfo(path: row.url.path, variant: row.variant, primary: row.isPrimaryVariant)
+            if row.develop != info { next[i].develop = info; changed = true }
+            if oldID != info?.frameID {
+                if let oldID { rowsByFrame[oldID]?.remove(i) }
+                if let id = info?.frameID { rowsByFrame[id, default: []].insert(i) }
+            }
+            if let id = info?.frameID { variantNumbers[id] = row.variantCount > 1 ? row.variantNumber : 1 }
+            let key = actionKey(next[i])
+            if keys.indices.contains(i), actions.indices.contains(i), keys[i] != key { keys[i] = key; actions[i] = next[i]; actionsChanged = true }
+        }
+        let developedChanged = refreshRollCount(at: affected, rows: next, library: library)
+        if developedChanged && !changed { rowColumnsRevision &+= 1 }
+        if changed {
+            publishingColumns = true
+            images = next
+            publishingColumns = false
+        }
+        if actionsChanged { actionKeys = keys; actionRows = actions; rowActionRevision &+= 1 }
+    }
+
+    private func refreshRollCount(at indices: Set<Int>, rows: [MacImage], library: FrameCatalog) -> Bool {
+        var count = undevelopedCount, changed = false
+        for i in indices where rows.indices.contains(i) && rowDeveloped.indices.contains(i) {
+            let id = rows[i].develop?.frameID ?? frameID(of: rows[i])
+            let developed = id.map { library.hasDeveloped($0) } == true
+            if rowDeveloped[i] != developed { count += developed ? -1 : 1; rowDeveloped[i] = developed; changed = true }
+        }
+        if undevelopedCount != count { undevelopedCount = count }
+        return changed
     }
 
     /// The number each loaded cell's frame has among its image's variants, kept for the launch: an export names a
     /// variant beyond the first by it (`variantNumber(of:)`), also after another source has been selected.
     @ObservationIgnored private var variantNumbers: [LibraryFrame.ID: Int] = [:]
 
-    private func noteVariantNumbers() {
-        for c in images { if let f = c.develop?.frameID { variantNumbers[f] = c.variantCount > 1 ? c.variantNumber : 1 } }
-    }
-
     /// A frame's number among its image's variants (PRD-G §3: an export names the second `<name>-2`): from the cells
     /// loaded now, else as they last were in this launch. Nil for a frame no cell has joined this launch (a frame of
     /// the app's own, an agent's), which is named as before.
     func variantNumber(of frame: LibraryFrame.ID) -> Int? {
-        if let c = images.first(where: { $0.develop?.frameID == frame }) { return c.variantCount > 1 ? c.variantNumber : 1 }
+        if let i = rowsByFrame[frame]?.first, images.indices.contains(i), images[i].develop?.frameID == frame {
+            let c = images[i]; return c.variantCount > 1 ? c.variantNumber : 1
+        }
         return variantNumbers[frame]
     }
 
@@ -1110,7 +1282,9 @@ final class CatalogSourcesStore: MacLibraryData {
         try await body(client, h, variants)
         metadataRevision += 1
         guard let patch else { await reload(keepingRows: true); return }
-        for i in images.indices where wanted.contains(images[i].id) { patch(&images[i]) }
+        var next = images
+        for i in next.indices where wanted.contains(next[i].id) { patch(&next[i]) }
+        images = next
         await refreshFacets()
     }
 
@@ -1191,6 +1365,7 @@ final class CatalogSourcesStore: MacLibraryData {
         framingTail = Task { await previous?.value; for await _ in held {} }
         defer { release.finish() }
         await previous?.value
+        try Task.checkCancellation()
         let loaded = Dictionary(images.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var rows: [MacImage] = []
         for id in ids {
@@ -1219,7 +1394,8 @@ final class CatalogSourcesStore: MacLibraryData {
             }
             // Made from a catalog's picture: in a catalog already, so never the move's to offer.
             move.noteInCatalog(Array(made.values))
-            refreshDevelopInfo()
+            // A paste's frame-making batches share its paced column publisher; ordinary opens join immediately.
+            if MacLibraryActions.shared.pasteProgress == nil { refreshDevelopInfo(changedOnly: true) }
         }
         // Their develops are kept with this library from now on, as Capture One keeps a catalog's previews
         // in the catalog (`MacLibraryPreviews.swift`).

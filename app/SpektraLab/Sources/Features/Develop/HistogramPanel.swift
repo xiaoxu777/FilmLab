@@ -54,15 +54,15 @@ struct HistogramPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             head
-            if !collapsed {
+            FilmLabFoldBody(open: !collapsed) {
                 plot.frame(height: Self.plot)
                 footer.frame(height: Self.footer)
             }
+            .padding(.horizontal, 12)
         }
-        // FilmLab 暗房 (design A): a flat section of the column, no card — the column's margin, a hairline under it.
-        .padding(.horizontal, 16)
-        .padding(.vertical, Self.margin)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.rule).frame(height: 0.5) }
+        // Share the adjustment card without spending more height: its 3 pt margins plus these 3 = the old 6.
+        .padding(.vertical, Self.margin - 3)
+        .filmLabAdjustmentCard()
         .onChange(of: collapsed) { _, folded in
             if folded { session.layer2.releaseHistogram(holder) } else { session.layer2.holdHistogram(holder) }
         }
@@ -82,24 +82,10 @@ struct HistogramPanel: View {
     }
 
     private var head: some View {
-        HStack(spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) { prefs.histogramCollapsed.toggle() }
-            } label: {
-                HStack(spacing: 7) {
-                    Icon(.chevronDown, size: 13, color: Theme.secondaryText)
-                        .rotationEffect(.degrees(collapsed ? -90 : 0))
-                    Text(L("Histogram")).font(Theme.Font.ui(13, .semibold)).foregroundStyle(Theme.text)
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity, minHeight: Self.head, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+        FilmLabSectionHeader(title: L("Histogram"), folded: collapsed, id: "histogram", rule: false,
+                             toggleFold: { prefs.histogramCollapsed.toggle() })
             .accessibilityLabel(L("Histogram"))
             .accessibilityHint(collapsed ? L("Shows the plot") : L("Folds the plot away"))
-        }
-        .frame(height: Self.head)
     }
 
     /// The plot, Capture One style only (RFC-051); with the page's HDR counts it goes on past SDR white (`HistogramPlot`).

@@ -132,6 +132,8 @@ protocol FrameSource: AnyObject {
     /// session was opened with and nothing on the wire changes it, so a
     /// canvas job whose word is not its open session's is opened again.
     func sourceKey(_ job: RenderJob) -> String
+    func canDecodeAhead(_ job: RenderJob) -> Bool
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame
     /// The prints of this job's negative that are made after its own and cut
     /// into it: for each, that print's rows in wire names. Only the
     /// enlarger's live rows (`FilmParams.liveMutable`) — they leave the
@@ -179,6 +181,10 @@ protocol FrameSource: AnyObject {
 extension FrameSource {
     /// One source a frame, for a host whose decode never changes.
     func sourceKey(_ job: RenderJob) -> String { "" }
+    func canDecodeAhead(_ job: RenderJob) -> Bool { true }
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
+        try decode(job, device: device)
+    }
     /// One print a job, for a host with no pair to print.
     func printLayers(_ job: RenderJob) -> [[String: ParamValue]] { [] }
     func cut(_ job: RenderJob, layer index: Int, _ layer: RenderedPixels, into base: RenderedPixels) throws {}
@@ -216,15 +222,22 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
     /// job does (and as every such job did before 2026-10-03).
     var keepsEverySession = false
 
-    /// FilmLab: the one decode made ahead of its job (`decodeAhead`), on a queue of its own, and its end. Touched under `lock`.
-    private final class Ahead {
+    /// Slots may include the job being consumed plus three future previews. The semaphore bounds
+    /// actual decode calls, including foreground fallback, to three; rendered engine sessions stay serial.
+    private final class Ahead: @unchecked Sendable {
         let job: UUID
         let done = DispatchGroup()
+        let stopped = Locked(false)
         var result: Result<DecodedFrame, Error>?
+        var seconds = 0.0
         init(job: UUID) { self.job = job; done.enter() }
     }
-    private var ahead: Ahead?
-    private let aheadQueue = DispatchQueue(label: "com.spektralab.engine.decode-ahead", qos: .userInitiated)
+    private var ahead: [UUID: Ahead] = [:] // result/seconds protected by lock, then published through done
+    private let decodeSlots = DispatchSemaphore(value: 3)
+    private let aheadQueue: OperationQueue = {
+        let q = OperationQueue(); q.name = "com.spektralab.engine.decode-ahead"
+        q.maxConcurrentOperationCount = 3; q.qualityOfService = .userInitiated; return q
+    }()
 
     /// The frame being edited: its session stays open between canvas jobs, so
     /// a print-side edit reprints from the cached negative. Touched on `work`.
@@ -294,49 +307,87 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
         }
     }
 
-    func decodeAhead(_ job: RenderJob) {
-        lock.lock()
-        guard ahead == nil, !cancelled.contains(job.id) else { lock.unlock(); return }
-        let slot = Ahead(job: job.id)
-        ahead = slot
-        lock.unlock()
-        aheadQueue.async {
-            // Its own autorelease pool: what Core Image made of the decode goes now, the buffer stays with the slot.
-            let result: Result<DecodedFrame, Error> = autoreleasepool {
-                Result { try self.source.decode(job, device: self.device) }
+    func decodeAhead(_ job: RenderJob) { decodeAhead([job]) }
+
+    /// A failed asynchronous file write can retry with the exact owned image after rendering
+    /// gives the lane back. This never runs another render or changes its recipe.
+    func serialDelivery<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { done in work.async { done.resume(returning: body()) } }
+    }
+
+    /// One background proxy slot beside GPU card renders. It never takes the serial engine lane.
+    #if targetEnvironment(macCatalyst)
+    // Below interactive decodes/cards; utility avoids background-I/O throttling of the RAW read.
+    private let proxyPrefetchQueue = DispatchQueue(label: "com.spektralab.proxy-prefetch", qos: .utility)
+    func prefetchProxy(_ ask: DecodeAsk, ticket: ProxyPrefetchTicket) async throws -> DecodeReport {
+        try await withCheckedThrowingContinuation { done in
+            proxyPrefetchQueue.async { [self] in
+                ticket.started()
+                let result: Result<DecodeReport, Error> = autoreleasepool {
+                    Result { try FrameDecoder(device: device).prefetchProxy(ask, cancelled: { ticket.isCancelled }) }
+                }
+                ticket.finish()
+                done.resume(with: result)
             }
-            self.lock.lock()
-            slot.result = result
-            // Let go of meanwhile (`dropAhead`): its buffer goes with it, and its cancel is forgotten here.
-            if self.ahead !== slot {
-                self.cancelled.remove(job.id)
-                self.cancelAsked[job.id] = nil
+        }
+    }
+    #endif
+
+    func decodeAhead(_ jobs: [RenderJob]) {
+        for job in jobs where source.canDecodeAhead(job) {
+            lock.lock()
+            guard ahead[job.id] == nil, ahead.count < 4, !cancelled.contains(job.id) else { lock.unlock(); continue }
+            let slot = Ahead(job: job.id); ahead[job.id] = slot
+            lock.unlock()
+            aheadQueue.addOperation { [self, slot] in
+                let began = Self.now()
+                let result: Result<DecodedFrame, Error> = autoreleasepool {
+                    Result {
+                        guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
+                        decodeSlots.wait(); defer { decodeSlots.signal() }
+                        guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
+                        try throwIfCancelled(job.id)
+                        return try source.decodeAhead(job, device: device, cancelled: { slot.stopped.withLock { $0 } })
+                    }
+                }
+                lock.lock(); slot.result = result; slot.seconds = Self.since(began); lock.unlock()
+                slot.done.leave()
             }
-            self.lock.unlock()
-            slot.done.leave()
         }
     }
 
     func dropAhead(_ jobID: UUID) {
-        lock.lock(); defer { lock.unlock() }
-        guard let slot = ahead, slot.job == jobID else { return }
-        ahead = nil
-        // Still decoding: stopped where it is (`EngineHost.cancelled`); its cancel is forgotten when it ends.
-        if slot.result == nil { cancelled.insert(jobID) }
+        lock.lock(); let slot = ahead.removeValue(forKey: jobID); lock.unlock()
+        // A dropped prefetch is still a valid queued intent. Its local token interrupts LibRaw
+        // without poisoning a later foreground decode of the same job with a global cancellation.
+        slot?.stopped.withLock { $0 = true }
     }
 
-    /// The decode made ahead for this job, waited for if it is still being made; nil where there is none, or where it
-    /// failed or was stopped (the job then decodes as ever).
-    private func takeAhead(_ jobID: UUID) -> DecodedFrame? {
+    private func takeAhead(_ jobID: UUID) -> (frame: DecodedFrame, seconds: Double, wait: Double)? {
+        lock.lock(); let slot = ahead[jobID]; lock.unlock()
+        guard let slot else { return nil }
+        let began = Self.now(); slot.done.wait(); let waited = Self.since(began)
         lock.lock()
-        guard let slot = ahead, slot.job == jobID else { lock.unlock(); return nil }
+        if ahead[jobID] === slot { ahead[jobID] = nil }
+        let result = slot.result, seconds = slot.seconds
         lock.unlock()
-        slot.done.wait()
-        lock.lock()
-        if ahead === slot { ahead = nil }
-        lock.unlock()
-        if case .success(let frame)? = slot.result { return frame }
+        if !slot.stopped.withLock({ $0 }), case .success(let frame)? = result { return (frame, seconds, waited) }
         return nil
+    }
+
+    private func decodeNow(_ job: RenderJob) throws -> DecodedFrame {
+        decodeSlots.wait(); defer { decodeSlots.signal() }
+        try throwIfCancelled(job.id)
+        return try source.decode(job, device: device)
+    }
+
+    private func digitalPixels(_ job: RenderJob) throws -> RenderedPixels? {
+        // A host's film-bypass path can decode without open(). Count it against the same CPU cap,
+        // while ordinary prefetched film jobs must reach takeAhead without waiting for future slots.
+        if source.canDecodeAhead(job) { return try source.digital(job, device: device) }
+        decodeSlots.wait(); defer { decodeSlots.signal() }
+        try throwIfCancelled(job.id)
+        return try source.digital(job, device: device)
     }
 
     /// Whether `cancel` has reached the job: for a host's own long work inside `deliver` (the zoom's
@@ -625,7 +676,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
             // scheduler planned, and nothing in the picture depends on it.
             bandCount = BandGeometry(canvas: job.canvas).bandCount(rows: rows)
         }
-        defer { forget(job.id) }
+        defer { dropAhead(job.id); forget(job.id) }
         try throwIfCancelled(job.id)
         if let kept = try deliverKept(job, progress) { return kept }
         if let made = try deliverDigital(job, bandCount: bandCount, progress) { return made }
@@ -654,6 +705,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
         var openPeak = footprintBefore
         var openedSize: PixelSize?
         var decodedBy: String?
+        var aheadSeconds: Double?, aheadWait: Double?
         var fresh = false
         let session: OpaquePointer
         // The open session only while its source is still this job's: another
@@ -687,6 +739,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
             openSeconds = opened.open
             openedSize = opened.size
             decodedBy = opened.how
+            aheadSeconds = opened.aheadSeconds; aheadWait = opened.aheadWait
             openPeak = max(watch.peakSoFar(), MemoryProbe.footprint())
             fresh = true
             if !oneShot { editing = Editing(frame: job.frameID, session: session, source: sourceKey, applied: opened.params) }
@@ -794,7 +847,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
             lowestPhoneFree: seen.lowestFree, highestWired: seen.highestWired,
             lowestAppAvailable: seen.lowestAvailable, nodeMilliseconds: nodes.isEmpty ? nil : nodes,
             autoExposureEV: meterEV, opened: openedSize, layerSeconds: layerSeconds.isEmpty ? nil : layerSeconds,
-            decodedBy: decodedBy)
+            decodedBy: decodedBy, decodeAheadSeconds: aheadSeconds, decodeAheadWaitSeconds: aheadWait)
         return RenderResult(seconds: seconds, peakBytes: peak, reprint: out.reprint == 1, size: size,
                             bands: bands, measured: measured)
     }
@@ -830,7 +883,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
         let started = Self.now()
         let footprintBefore = MemoryProbe.footprint()
         progress(RenderProgress(stage: .decode, fraction: 0, band: 0, bandCount: 1))
-        guard let pixels = try source.digital(job, device: device) else { return nil }
+        guard let pixels = try digitalPixels(job) else { return nil }
         let decodeSeconds = Self.since(started)
         try throwIfCancelled(job.id)
         progress(RenderProgress(stage: .save, fraction: 0.97, band: 0, bandCount: 1))
@@ -860,18 +913,21 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
     }
 
     private func open(_ job: RenderJob) throws -> (session: OpaquePointer, decode: Double, open: Double,
-                                                   params: [String: ParamValue], size: PixelSize, how: String?) {
+                                                   params: [String: ParamValue], size: PixelSize, how: String?, aheadSeconds: Double?, aheadWait: Double?) {
         var params: [String: ParamValue] = [:]
         var session: OpaquePointer?
         var decodeSeconds = 0.0, openSeconds = 0.0
         var size = PixelSize(width: 0, height: 0)
         var how: String?
+        var aheadSeconds: Double?, aheadWait: Double?
         var failure = ""
         // The decode's buffer lives exactly as long as this pool: the engine
         // borrows it for the call and keeps its own 3-channel source.
         try autoreleasepool {
             let t = Self.now()
-            let frame = try takeAhead(job.id) ?? source.decode(job, device: device)
+            let ahead = takeAhead(job.id)
+            let frame = try ahead?.frame ?? decodeNow(job)
+            aheadSeconds = ahead?.seconds; aheadWait = ahead?.wait
             decodeSeconds = Self.since(t)
             size = frame.size
             how = frame.how
@@ -901,7 +957,7 @@ final class SpkEngine: DevelopEngine, @unchecked Sendable {
         guard let session else {
             throw failure.contains("too large") ? EngineError.resource(failure) : EngineError.failed(failure)
         }
-        return (session, decodeSeconds, openSeconds, params, size, how)
+        return (session, decodeSeconds, openSeconds, params, size, how, aheadSeconds, aheadWait)
     }
 
     /// The prints a job's picture is cut together from, after its own

@@ -31,7 +31,8 @@ struct ShellFilmStrip: View {
         // The same mode the window's bar wears. Keep this in the strip's inputs: its equatable boundary must not
         // swallow a mode change just because the library's rows have not changed.
         let mode = MacShellPath.develop(router.path) == nil ? WorkspaceMode.library : MacShellBar.shared.develop?.surface
-        FilmStripBar(store: store, rows: FilmLabRollFilterState.shared.apply(store.images, library: model.library),
+        let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: model.library)
+        FilmStripBar(store: store, rows: visible.rows, rowsRevision: visible.revision,
                      showsDecorations: mode == .personalize || mode == .export, open: { open?($0) })
             .equatable()
             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -41,12 +42,13 @@ struct ShellFilmStrip: View {
 struct FilmStripBar: View, Equatable {
     let store: any MacLibraryData
     let rows: [MacImage]
+    let rowsRevision: MacLibraryRowsRevision
     let showsDecorations: Bool
     /// A double click: in 图库 onto the develop page; in 冲洗 the page's own.
     let open: (MacImage) -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.store === b.store && a.rows == b.rows && a.showsDecorations == b.showsDecorations
+        a.store === b.store && a.rowsRevision == b.rowsRevision && a.showsDecorations == b.showsDecorations
     }
 
     static var height: CGFloat { MacMetric.pt(124) }
@@ -263,29 +265,18 @@ private struct FilmStripCell: View {
         .onHover { hovering = $0 }
     }
 
-    @ViewBuilder private var picture: some View {
-        if let id = image.develop?.frameID, let kept = library.frame(id) {
-            let frame = MacShownFrame.of(kept, model: model)
-            let clean = showsDecorations ? nil : Layer2Copies.shared.stripThumbnail(frame, model: model)
-            let a = clean?.aspect ?? MacShownFrame.aspect(frame)
-            let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
-                                                 : CGSize(width: box.width, height: box.width / a)
-            Group {
-                if let clean {
-                    FrameThumbnail(source: clean, pointSize: max(fit.width, fit.height))
-                } else {
-                    FrameView(frame: frame, pointSize: max(fit.width, fit.height), contentMode: .fit)
-                }
-            }
-                .frame(width: fit.width, height: fit.height)
-                .overlay { MacDevelopVeil(frame: frame, ring: MacMetric.pt(14)) }
-                .clipShape(RoundedRectangle(cornerRadius: MacMetric.pt(3), style: .continuous))
-                .overlay { ring }
-        } else {
-            MacFileThumb(url: image.url, box: box)
-                .clipShape(RoundedRectangle(cornerRadius: MacMetric.pt(3), style: .continuous))
-                .overlay { ring }
-        }
+    // frame(id) observes one CatalogFrameCell; another photo's progress cannot invalidate this cell.
+    private var picture: some View {
+        let frame = image.develop.flatMap { library.frame($0.frameID) }.map { MacShownFrame.of($0, model: model) }
+        let clean = frame.flatMap { showsDecorations ? nil : Layer2Copies.shared.stripThumbnail($0, model: model) }
+        let a = clean?.aspect ?? frame.map { MacShownFrame.aspect($0) } ?? box.width / box.height
+        let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
+                                             : CGSize(width: box.width, height: box.width / a)
+        return MacStableLibraryPicture(image: image, frame: frame, box: fit, plainStrip: !showsDecorations)
+            .id(image.id)
+            .overlay { if let frame { MacDevelopVeil(frame: frame, ring: MacMetric.pt(14)) } }
+            .clipShape(RoundedRectangle(cornerRadius: MacMetric.pt(3), style: .continuous))
+            .overlay { ring }
     }
 
     /// Design A: the frame in front wears a white line round the picture, a little off it; never a card.

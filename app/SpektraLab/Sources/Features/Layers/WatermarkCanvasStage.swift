@@ -39,20 +39,28 @@ import UIKit
 @MainActor @Observable
 final class WatermarkOverlayPixels {
     static let shared = WatermarkOverlayPixels()
-    private(set) var images: [String: UIImage] = [:]
+    struct Raster { let image: UIImage; let inset: CGFloat }
+    private(set) var images: [String: Raster] = [:]
     @ObservationIgnored private var asked: Set<String> = []
 
-    func image(_ mark: UUID, width: Int, store: WatermarkStore, fill: String? = nil) -> UIImage? {
+    func image(_ mark: UUID, width: Int, store: WatermarkStore, fill: String? = nil, shadow: Bool = false) -> Raster? {
         let w = max(64, Int((Double(width) / 128).rounded(.up)) * 128)
-        let key = "\(mark)|\(fill ?? "")|\(w)|\(store.info(mark)?.sha256 ?? "")"
+        let hash = store.info(mark)?.sha256 ?? ""
+        let key = "\(mark)|\(fill ?? "")|\(shadow)|\(w)|\(hash)"
         if let hit = images[key] { return hit }
         // A smaller one already made stands in until this one lands (of the same fill: never another colour's).
-        let standIn = images.first { $0.key.hasPrefix("\(mark)|\(fill ?? "")|") }?.value
+        let standIn = images.first { $0.key.hasPrefix("\(mark)|\(fill ?? "")|\(shadow)|") && $0.key.hasSuffix("|\(hash)") }?.value
         guard !asked.contains(key) else { return standIn }
         asked.insert(key)
         Task.detached(priority: .userInitiated) {
             // 填充 as the composite draws it (`WatermarkFill.filled`): the same pixels on the canvas and in the file.
-            let made = store.bitmap(mark, width: w).map { b in UIImage(cgImage: WatermarkFill.filled(b, fill) ?? b) }
+            let made = store.bitmap(mark, width: w).map { b -> Raster in
+                let filled = WatermarkFill.filled(b, fill) ?? b
+                if shadow, let raster = WatermarkShadow.raster(filled, key: "\(hash)|\(filled.width)|\(filled.height)|\(fill ?? "")") {
+                    return Raster(image: UIImage(cgImage: raster.image), inset: raster.inset)
+                }
+                return Raster(image: UIImage(cgImage: filled), inset: 0)
+            }
             await MainActor.run {
                 if let made { self.images[key] = made }
                 if self.images.count > 16 { self.images.removeAll(); self.asked.removeAll() }
@@ -133,8 +141,11 @@ struct WatermarkCanvasStage: View {
     @ViewBuilder private func markView(_ p: WatermarkPlacement) -> some View {
         let f = local(p)
         Group {
-            if let image = WatermarkOverlayPixels.shared.image(p.mark, width: Int((f.size.width * scale).rounded()), store: store, fill: p.fill) {
-                Image(uiImage: image).resizable().interpolation(.high)
+            if let raster = WatermarkOverlayPixels.shared.image(p.mark, width: Int((f.size.width * scale).rounded()), store: store, fill: p.fill, shadow: p.shadow) {
+                let factor = f.size.width / max(1, raster.image.size.width - raster.inset * 2)
+                Image(uiImage: raster.image).resizable().interpolation(.high)
+                    .frame(width: f.size.width + raster.inset * 2 * factor,
+                           height: f.size.height + raster.inset * 2 * factor)
             } else {
                 Color.clear
             }

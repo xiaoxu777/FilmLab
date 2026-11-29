@@ -28,6 +28,8 @@ struct FilmLabMarkSection: View {
     @State private var text = ""
     @State private var textStyle: FilmLabTextStyle = .print
     @State private var textFace = FilmLabHandwriting.faces[0].id
+    @State private var chosenFont: String?
+    @State private var pickingFont = false
     @State private var textSeed = UUID()
     @State private var textTask: Task<Void, Never>?
     @State private var textRequest = UUID()
@@ -52,6 +54,10 @@ struct FilmLabMarkSection: View {
             VStack(alignment: .leading, spacing: 12) {
                 tiles
                 uploadButton
+                Button(L("Import signature")) { openSignature() }
+                    .buttonStyle(FilmLabPanelButtonStyle())
+                    .disabled(session.exportHolds())
+                    .accessibilityIdentifier("filmlab.personalize.mark.signature")
                 if let refusal {
                     Text(refusal).font(Theme.Font.ui(11.5)).foregroundStyle(Theme.danger)
                         .fixedSize(horizontal: false, vertical: true)
@@ -59,7 +65,17 @@ struct FilmLabMarkSection: View {
                 if typing { textRow; textChoices }
                 if let p = current, anyOn {
                     if pro, marks.count > 1 || WatermarkGeometry.canAdd(to: session.edit.watermarks) { markChips(p) }
-                    placeRow(p)
+                    placeRow(p).id("watermark-controls")
+                    HStack {
+                        Text(L("Drop shadow")).font(Theme.Font.ui(13, .medium))
+                        Spacer(minLength: 8)
+                        SpkToggle(isOn: Binding(get: { p.shadow }, set: { value in
+                            session.changeWatermark(p.id) { $0.shadow = value }
+                        }))
+                        .accessibilityLabel(L("Drop shadow"))
+                        .accessibilityIdentifier("filmlab.personalize.mark.shadow")
+                    }
+                    .rowEnabled(!session.exportHolds()).disabled(session.exportHolds())
                     WatermarkPage(session: session, placement: p, embedded: pro ? .pro : .simple)
                         .padding(.horizontal, -16)
                 }
@@ -75,16 +91,21 @@ struct FilmLabMarkSection: View {
                 }
             }
         }
+        .sheet(isPresented: $pickingFont) {
+            FilmLabFontPicker(words: textWords, selected: textStyle == .hand ? textFace : chosenFont) { name in
+                textStyle = .print; chosenFont = name; commitText()
+            }
+        }
         .sheet(isPresented: $signing) {
             FilmLabSignatureSheet { data in
                 guard session.frame?.id == signatureFrame, current?.id == signatureTarget?.id,
-                      current?.mark == signatureTarget?.mark else { return L("The photo changed. Open the signature pad again.") }
+                      current?.mark == signatureTarget?.mark else { return L("The photo changed. Open Signature again.") }
                 guard !session.exportHolds() else { return L("This picture is being exported. Its layers wait until the export is done.") }
                 switch await store.add(data, name: L("Signature")) {
                 case .failure(let why): return why.message
                 case .success(let added):
                     guard session.frame?.id == signatureFrame, current?.id == signatureTarget?.id,
-                          current?.mark == signatureTarget?.mark else { return L("The photo changed. Open the signature pad again.") }
+                          current?.mark == signatureTarget?.mark else { return L("The photo changed. Open Signature again.") }
                     guard !session.exportHolds() else { return L("This picture is being exported. Its layers wait until the export is done.") }
                     typing = false; refusal = nil; use(added.mark)
                     return nil
@@ -254,19 +275,41 @@ struct FilmLabMarkSection: View {
     }
 
     private var textWords: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var textFaces: [FilmLabHandwriting.Face] { FilmLabHandwriting.available(for: textWords) }
+    private var textFaces: [FilmLabHandwriting.Face] {
+        return FilmLabHandwriting.available(for: textWords)
+    }
 
     private var textChoices: some View {
         VStack(alignment: .leading, spacing: 12) {
             SegmentedSwitch(options: FilmLabTextStyle.allCases,
                             selection: Binding(get: { textStyle }, set: { style in
-                                textStyle = style
+                                textStyle = style; chosenFont = nil
                                 if style == .hand, !textFaces.contains(where: { $0.id == textFace }), let first = textFaces.first {
                                     textFace = first.id
                                 }
                                 commitText()
                             }), title: { $0.label }, height: 36, track: Theme.card, size: 14)
                 .accessibilityIdentifier("filmlab.personalize.mark.text.style")
+            Button { textFocused = false; pickingFont = true } label: {
+                HStack(spacing: 12) {
+                    Text(L("Font")).font(Theme.Font.ui(14, .medium))
+                    Spacer(minLength: 12)
+                    if let name = textStyle == .hand ? textFace : chosenFont {
+                        FilmLabFontSample(words: FilmLabFonts.label(name), name: name, alignment: .trailing)
+                            .frame(maxWidth: .infinity, alignment: .trailing).frame(height: 22)
+                    } else {
+                        Text(L("System")).font(.system(size: 13, weight: .semibold))
+                    }
+                    Image(systemName: "chevron.right").font(Theme.Font.ui(11, .semibold))
+                        .foregroundStyle(Theme.secondaryText)
+                }
+                .foregroundStyle(Theme.text).padding(.horizontal, 12).frame(height: 44)
+                .frame(maxWidth: .infinity)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("filmlab.personalize.mark.font")
             if textStyle == .hand {
                 if textFaces.isEmpty {
                     Text(L("No handwriting font for this text.")).font(Theme.Font.ui(12)).foregroundStyle(Theme.dim)
@@ -283,16 +326,6 @@ struct FilmLabMarkSection: View {
                         }
                     }
                 }
-                HStack {
-                    Text(L("Signature")).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text)
-                    Spacer(minLength: 8)
-                    Button(L("Draw one")) {
-                        openSignature()
-                    }
-                    .buttonStyle(FilmLabPanelButtonStyle())
-                    .disabled(session.exportHolds())
-                    .accessibilityIdentifier("filmlab.personalize.mark.signature")
-                }
             }
         }
     }
@@ -302,6 +335,7 @@ struct FilmLabMarkSection: View {
         let recipe = mark.flatMap(FilmLabTextMark.recipe(of:))
         text = recipe?.text ?? ""
         textStyle = recipe?.style ?? .print
+        chosenFont = recipe?.style == .print ? recipe?.postScriptName : nil
         textFace = recipe?.postScriptName ?? FilmLabHandwriting.faces[0].id
         textSeed = UUID()
         typing = true
@@ -315,7 +349,7 @@ struct FilmLabMarkSection: View {
 
     private func commitText(recipe requested: FilmLabTextRecipe? = nil) {
         let recipe = requested ?? FilmLabTextRecipe(text: textWords, style: textStyle,
-                                                   postScriptName: textStyle == .hand ? textFace : nil)
+                                                   postScriptName: textStyle == .hand ? textFace : chosenFont)
         cancelText()
         guard !recipe.text.isEmpty, !session.exportHolds() else { return }
         if recipe.style == .hand,
@@ -347,13 +381,28 @@ struct FilmLabMarkSection: View {
 
     /// The check uses the same recipe writer, placement and signature action as the buttons above.
     private func checkLaunch() async {
-        guard FilmLabPersonalizeCheck.mark != nil || FilmLabPersonalizeCheck.signaturePad,
-              await FilmLabPersonalizeCheck.settle(session, frameID: frame.id), session.takesWatermarks else { return }
+        guard FilmLabPersonalizeCheck.mark != nil || FilmLabPersonalizeCheck.signaturePad || FilmLabPersonalizeCheck.fontPicker != nil,
+              await FilmLabPersonalizeCheck.settle(session, frameID: frame.id, waitForMark: false), session.takesWatermarks else { return }
         if let recipe = FilmLabPersonalizeCheck.mark, FilmLabPersonalizeCheck.consume(.mark) {
-            commitText(recipe: recipe)
-            await textTask?.value
-            if !Task.isCancelled, session.frame?.id == frame.id, let mark = current?.mark,
+            if recipe.text.isEmpty {
+                cancelText(); text = ""; textStyle = recipe.style
+                textFace = recipe.postScriptName ?? FilmLabHandwriting.faces[0].id
+                chosenFont = recipe.style == .print ? recipe.postScriptName : nil
+                textSeed = UUID(); typing = true; textFocused = false
+            } else {
+                commitText(recipe: recipe)
+                await textTask?.value
+            }
+            if let shadow = FilmLabPersonalizeCheck.markShadow, let p = current {
+                session.changeWatermark(p.id) { $0.shadow = shadow }
+            }
+            if !recipe.text.isEmpty, !Task.isCancelled, session.frame?.id == frame.id, let mark = current?.mark,
                FilmLabTextMark.recipe(of: mark) != nil { editText(mark, focus: false) }
+            FilmLabPersonalizeCheck.markReady = true
+        }
+        if let words = FilmLabPersonalizeCheck.fontPicker, FilmLabPersonalizeCheck.consume(.fontPicker) {
+            editText(current?.mark, focus: false)
+            text = words; pickingFont = true
         }
         guard FilmLabPersonalizeCheck.signaturePad,
               await FilmLabPersonalizeCheck.settle(session, frameID: frame.id),
@@ -619,7 +668,7 @@ private struct FilmLabHandwritingTile: View {
         .accessibilityIdentifier("filmlab.personalize.mark.face." + face.id)
         .task(id: "\(face.id)|\(words)|\(seed)|\(width)") {
             sample = nil
-            let face = face, seed = seed, text = words.isEmpty ? "xiaoxu" : words, available = max(24, width - 16)
+            let face = face, seed = seed, text = words.isEmpty ? L("Your name") : words, available = max(24, width - 16)
             let made = await Task.detached(priority: .userInitiated) {
                 FilmLabHandwriting.sample(text, face: face, seed: seed, width: available)
             }.value
@@ -676,7 +725,11 @@ enum FilmLabTextMark {
     static func mark(for recipe: FilmLabTextRecipe, id: UUID, in store: WatermarkStore) async -> WatermarkMark? {
         if let mark = existing(recipe, in: store) { return mark }
         let data: Data?
-        if recipe.style == .print {
+        if recipe.style == .print, let name = recipe.postScriptName {
+            data = await Task.detached(priority: .userInitiated) {
+                FilmLabFonts.png(recipe.text, postScriptName: name)
+            }.value
+        } else if recipe.style == .print {
             data = png(recipe.text)          // The original renderer below is deliberately unchanged.
         } else {
             guard let face = FilmLabHandwriting.faces.first(where: { $0.id == recipe.postScriptName }),

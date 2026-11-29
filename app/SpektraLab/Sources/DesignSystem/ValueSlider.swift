@@ -200,9 +200,15 @@ struct SliderTrack: View {
                     .frame(width: 2 * SliderMapping.knobHalfWidth, height: 2 * SliderMapping.knobHalfWidth)
                     .shadow(color: .black.opacity(0.45), radius: 1.5, y: 1)
                     .overlay { Circle().stroke(Color.black.opacity(0.12), lineWidth: 0.5) }
-                    .scaleEffect(drag != nil && !calm ? 1.12 : 1)
+                    .scaleEffect(drag != nil && !FilmLabSpring.reduced(calm) ? 1.12 : 1)
+                    .opacity(drag != nil ? 0.85 : 1)
+                    .animation(FilmLabSpring.press(reduce: calm), value: drag != nil)
                     .offset(x: knobX - SliderMapping.knobHalfWidth)
             }
+            // Track and number scrubs share live. No interpolation, timer or extra write on their hot path.
+            // Reduced motion changes position immediately; only the pickup's opacity fades.
+            .animation(live == nil && drag == nil && !FilmLabSpring.reduced(calm)
+                       ? FilmLabSpring.select(reduce: false) : nil, value: live ?? value)
             .frame(height: 28)
             .contentShape(Rectangle())
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = max($0, 1) }
@@ -464,7 +470,13 @@ struct SliderField: View {
                 }
                 MacCursor.resize(sideways: true)
                 let f = SliderScrub.factor(shift: g.modifiers.contains(.shift), option: g.modifiers.contains(.alternate))
-                if let next = scrubbing?.value(at: g.location.x, factor: f, scrub.mapping) { scrub.moved(next) }
+                if let next = scrubbing?.value(at: g.location.x, factor: f, scrub.mapping) {
+                    // Standalone SliderField + SliderTrack rows have no shared live binding. Carry the direct
+                    // scrub through their value-scoped animation too; typing and arrow steps don't take this path.
+                    var direct = Transaction(animation: nil)
+                    direct.disablesAnimations = true
+                    withTransaction(direct) { scrub.moved(next) }
+                }
             }, onEnd: { end in
                 if scrubbing != nil {
                     scrubbing = nil
