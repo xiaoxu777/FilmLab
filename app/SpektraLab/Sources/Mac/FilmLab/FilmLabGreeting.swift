@@ -1,4 +1,4 @@
-//  FilmLabGreeting.swift — the named gift's windowless first welcome. Nothing here runs without a name.
+//  FilmLabGreeting.swift — the named gift's pen clock and title hand-over, inside FilmLabOpening.
 
 import SwiftUI
 import UIKit
@@ -8,14 +8,14 @@ import CoreText
 enum FilmLabGreeting {
     static var name: String? {
         let raw = FilmLabCheckArgs.greetingName
-            ?? (Bundle.main.object(forInfoDictionaryKey: "FilmLabGreetingName") as? String)
+            ?? FilmLabKeptGreeting.value("FilmLabGreetingName")
         let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name?.isEmpty == false ? name : nil
     }
 
     static var style: String {
         let raw = FilmLabCheckArgs.greetingStyle
-            ?? (Bundle.main.object(forInfoDictionaryKey: "FilmLabGreetingStyle") as? String)
+            ?? FilmLabKeptGreeting.value("FilmLabGreetingStyle")
         return raw == "B" ? "B" : "A"
     }
 
@@ -47,17 +47,17 @@ enum FilmLabGreeting {
         }
     }
     static var shouldShow: Bool {
-        !reachedWelcome && !UserDefaults.standard.bool(forKey: FilmLabHome.welcomedKey)
+        !reachedWelcome && (WelcomeCheck.on || !UserDefaults.standard.bool(forKey: FilmLabHome.welcomedKey))
             && (WelcomeCheck.page == nil || WelcomeCheck.page == 0)
     }
 
     private static func prepareChineseFont() -> String {
         let fallback = "STSongti-SC-Light"
         let bundle = Bundle.main
-        let file = bundle.object(forInfoDictionaryKey: "FilmLabGreetingFontFile") as? String
+        let file = FilmLabKeptGreeting.value("FilmLabGreetingFontFile")
         var bundledName: String?
         if let file {
-            if let url = bundle.url(forResource: file, withExtension: nil) {
+            if let url = FilmLabKeptGreeting.fontURL(file) {
                 var error: Unmanaged<CFError>?
                 if CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
                     fontLog("registered \(file) from bundle")
@@ -65,7 +65,7 @@ enum FilmLabGreeting {
                     let detail = error.map { String(describing: $0.takeRetainedValue()) } ?? "unknown Core Text error"
                     fontLog("could not register \(file): \(detail)")
                 }
-                bundledName = bundle.object(forInfoDictionaryKey: "FilmLabGreetingFontName") as? String
+                bundledName = FilmLabKeptGreeting.value("FilmLabGreetingFontName")
             } else {
                 fontLog("missing bundled font \(file); using Songti SC Light unless overridden")
             }
@@ -89,7 +89,7 @@ enum FilmLabGreeting {
     // not even consult the first-launch state, much less construct a window bridge or install a monitor.
     static let run: FilmLabGreetingRun? = {
         guard let name else { return nil }
-        guard shouldShow else { return nil }
+        guard FilmLabOpening.launchRequested, shouldShow else { return nil }
         return FilmLabGreetingRun(name: name, style: style, chineseFontName: chineseFontName)
     }()
 }
@@ -107,7 +107,7 @@ final class FilmLabGreetingRun {
     let helloErase: FilmLabGreetingPenSchedule
     let welcomeWrite: FilmLabGreetingPenSchedule
     let welcomeTitle: String
-    // Line budgets include the stagger. The native window still reads this same clock, including freezes.
+    // Line budgets include the stagger. Keep the checked pen/title clock, including freezes.
     static let helloWriteEnd = 2.0
     static let eraseStart = 2.8
     static let eraseEnd = 3.8
@@ -121,9 +121,6 @@ final class FilmLabGreetingRun {
     private(set) var stopped = false
     var calm = false
     var hasTitleAnchor = false
-    // The native bridge installs this only after capturing the ordinary window's exact values.
-    @ObservationIgnored var restoreWindow: ((String) -> Void)?
-    @ObservationIgnored var didManageOtherApps = false
 
     struct Glyph: Hashable {
         enum Face: Hashable { case songti, nameA, nameB, brand }
@@ -194,8 +191,7 @@ final class FilmLabGreetingRun {
     }
 
     func skip() {
-        // Restore synchronously, before a key can reach a menu or a click can reach a welcome button.
-        restoreWindow?("skip")
+        // Only end the words. The opening keeps the same window through the whole tour.
         advance(Self.end)
         stopped = true
     }
@@ -352,39 +348,6 @@ private enum FilmLabGreetingPathCache {
     }
 }
 
-/// RootView's sole hook: its background and every shell surface remain mounted but unpainted during
-/// the words-only phase. This also preserves the welcome's layout and title anchor for the final move.
-struct FilmLabGreetingRoot: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        if let run = FilmLabGreeting.run {
-            content
-                .opacity(run.elapsed >= run.moveStart ? 1 : 0)
-                .allowsHitTesting(run.finished)
-                .accessibilityHidden(!run.finished)
-                .overlayPreferenceValue(FilmLabGreetingTitleKey.self) { anchor in
-                    GeometryReader { proxy in
-                        let rect = anchor.map { proxy[$0] }.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
-                        if !run.finished {
-                            FilmLabGreetingWelcome(run: run, titleFrame: rect)
-                                .interfaceScaled(.macPoints)
-                                .onChange(of: rect, initial: true) { _, rect in
-                                    run.hasTitleAnchor = (rect?.width ?? 0) > 0
-                                }
-                        }
-                    }
-                }
-                .background(GreetingWindowBridge(run: run, elapsed: run.elapsed))
-                .onChange(of: reduceMotion, initial: true) { _, reduce in
-                    run.calm = reduce || CommandLine.arguments.contains("--filmlab-reduce-motion")
-                }
-        } else {
-            content
-        }
-    }
-}
-
 struct FilmLabGreetingTitleKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? { nil }
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
@@ -428,18 +391,7 @@ struct FilmLabGreetingWelcome: View {
                 let movingScale = sourceScale + (targetScale - sourceScale) * move
                 let position = CGPoint(x: source.midX + (target.midX - source.midX) * move,
                                        y: source.midY + (target.midY - source.midY) * move)
-                let groundScale = run.calm ? 1 : 0.985 + 0.015 * run.ground
                 ZStack {
-                    ZStack {
-                        HomeBackdrop()
-                        Color.black.opacity(0.18).ignoresSafeArea()
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 10 / MacMetric.scale / factor / groundScale,
-                                                style: .continuous))
-                    .ignoresSafeArea()
-                    .scaleEffect(groundScale)
-                    .opacity(run.ground * (1 - run.revealing))
-
                     if run.elapsed < FilmLabGreetingRun.eraseEnd {
                         writtenLine(run.helloLine, writing: run.helloWrite, since: 0,
                                     erasing: run.helloErase, eraseSince: FilmLabGreetingRun.eraseStart)
@@ -547,72 +499,4 @@ struct FilmLabGreetingTitle: View {
 private struct GreetingGlyphOutline: Shape {
     let outline: Path
     func path(in rect: CGRect) -> Path { outline }
-}
-
-/// Finds the real window before starting the clock. Native changes are scoped to this view's window,
-/// with symmetric teardown on disappearance; an unsupported bridge stops rather than drawing a fallback.
-private struct GreetingWindowBridge: UIViewRepresentable {
-    let run: FilmLabGreetingRun
-    // An explicit value input makes UIKit update on a frozen/ticking phase even though `run` keeps
-    // the same identity. The native state must not depend on SwiftUI retracking reads inside UIView.
-    let elapsed: Double
-    func makeUIView(context: Context) -> Probe { Probe(run: run) }
-    func updateUIView(_ view: Probe, context: Context) { view.update(at: elapsed) }
-    static func dismantleUIView(_ view: Probe, coordinator: ()) { view.restore() }
-
-    final class Probe: UIView {
-        let run: FilmLabGreetingRun
-        private var session: MacWindow.GreetingWindow?
-        private var visible: NSObjectProtocol?
-        init(run: FilmLabGreetingRun) {
-            self.run = run
-            super.init(frame: .zero)
-            backgroundColor = .clear
-            isUserInteractionEnabled = false
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if let window {
-                if visible == nil {
-                    visible = NotificationCenter.default.addObserver(forName: UIWindow.didBecomeVisibleNotification,
-                                                                     object: window, queue: .main) { [weak self] _ in
-                        MainActor.assumeIsolated { self?.update() }
-                    }
-                }
-                update()
-            } else {
-                restore()
-            }
-        }
-        override func layoutSubviews() { super.layoutSubviews(); update() }
-        func update(at elapsed: Double? = nil) {
-            let elapsed = elapsed ?? run.elapsed
-            guard elapsed < FilmLabGreetingRun.end else { restore(reason: "finished"); return }
-            if session == nil, let window {
-                session = MacWindow.GreetingWindow(window: window, probe: self) { [weak run] in run?.skip() }
-                // The NSWindow may not yet be ordered in. Wait for the next layout, keeping the clock at 0.
-                guard let session else { return }
-                run.restoreWindow = { [weak session] reason in session?.restore(reason: reason) }
-                // didMoveToWindow/updateUIView can be inside a SwiftUI update. Make the native window
-                // clear now, then start the sole clock on the next main turn before its first tick.
-                DispatchQueue.main.async { [weak self, weak session] in
-                    guard let self, let session, self.session === session else { return }
-                    let hideApps = !self.run.didManageOtherApps && !WelcomeCheck.on && !FilmLabCheckArgs.greetingKeepApps
-                        && !CommandLine.arguments.contains("--filmlab-greeting-freeze")
-                    self.run.didManageOtherApps = true
-                    session.beginOpening(hideOtherApps: hideApps)
-                    self.run.start()
-                }
-            }
-            session?.apply(ground: run.ground, ordinary: elapsed >= run.arrivalEnd)
-        }
-        func restore(reason: String = "teardown") {
-            session?.restore(reason: reason)
-            session = nil
-            run.restoreWindow = nil
-            if let visible { NotificationCenter.default.removeObserver(visible) }
-            visible = nil
-        }
-    }
 }

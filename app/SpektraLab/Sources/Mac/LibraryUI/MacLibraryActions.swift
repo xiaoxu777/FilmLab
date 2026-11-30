@@ -42,6 +42,10 @@ final class MacLibraryActions {
     }
 
     func remove(_ model: AppServices, _ library: FrameCatalog) {
+        if !leaving.isEmpty, let store = leavingStore as? CatalogSourcesStore {
+            performRemoval(store: store, confirmedVersions: versionRemovalCount > 0)
+            return
+        }
         model.remove(removing)
         removing = []
         if library.isEmpty { library.endSelecting() }
@@ -50,27 +54,75 @@ final class MacLibraryActions {
         sayKept()
     }
 
-    /// 从 SpektraLab 中移除 (the owner, 2026-10-27): every chosen picture goes into its source's 回收站. One
-    /// SpektraLab has edited also loses its frame, its edit and preview, so that is asked first (Remove's
-    /// confirmation); one it has not has nothing of SpektraLab's to lose and goes at once.
+    /// Remove chosen cells: a subset permanently removes those versions and always asks, even without frames.
+    /// Only a complete photograph goes to its source's 回收站, retaining the ordinary edited-photo question.
     private(set) var leaving: [MacImage.ID] = []
     private var leavingStore: (any MacLibraryData)?
+    private var leavingCells: [MacImage] = []
+    private(set) var versionRemovalCount = 0
+    private var removalAlsoTrashes = false
+    private(set) var removalBusy = false
+    @ObservationIgnored private(set) var removalTask: Task<Void, Never>?
     func removeFromSpektraLab(_ images: [MacImage], frames: Set<LibraryFrame.ID>, store: any MacLibraryData) {
-        guard !images.isEmpty else { return }
+        guard !images.isEmpty, !removalBusy, !confirmingRemoval else { return }
+        if let why = Self.removeRefusal(images, frames: frames, store: store) {
+            refusalTitle = L("Remove from SpektraLab"); refusal = why
+            return
+        }
         // Capture One's own pictures stay where Capture One has them (2026-11-16): what SpektraLab has of them (a
         // frame) goes, and then it says why they are still listed, rather than doing nothing without a word.
         let held = Self.captureOnes(images, store: store)
         kept = held.isEmpty ? nil : (held.count, Self.keptWords(held, store: store))
-        if frames.isEmpty { trash(images.map(\.id), store: store); sayKept(); return }
+        versionRemovalCount = 0; removalAlsoTrashes = false
+        for group in Dictionary(grouping: images, by: { $0.id.source.uuidString + "/" + $0.id.image }).values {
+            guard let first = group.first, !held.contains(where: { $0.id == first.id }) else { continue }
+            let count = Set(group.map(\.id)).count
+            if count < first.variantCount { versionRemovalCount += count } else { removalAlsoTrashes = true }
+        }
         leaving = images.map(\.id)
         leavingStore = store
-        ask(frames)
+        leavingCells = images
+        removing = frames
+        if !frames.isEmpty || versionRemovalCount > 0 { confirmingRemoval = true }
+        else if let store = store as? CatalogSourcesStore { performRemoval(store: store, confirmedVersions: false) }
+        else { trash(leaving, store: store); sayKept(); cancelRemoval() }
+    }
+
+    func removalTitle(library: FrameCatalog) -> String {
+        versionRemovalCount > 0 ? (versionRemovalCount == 1 ? L("Remove this version?") : L("Remove these versions?"))
+            : RemovalWords.title(removing, library: library)
+    }
+    func removalMessage(library: FrameCatalog) -> String {
+        guard versionRemovalCount > 0 else { return RemovalWords.message(removing, library: library) }
+        return removalAlsoTrashes
+            ? L("Other versions stay. Photos with every version selected go to the library trash. This step cannot be undone.")
+            : L("The photo and other versions stay. This step cannot be undone.")
+    }
+    private func performRemoval(store: CatalogSourcesStore, confirmedVersions: Bool) {
+        guard !removalBusy else { return }
+        let cells = leavingCells
+        let confirmedFrames = !removing.isEmpty || confirmedVersions
+        leaving = []; leavingCells = []; leavingStore = nil; removing = []
+        versionRemovalCount = 0; removalAlsoTrashes = false; confirmingRemoval = false
+        removalBusy = true
+        removalTask = Task {
+            defer {
+                removalBusy = false
+                if refusal == nil { sayKept() } else { kept = nil }
+            }
+            do { try await store.removeLibraryCells(cells, confirmedVersions: confirmedVersions, confirmedFrames: confirmedFrames) }
+            catch { refusalTitle = L("Remove from SpektraLab"); refusal = error.localizedDescription }
+        }
     }
 
     /// Why Remove from SpektraLab has nothing to do for `images`, or nil (2026-11-16): every one is Capture One's
     /// own (`MacSource.isCaptureOnes`) and none has a frame of SpektraLab's. The picture's menu greys the item with
     /// this under it, as it greys Capture One's read-only edits (Delete Variant's).
     static func removeRefusal(_ images: [MacImage], frames: Set<LibraryFrame.ID>, store: any MacLibraryData) -> String? {
+        if let model = (store as? CatalogSourcesStore)?.model, model.exporter.isExporting,
+           model.exporter.batch?.items.contains(where: { frames.contains($0.id) }) == true {
+            return L("This version is being exported. Remove it after export finishes.")
+        }
         guard !images.isEmpty, frames.isEmpty else { return nil }
         let held = captureOnes(images, store: store)
         return held.count == images.count ? keptWords(held, store: store) : nil
@@ -98,7 +150,10 @@ final class MacLibraryActions {
         refusal = kept.words
     }
 
-    func cancelRemoval() { leaving = []; removing = []; kept = nil }
+    func cancelRemoval() {
+        leaving = []; leavingCells = []; leavingStore = nil; removing = []; kept = nil
+        versionRemovalCount = 0; removalAlsoTrashes = false; confirmingRemoval = false
+    }
 
     private func trash(_ ids: [MacImage.ID], store: (any MacLibraryData)?) {
         guard let store, !ids.isEmpty else { return }
@@ -241,6 +296,7 @@ final class MacLibraryActions {
     struct Notice: Equatable {
         var said: String
         var more: String?
+        var pasteBatch: UUID? = nil
         var line: String { more.map { said + " " + $0 } ?? said }
     }
     private var noticeShown: Task<Void, Never>?
@@ -305,11 +361,12 @@ final class MacLibraryActions {
         let generation = stops, before = making
         makingCount += images.count
         let progress = images.count > 1 ? FilmLabPasteBatch(total: images.count) : nil
+        if progress == nil, pasteProgress?.showingDone == true { pasteProgress = nil }
         if let progress {
             pasteProgress = progress
             MacPerfProbe.shared?.pasteProgressEvent("pasteBatchStarted", batch: progress)
         }
-        say(Notice(said: L("Pasting settings onto \(makingCount) pictures…")), for: nil)
+        say(Notice(said: L("Pasting settings onto \(makingCount) pictures…"), pasteBatch: pasteProgress?.id), for: nil)
         let ticket = UUID()
         making = Task { [weak self] in
             guard let self else { return }
@@ -587,7 +644,7 @@ final class MacLibraryActions {
         // Pastes that overlap (one still making frames when another lands) are told as one, when the
         // last lands: neither's count is lost.
         told += landed
-        if makingCount > 0 { say(Notice(said: L("Pasting settings onto \(makingCount) pictures…")), for: nil); return }
+        if makingCount > 0 { say(Notice(said: L("Pasting settings onto \(makingCount) pictures…"), pasteBatch: pasteProgress?.id), for: nil); return }
         let pasted = told
         told = Pasted()
         guard pasted.frames > pasted.paged else {
@@ -601,7 +658,7 @@ final class MacLibraryActions {
             more.append(pasted.developing == outside ? (outside == 1 ? L("Its preview is developing.") : L("Their previews are developing."))
                         : pasted.developing == 1 ? L("1 preview is developing.") : L("\(pasted.developing) previews are developing."))
         }
-        say(Notice(said: said, more: more.isEmpty ? nil : more.joined(separator: " ")), for: .seconds(8))
+        say(Notice(said: said, more: more.isEmpty ? nil : more.joined(separator: " "), pasteBatch: pasteProgress?.id), for: .seconds(8))
     }
 
     /// What the pastes landed since the notice last said so (`tell`).
@@ -631,16 +688,43 @@ final class MacLibraryActions {
     }
 
     private func finishPasteProgress() {
-        guard makingCount == 0, let shown = pasteProgress, shown.isFinished else { return }
+        guard makingCount == 0, let shown = pasteProgress, shown.isFinished, !shown.showingDone else { return }
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            // A feed can end between slices or be taken over by a page. Its lifetime is not
-            // proof that this paste's files are written; recheck the batch at the actual dismissal.
-            guard let self, self.makingCount == 0, self.pasteProgress?.id == shown.id, shown.isFinished else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            // The feed can register another slice while settling. Only one queued completion
+            // may claim this batch's done state after its edits and previews have landed.
+            guard let self, self.pasteProgress?.id == shown.id, self.makingCount == 0,
+                  shown.isFinished, !shown.showingDone else { return }
+            shown.showingDone = true
+            let hold = shown.isDemo ? FilmLabCheckArgs.pasteDemoHold : 1.6
+            do { try await Task.sleep(for: .seconds(hold)) } catch { return }
+            guard self.pasteProgress?.id == shown.id else { return }
             MacPerfProbe.shared?.pasteProgressEvent("pasteBatchFinished", batch: shown)
+            // Only this batch's notice leaves with its panel; another act may have spoken since.
+            if self.notice?.pasteBatch == shown.id { self.say(nil, for: nil) }
             self.pasteProgress = nil
         }
     }
+
+    /// Check-only progress. No photo, render queue, edit or preference participates.
+    func startPasteDemo(_ count: Int) {
+        guard count > 0, makingCount == 0, pasteProgress == nil else { return }
+        let batch = FilmLabPasteBatch(total: count)
+        batch.demoFraction = 0
+        pasteProgress = batch
+        Task { [weak self] in
+            for step in 1...80 {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, self.pasteProgress?.id == batch.id else { return }
+                batch.demoFraction = Double(step) / 80
+                batch.applied = count / 80 * step + (count % 80) * step / 80
+            }
+            guard let self, self.pasteProgress?.id == batch.id else { return }
+            batch.applied = count; batch.editsSaved = true
+            self.finishPasteProgress()
+        }
+    }
+    func stopPasteDemo() { if pasteProgress?.isDemo == true { pasteProgress = nil } }
 
     func perfPasteLanded() async { await making?.value }
     var perfPastePending: Bool { makingCount > 0 || feeding != nil || owedCursor < owedPreviews.count || (pasteProgress?.previewsPending ?? 0) > 0 }
@@ -671,14 +755,14 @@ struct MacLibraryDialogs: ViewModifier {
             } message: {
                 Text(actions.refusal.map { L(shown: $0) } ?? "")
             }
-            .confirmationDialog(RemovalWords.title(actions.removing, library: library),
+            .confirmationDialog(actions.removalTitle(library: library),
                                 isPresented: Binding(get: { actions.confirmingRemoval },
                                                      set: { actions.confirmingRemoval = $0 }),
                                 titleVisibility: .visible) {
                 Button(L("Remove from SpektraLab"), role: .destructive) { actions.remove(model, library) }
                 Button(L("Cancel"), role: .cancel) { actions.cancelRemoval() }
             } message: {
-                Text(RemovalWords.message(actions.removing, library: library))
+                Text(actions.removalMessage(library: library))
             }
             .confirmationDialog(actions.discarding.count == 1 ? L("Move this picture to the Trash?")
                                                               : L("Move \(actions.discarding.count) pictures to the Trash?"),

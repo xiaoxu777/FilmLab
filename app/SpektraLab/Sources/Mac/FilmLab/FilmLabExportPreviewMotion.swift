@@ -7,14 +7,39 @@ import SwiftUI
 import UIKit
 
 enum FilmLabExportPreviewMotion {
-    static let slow: Double = CommandLine.arguments.contains("--filmlab-motion-slow") ? 4 : 1
+    static let slow: Double = {
+        let arguments = CommandLine.arguments
+        let legacy = arguments.contains("--filmlab-motion-slow")
+        guard let index = arguments.firstIndex(of: "--filmlab-preview-slow"), index + 1 < arguments.count,
+              let factor = Double(arguments[index + 1]), factor.isFinite, factor > 0 else { return legacy ? 4 : 1 }
+        return legacy ? max(4, factor) : factor
+    }()
     static let calmCheck = CommandLine.arguments.contains("--filmlab-reduce-motion")
     static let duration: Double = 0.35 * slow
     static let fade: Double = 0.2 * slow
+    // The complete phone leaves promptly; only the photograph uses the longer return curve.
+    static let phoneExitDuration: Double = 0.14 * slow
+    static var phoneExit: Animation { .easeOut(duration: phoneExitDuration) }
+    static let arrivalPause: Double = 0.25 * slow
+    // Check-only launch stabilisation is wall time, independent of animation slow motion.
+    static let launchGraceDuration: Double = 2
+    static let coachDelay: Double = 0.4 * slow
+    static let coachBobDuration: Double = 1.2 * slow
     static var move: Animation { .easeOut(duration: duration) }
-    static var near: Animation { .spring(response: 0.6 * slow, dampingFraction: 0.86) }
+    // Pull back on a bounded curve before replacing the feed.
+    static let zoomOutDuration: Double = 0.45 * slow
+    // Hold the complete phone still so the new platform can be read.
+    static let platformPause: Double = 0.6 * slow
+    // A nearly critically damped approach; no perceptible overshoot at the post.
+    static let zoomInResponse: Double = 0.95 * slow
+    static var zoomOut: Animation { .easeInOut(duration: zoomOutDuration) }
+    static var near: Animation { .spring(response: zoomInResponse, dampingFraction: 1) }
+    static let photoDuration: Double = 0.4 * slow
+    static var photo: Animation { .spring(response: photoDuration, dampingFraction: 0.92) }
+    static let feedSettleDuration: Double = 0.4 * slow
     // A bounded, soft landing: a spring's settling tail must not hold the canvas handoff past 0.6 s.
-    static var returning: Animation { .timingCurve(0.2, 0.85, 0.25, 1, duration: 0.5 * slow) }
+    static let returnDuration: Double = 0.5 * slow
+    static var returning: Animation { .timingCurve(0.2, 0.85, 0.25, 1, duration: returnDuration) }
     static var crossfade: Animation { .easeInOut(duration: fade) }
 
     // DevelopCanvas.fitSize(in:), including its Mac-point inset and rounding. This overlay is in that canvas's
@@ -132,19 +157,22 @@ struct FilmLabExportPreviewFlight {
     let start: CGRect
     let end: CGRect
     let endPictureScale: CGFloat
+    let endPixelBleed: CGFloat
     let sheetColour: Color
     let radius: CGFloat
     let bottomRadius: CGFloat
 
     init(pixels: FilmLabExportPreviewPixels, area: CGSize, start: CGRect, end: CGRect,
-         shot: FilmLabPurposeShot, radius: CGFloat, bottomRadius: CGFloat) {
+         shot: FilmLabPurposeShot, radius: CGFloat, bottomRadius: CGFloat, screenScale: CGFloat) {
         self.pixels = pixels; self.area = area; self.start = start; self.end = end
         let file = end.width / max(end.height, 1) > shot.fileAspect
             ? CGSize(width: end.width, height: end.width / shot.fileAspect)
             : CGSize(width: end.height * shot.fileAspect, height: end.height)
         let pictureWidth = min(file.width, file.height * shot.aspect)
         endPictureScale = pictureWidth / max(start.width, 1)
-        sheetColour = shot.sheetColour
+        // Match the slot's two logical points of bleed at the endpoint; keep the canvas endpoint exact.
+        endPixelBleed = 2 * screenScale / max(min(pictureWidth, pictureWidth / shot.aspect), 1)
+        sheetColour = shot.border == .none ? Color(white: 0.08) : shot.sheetColour
         self.radius = radius; self.bottomRadius = bottomRadius
     }
 }
@@ -164,8 +192,8 @@ struct FilmLabExportPreviewMovingPhoto: View, Animatable {
 
     var body: some View {
         if let f = flight {
-            // The reverse morph and pulling the phone away share the same presentation zoom. At progress one the
-            // copy exactly covers the near post; at zero its position, scale and mask exactly match the canvas.
+            // Departure holds the phone's last pose while this plane alone returns. At progress one the copy
+            // covers the near post; at zero its position, scale and mask exactly match the canvas.
             let end = pose.transform(f.end, at: zoom)
             let magnification = end.width / max(f.end.width, 0.0001)
             let x = f.start.midX + (end.midX - f.start.midX) * progress - f.area.width / 2
@@ -176,6 +204,8 @@ struct FilmLabExportPreviewMovingPhoto: View, Animatable {
                 f.sheetColour
                 f.pixels
                     .frame(width: f.start.width, height: f.start.height)
+                    // The resting slot's bleed arrives continuously, with no scale twitch at the handoff.
+                    .scaleEffect(1 + f.endPixelBleed * progress)
                     .scaleEffect(1 + (f.endPictureScale * magnification - 1) * progress)
                     .offset(x: x, y: y)
             }

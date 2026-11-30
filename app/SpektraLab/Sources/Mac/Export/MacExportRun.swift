@@ -63,6 +63,7 @@ final class MacExportRun {
         var problem: String? {
             switch state {
             case .failed(let why), .leftOut(let why): why
+            case .stopped: L("Stopped")
             default: nil
             }
         }
@@ -85,6 +86,8 @@ final class MacExportRun {
     private(set) var shareFiles: [URL] = []
     /// How many of the batch's jobs the scheduler held under way at once, at the most (the check's).
     private(set) var mostAtOnce = 0
+    /// Last service snapshot, retained for the check log even after clear() removes its batch.
+    @ObservationIgnored private(set) var serviceItems: [ExportService.Item] = []
 
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private weak var exporter: ExportService?
@@ -141,11 +144,31 @@ final class MacExportRun {
         for (k, l) in leftOut.enumerated() {
             made.append(Line(id: batch.items.count + k, frameID: nil, name: l.name, state: .leftOut(l.why)))
         }
+        // start() omits IDs no longer in the catalog; keep each missing occurrence visible.
+        var remaining = batch.items.map(\.id)
+        for id in frames {
+            if let i = remaining.firstIndex(of: id) { remaining.remove(at: i) }
+            else { made.append(Line(id: made.count, frameID: nil, name: id.uuidString,
+                                    state: .leftOut(L("Nothing to develop it from")))) }
+        }
         lines = made
+        if FilmLabExportOptions.timeLog { serviceItems = batch.items }
         isRunning = true
-        let token = batch.folder
+        let token = batch.id
+        exporter.retainBatch(token)
+        FilmLabExportTimeLog.sampleNow()
         watcher?.cancel()
-        watcher = Task { [weak self] in await self?.watch(exporter, token: token) }
+        let destination = self.folder
+        watcher = Task { [weak self] in
+            // Sweep only this batch's chosen destination, once, before any placement can begin.
+            // Rendering may run meanwhile; neither the main actor nor the writer does the scan.
+            if let destination {
+                await Task.detached(priority: .utility) {
+                    ExportTempSweep.shared.sweep(destination, kind: .parts)
+                }.value
+            }
+            await self?.watch(exporter, token: token)
+        }
         Log.note(.export, "mac batch", ["pictures": batch.items.count, "left_out": leftOut.count,
                                         "format": recipe.format.rawValue, "colour": recipe.colour.rawValue,
                                         "size": recipe.size.title, "destination": recipe.destination.rawValue])
@@ -170,16 +193,19 @@ final class MacExportRun {
     }
 
     /// Follows the service's batch until it has ended and every finished file is in the folder.
-    private func watch(_ exporter: ExportService, token: URL?) async {
+    private func watch(_ exporter: ExportService, token: UUID) async {
         guard let recipe else { return }
         var placing = false
         while !Task.isCancelled {
-            // Another batch in the service's hands (not this page's: a harness's): this one is over.
-            guard let batch = exporter.batch, batch.folder == token else {
-                for i in lines.indices where !lines[i].isEnded { lines[i].state = .stopped; lines[i].ended = Date() }
+            // Follow this batch's lease even if another sheet has cleared/replaced the service's batch.
+            guard let batch = exporter.retainedBatch(token) else {
+                for i in lines.indices where !lines[i].isEnded {
+                    lines[i].state = .failed(L("The file was not written")); lines[i].ended = Date()
+                }
                 break
             }
-            let atOnce = exporter.batch?.items.filter { if case .running = $0.state { true } else { false } }.count ?? 0
+            if FilmLabExportOptions.timeLog { serviceItems = batch.items }
+            let atOnce = batch.items.filter { if case .running = $0.state { true } else { false } }.count
             mostAtOnce = max(mostAtOnce, atOnce)
             for (i, item) in batch.items.enumerated() where i < lines.count {
                 var line = lines[i]
@@ -219,7 +245,7 @@ final class MacExportRun {
                         line.state = .saved(file)
                     }
                 case .stopped:
-                    line.state = .stopped
+                    line.state = stopping ? .stopped : .failed(L("The file was not written"))
                     if line.ended == nil { line.ended = now }
                 case .failed:
                     line.state = .failed(L("Could not develop"))
@@ -238,10 +264,19 @@ final class MacExportRun {
             }
             try? await Task.sleep(for: .milliseconds(25))
         }
+        // Cancellation/replacement must not leave unfinished rows looking like success.
+        for i in lines.indices where !lines[i].isEnded {
+            lines[i].state = stopping ? .stopped : .failed(L("The file was not written"))
+            lines[i].ended = Date()
+        }
+        if FilmLabExportOptions.timeLog { serviceItems = exporter.retainedBatch(token)?.items ?? serviceItems }
         isRunning = false
         stopping = false
-        // Files: every finished picture is in the folder, so the batch's own copies go.
-        if recipe.destination == .files, exporter.batch?.folder == token { exporter.clear() }
+        // Capture the final service state before clearing it; unlike an observation callback this
+        // cannot miss a fast second batch. A lease keeps all sources alive through each awaited copy.
+        FilmLabExportTimeLog.sampleNow()
+        if recipe.destination == .files, exporter.batch?.id == token { exporter.clear() }
+        exporter.releaseBatch(token)
         Log.note(.export, "mac batch ended", ["saved": saved, "problems": problems.count, "stopped": wasStopped])
     }
 
@@ -256,8 +291,13 @@ final class MacExportRun {
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let part = folder.appendingPathComponent(".\(UUID().uuidString).spkpart")
+        let sweepOwner = UUID()
+        ExportTempSweep.shared.protect([part], owner: sweepOwner)
+        defer {
+            try? fm.removeItem(at: part)
+            ExportTempSweep.shared.protect([], owner: sweepOwner)
+        }
         try fm.copyItem(at: file, to: part)
-        defer { try? fm.removeItem(at: part) }
         let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
         for n in 1...9_999 {
             let candidate = n == 1 ? name : "\(stem)-\(n)" + (ext.isEmpty ? "" : "." + ext)
@@ -268,8 +308,12 @@ final class MacExportRun {
             case ENOTSUP, EINVAL:
                 // A disk that cannot rename exclusively (some network and FAT volumes): looked at first.
                 if fm.fileExists(atPath: target.path) { continue }
-                try fm.moveItem(at: part, to: target)
-                return target
+                do { try fm.moveItem(at: part, to: target); return target }
+                catch {
+                    // Another process can claim it between exists and move on these volumes.
+                    if fm.fileExists(atPath: target.path), fm.fileExists(atPath: part.path) { continue }
+                    throw error
+                }
             default:
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }

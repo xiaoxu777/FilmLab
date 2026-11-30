@@ -19,11 +19,27 @@
 //    --filmlab-signature-pad opens the empty import sheet (legacy spelling).
 //  With --develop --frame NAME --filmlab-mode grade, in 专业 (filmlab.showAdvanced):
 //    --filmlab-grade-tab effects --filmlab-grade-open format
+//  With --develop --frame NAME --filmlab-mode personalize:
+//    --filmlab-personalize-toggle ID:ON_AT[:OFF_AT]
+//      ID: edge | date | mark. Times are finite seconds after the column appears: 0 <= ON_AT < OFF_AT.
+//      OFF_AT is optional. Sets the header switch's actual Binding on, then optionally off; once per process.
+//      No --filmlab-edge is needed. An empty watermark library opens typing, just like clicking its switch.
+//      Keep the column visible and the frame open. Omit --filmlab-open/walk to see the body unfold and fold.
+//    --filmlab-personalize-walk ROW,WAIT,GAP,COUNT
+//      ROW: view | scan | filter | holes | textstyle; WAIT >= 0, GAP > 0.1, COUNT > 0.
+//      Starts when that row is mounted, waits WAIT seconds, then cycles its actual segmented Binding.
+//      Use --filmlab-edge "format=135;mode=thin" for view/scan; add --filmlab-open edge-detail in 专业 for holes.
+//      For textstyle use --filmlab-mark "text=Walk;style=print" --filmlab-open mark.
+//      Keep the column visible and the frame open; one row/walk per process, in Debug and Release.
+//      Buffers all measurements; writes ~/Library/Logs/FilmLab-personalize-walk.txt only after the last window.
+//      Preview completion is not sampled: the control's Binding has no per-request completion token.
 //  Edge/text edits use the ordinary session history and persistence: launch in a scratch home/catalog.
 //  No argument means no action. Each edit/presentation is consumed once per process, never once per view.
 
 import CoreGraphics
 import Foundation
+import SwiftUI
+import UIKit
 
 @MainActor
 enum FilmLabPersonalizeCheck {
@@ -55,6 +71,7 @@ enum FilmLabPersonalizeCheck {
     static let gradeFormat = FilmLabCheckArgs.value("--filmlab-grade-open") == "format"
 
     static var scrollTarget: String? {
+        if let walk { return "filmlab.personalize.walk." + walk.row }
         if markControls, mark?.text.isEmpty != true { return "watermark-controls" }
         // A pad must have its section in view even when no --filmlab-open was given.
         if signaturePad || fontPicker != nil || mark != nil { return "watermark" }
@@ -67,6 +84,7 @@ enum FilmLabPersonalizeCheck {
     }
 
     static func expands(_ id: String) -> Bool {
+        if let walk, id == (walk.row == "textstyle" ? "watermark" : "film-edge") { return true }
         if signaturePad || fontPicker != nil || mark != nil || markControls, id == "watermark" { return true }
         switch open {
         case .edge, .edgeDetail: return id == "film-edge"
@@ -96,7 +114,7 @@ enum FilmLabPersonalizeCheck {
         do { try await Task.sleep(for: .milliseconds(300)) } catch { return false }
         // The column's scroll task can outrun font activation and the worker baking a text PNG. Wait for the
         // controls before its second layout settle; the watermark task itself opts out to avoid waiting on itself.
-        if markControls, mark != nil, waitForMark {
+        if markControls || walk?.row == "textstyle", mark != nil, waitForMark {
             for _ in 0..<100 where !markReady {
                 guard !Task.isCancelled, session.frame?.id == frameID, !session.exportHolds() else { return false }
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
@@ -126,6 +144,8 @@ enum FilmLabPersonalizeCheck {
     }
 
     static func applyEdge(_ session: OpenFrameSession, frame: LibraryFrame, body: Int) async {
+        walkTrace("edge setup start consumed=\(consumed.contains(.edge))")
+        defer { walkTrace("edge setup end cancelled=\(Task.isCancelled) consumed=\(consumed.contains(.edge))") }
         guard edge != nil, await settle(session, frameID: frame.id),
               session.edit.appliesFilm, frame.pair == nil, session.pair == nil, consume(.edge) else { return }
         let aspect = frame.originalSize.aspect
@@ -149,6 +169,59 @@ enum FilmLabPersonalizeCheck {
             default: break
             }
         }
+    }
+}
+
+// Installed on the section, outside its folded body: the edge can start off. Assign the exact
+// Binding handed to the header's SpkToggle, retaining its setter's animation/history and the
+// header/column's value-scoped springs, without a second edit path or an extra transaction.
+extension FilmLabPersonalizeCheck {
+    private struct Toggle {
+        let id: String
+        let onAt: Double
+        let offAt: Double?
+    }
+    private static let toggle: Toggle? = {
+        guard let parts = FilmLabCheckArgs.value("--filmlab-personalize-toggle")?
+            .split(separator: ":", omittingEmptySubsequences: false),
+              parts.count == 2 || parts.count == 3,
+              let id = ["edge": "film-edge", "date": "date-back", "mark": "watermark"][String(parts[0])],
+              let onAt = Double(parts[1]), onAt.isFinite, onAt >= 0 else { return nil }
+        var offAt: Double?
+        if parts.count == 3 {
+            guard let value = Double(parts[2]), value.isFinite, value > onAt else { return nil }
+            offAt = value
+        }
+        return Toggle(id: id, onAt: onAt, offAt: offAt)
+    }()
+    private static var columnAppearedAt: Double?
+    private static var toggled = false
+
+    static func columnAppeared() {
+        guard toggle != nil, columnAppearedAt == nil else { return }
+        columnAppearedAt = CACurrentMediaTime()
+    }
+
+    static func runToggle(id: String, selection: Binding<Bool>, enabled: Bool) async {
+        guard let toggle, toggle.id == id, !toggled, enabled else { return }
+        toggled = true
+        // A child's task can be scheduled before its column's onAppear. Keep the clock
+        // anchored to the column, rather than silently losing the request in that order.
+        while columnAppearedAt == nil {
+            do { try await Task.sleep(for: .milliseconds(1)) } catch { return }
+            guard !Task.isCancelled else { return }
+        }
+        guard let appearedAt = columnAppearedAt else { return }
+        do { try await Task.sleep(for: .seconds(max(0, appearedAt + toggle.onAt - CACurrentMediaTime()))) }
+        catch { return }
+        guard !Task.isCancelled else { return }
+        if !selection.wrappedValue { selection.wrappedValue = true }
+        guard let offAt = toggle.offAt else { return }
+        // Both deadlines refer to appearance; time spent in the on action does not extend OFF_AT.
+        do { try await Task.sleep(for: .seconds(max(0, appearedAt + offAt - CACurrentMediaTime()))) }
+        catch { return }
+        guard !Task.isCancelled else { return }
+        if selection.wrappedValue { selection.wrappedValue = false }
     }
 }
 
@@ -193,5 +266,143 @@ extension FilmLabPersonalizeCheck {
             if let size = dateFields["size"].flatMap(Double.init) { edit.dateBack.size = min(max(size, 0.4), 3) }
             if let brightness = dateFields["brightness"].flatMap(Double.init) { edit.dateBack.brightness = min(max(brightness, 1), 3) }
         }
+    }
+}
+
+// The opt-in row lives on SegmentedSwitch, so the walk invokes its actual Binding (including
+// draft writeback and text/font preparation), never a second implementation of a control's setter.
+extension FilmLabPersonalizeCheck {
+    private struct Walk {
+        let row: String
+        let wait: Double
+        let gap: Double
+        let count: Int
+    }
+    private static let walk: Walk? = {
+        guard let parts = FilmLabCheckArgs.value("--filmlab-personalize-walk")?.split(separator: ","),
+              parts.count == 4, ["view", "scan", "filter", "holes", "textstyle"].contains(String(parts[0])),
+              let wait = Double(parts[1]), wait.isFinite, wait >= 0,
+              let gap = Double(parts[2]), gap.isFinite, gap > 0.1,
+              let count = Int(parts[3]), count > 0 else { return nil }
+        return Walk(row: String(parts[0]), wait: wait, gap: gap, count: count)
+    }()
+    private static var walked = false
+    private static var walking = false
+
+    /// Temporary lifecycle diagnostics, including malformed arguments that never produce a Walk.
+    /// Do not log individual samples inside the measured windows.
+    static func walkTrace(_ message: @autoclosure () -> String) {
+        guard FilmLabCheckArgs.value("--filmlab-personalize-walk") != nil else { return }
+        NSLog("[filmlab-walk-life] t=%.6f %@", CACurrentMediaTime(), message())
+    }
+
+    static func runWalk<Option: Hashable>(row: String, options: [Option], selection: Binding<Option>, reduce: Bool) async {
+        walkTrace("walk task row=\(row) requested=\(walk?.row ?? "invalid") options=\(options.count) walking=\(walking) walked=\(walked) cancelled=\(Task.isCancelled)")
+        guard let walk, walk.row == row, options.count > 1 else {
+            walkTrace("walk skip row=\(row) reason=argument-or-options")
+            return
+        }
+        // A remounted row can start BEFORE the cancelled predecessor resumes its defer.
+        // Returning on the predecessor's reservation loses this sole appearance forever.
+        // Wait with the new view-owned task; never detach a Binding from its row's lifetime.
+        if walking { walkTrace("walk handoff wait row=\(row)") }
+        while walking {
+            do { try await Task.sleep(for: .milliseconds(1)) }
+            catch { walkTrace("walk handoff cancelled row=\(row)"); return }
+        }
+        guard !Task.isCancelled, !walked else {
+            walkTrace("walk skip row=\(row) reason=cancelled-or-completed")
+            return
+        }
+        walking = true
+        var finished = false
+        var phase = "wait"
+        defer {
+            walking = false
+            walkTrace("walk end row=\(row) phase=\(phase) finished=\(finished) cancelled=\(Task.isCancelled)")
+        }
+        walkTrace("walk acquired row=\(row) wait=\(walk.wait)")
+        let meter = FilmLabPersonalizeWalkMeter()
+        // Warm the display link before WAIT ends, as the mode probe does.
+        meter.start()
+        defer { meter.stop() }
+        do { try await Task.sleep(for: .seconds(walk.wait)) } catch { return }
+        walkTrace("walk ready row=\(row)")
+        var lines: [String] = []
+        for step in 1...walk.count {
+            phase = "step-\(step)"
+            guard !Task.isCancelled else { return }
+            let old = selection.wrappedValue
+            guard let index = options.firstIndex(of: old) else { return }
+            let next = options[(index + 1) % options.count]
+            let began = CACurrentMediaTime()
+            let end = began + walk.gap - 0.1
+            meter.begin(at: began, until: end)
+            var setterMS = 0.0
+            // Same spring as the segmented pill's value-scoped animation. Only the Binding
+            // call is charged to setter_ms, not the transaction setup or subsequent layout.
+            withAnimation(FilmLabSpring.select(reduce: reduce)) {
+                let before = CACurrentMediaTime()
+                selection.wrappedValue = next
+                setterMS = (CACurrentMediaTime() - before) * 1000
+            }
+            do { try await Task.sleep(for: .seconds(max(0, end - CACurrentMediaTime()))) } catch { return }
+            let sample = meter.finish()
+            lines.append("step \(step) \(row) \(old)->\(next)"
+                         + String(format: " setter_ms=%.3f longest_gap_ms=%.3f gaps_over_33=%d frames=%d window_ms=%.3f",
+                                  setterMS, sample.longest, sample.over33, sample.frames, sample.window))
+            if step < walk.count {
+                do { try await Task.sleep(for: .seconds(max(0, began + walk.gap - CACurrentMediaTime()))) } catch { return }
+            }
+        }
+        finished = true
+        walked = true
+        phase = "report"
+        meter.stop()
+        let report = lines.joined(separator: "\n") + "\n"
+        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/FilmLab-personalize-walk.txt")
+        // No file creation, append, synchronize or NSLog inside a measured window.
+        await Task.detached(priority: .utility) {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try report.write(to: url, atomically: true, encoding: .utf8)
+            } catch { NSLog("[filmlab-personalize-walk] log write failed: %@", String(describing: error)) }
+        }.value
+        walkTrace("walk report row=\(row) steps=\(lines.count)")
+    }
+}
+
+/// Main-thread cadence only. As in the mode probe, clip the tail at the requested deadline:
+/// even a window with no callback records the interval during which the main queue could not deliver one.
+@MainActor
+private final class FilmLabPersonalizeWalkMeter: NSObject {
+    struct Sample { let longest: Double; let over33: Int; let frames: Int; let window: Double }
+    private var link: CADisplayLink?
+    private var began = 0.0
+    private var ends = 0.0
+    private var last = 0.0
+    private var gaps: [Double] = []
+
+    func start() {
+        let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link = l
+        l.add(to: .main, forMode: .common)
+    }
+    func stop() { link?.invalidate(); link = nil }
+    func begin(at start: Double, until end: Double) {
+        began = start; ends = end; last = start; gaps.removeAll(keepingCapacity: true)
+    }
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        guard began > 0, now <= ends else { return }
+        gaps.append((now - last) * 1000)
+        last = now
+    }
+    func finish() -> Sample {
+        let intervals = gaps + [max(0, ends - last) * 1000]
+        let sample = Sample(longest: intervals.max() ?? 0, over33: intervals.filter { $0 > 33 }.count,
+                            frames: gaps.count, window: (ends - began) * 1000)
+        began = 0
+        return sample
     }
 }

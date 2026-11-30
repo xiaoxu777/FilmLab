@@ -959,13 +959,18 @@ struct ScenePanel: View {
 
     /// Embedded, the rows move up by what the chips took.
     private var lift: CGFloat { embedded ? PanelY.Scene.first - DecodeSection.firstBaseline : 0 }
-    /// Embedded, the band ends under the note's two lines.
-    static let embeddedHeight = PanelY.Scene.note - (PanelY.Scene.first - DecodeSection.firstBaseline)
-        + PanelY.Part.noteLead + 8
+    /// Embedded, stop under the last ruler when no note is present; otherwise reserve just its lines.
+    static func embeddedHeight(_ reach: PanelNotes.SceneReach) -> CGFloat {
+        let lift = PanelY.Scene.first - DecodeSection.firstBaseline
+        let lines = PanelNotes.whiteBalance(reach).count
+        return lines == 0
+            ? PanelY.Scene.second - lift + PanelY.Part.rulerDrop + PanelY.Part.rulerHalf + 8
+            : PanelY.Scene.note - lift + CGFloat(lines - 1) * PanelY.Part.noteLead + 8
+    }
 
     var body: some View {
         let d = decode
-        DrawnBand(height: embedded ? Self.embeddedHeight : PanelY.height) {
+        DrawnBand(height: embedded ? Self.embeddedHeight(reach) : PanelY.height) {
             if !embedded {
                 HStack(spacing: 12) {
                     ChipRow(options: tools, selection: $tool, title: \.title, height: PanelY.Scene.chipHeight,
@@ -1002,7 +1007,9 @@ struct ScenePanel: View {
                          onEditingChanged: editing)
                     .rowEnabled(reaches)
                     .baseline(PanelY.Scene.second - lift)
-                panelNote(PanelNotes.whiteBalance(reach)).baseline(PanelY.Scene.note - lift)
+                if !PanelNotes.whiteBalance(reach).isEmpty {
+                    panelNote(PanelNotes.whiteBalance(reach)).baseline(PanelY.Scene.note - lift)
+                }
             case .placement:
                 // pro-control's Scene Placement page, as it was, at this page's rows. It is the
                 // film's latitude, not the file's decode: it reaches every frame the film is applied

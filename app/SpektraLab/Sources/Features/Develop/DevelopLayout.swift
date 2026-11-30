@@ -281,8 +281,8 @@ enum PanelNotes {
     /// Scene: the two controls of a RAW file's decode, and what a frame they do not reach says.
     static func whiteBalance(_ reach: SceneReach) -> [String] {
         switch reach {
-        case .raw: [L("The RAW file's white balance, before the film."), L("RAW files only.")]
-        case .notRAW: [L("This frame is not a RAW file: its camera set its white balance."), L("These reach a RAW file's decode only.")]
+        case .raw: []
+        case .notRAW: [L("Not a RAW file: can't adjust")]
         case .previewCopy: [L("This frame's RAW is in Photos: its preview copy is developed."), L("These reach a RAW file's decode only.")]
         case .rawInPair: [L("This frame's own white balance, before the film."), L("The photograph by itself changes with it.")]
         case .gone: [L("This frame is no longer in the library."), L("Replace or remove it under Frame.")]
@@ -496,7 +496,7 @@ enum PanelState: Hashable, Sendable {
                 out.append(B.box("↺", top: PanelY.Scene.reset - PanelY.Scene.resetRadius, height: 2 * PanelY.Scene.resetRadius, lane: "tools"))
                 out += B.ruler("Temperature", PanelY.Scene.first) + B.ruler("Tint", PanelY.Scene.second)
                 out.append(B.note("White Balance's note", PanelY.Scene.note,
-                                  lines: PanelNotes.SceneReach.allCases.map { PanelNotes.whiteBalance($0).count }.max() ?? 2))
+                                  lines: PanelNotes.SceneReach.allCases.map { PanelNotes.whiteBalance($0).count }.max() ?? 0))
             case .placement:
                 // Edit › EngineRouter › Decode's second pill: pro-control's Scene Placement page, at the Scene page's rows.
                 out += B.ruler("Highlight", PanelY.Scene.first) + B.ruler("Shadow", PanelY.Scene.second)

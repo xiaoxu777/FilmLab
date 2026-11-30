@@ -999,6 +999,21 @@
    "run": "\"$out/update_selftest\""
   },
   {
+   "id": "filmlab_update_selftest",
+   "build": [
+    "-O",
+    "-swift-version", "5",
+    "-D", "FILMLAB_UPDATE_SELFTEST",
+    "-parse-as-library",
+    "-o",
+    "$out/filmlab_update_selftest",
+    "$src/Mac/Update/FilmLabUpdater.swift",
+    "$src/Mac/Update/FilmLabUpdateKey.swift",
+    "$here/tools/filmlab_update_selftest.swift"
+   ],
+   "run": "\"$out/filmlab_update_selftest\""
+  },
+  {
    "id": "agent_selftest",
    "build": [
     "-O",

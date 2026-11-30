@@ -106,20 +106,27 @@ struct FilmLabFilmFormatSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
+                        .transition(.opacity)
                 } else {
-                    FilmLabSectionHeader(title: L("Film format"), folded: isFolded, id: "film-format",
-                                        value: Self.cardName(FilmFrame.named(session.edit.params.filmFrame)),
-                                        toggleFold: { folded.toggle() })
-                    FilmLabFoldBody(open: !isFolded) {
-                    Text(L("Smaller film, coarser grain and wider halation."))
-                        .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16).padding(.bottom, 8)
-                        FilmSizeSection(session: session, frame: frame, controlsOnly: true, cardName: Self.cardName)
+                    VStack(spacing: 0) {
+                        FilmLabSectionHeader(title: L("Film format"), folded: isFolded, id: "film-format",
+                                            value: Self.cardName(FilmFrame.named(session.edit.params.filmFrame)),
+                                            toggleFold: { folded.toggle() })
+                        FilmLabFoldBody(open: !isFolded) {
+                            Text(L("Smaller film, coarser grain and wider halation."))
+                                .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16).padding(.bottom, 8)
+                            FilmSizeSection(session: session, frame: frame, controlsOnly: true, cardName: Self.cardName)
+                        }
                     }
+                    .transition(.opacity)
                 }
             }
+            .filmLabFoldAnimation(value: isFolded)
+            .animation(.easeOut(duration: 0.18), value: session.edit.filmEdge.effective)
+            .transaction { $0.disablesAnimations = false }
             .filmLabAdjustmentCard()
             .accessibilityIdentifier("filmlab.grade.film-format")
             .task(id: frame.id) { await FilmLabPersonalizeCheck.applyEdge(session, frame: frame, body: settings.bodySeed) }

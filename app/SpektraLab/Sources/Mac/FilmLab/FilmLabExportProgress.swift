@@ -38,29 +38,55 @@ struct FilmLabExportProgress {
     }
 }
 
-/// One scan curve for paper and single-photo progress; independent of resetting render-stage fractions.
-enum FilmLabExportScan {
-    static func single(at time: Double, flash: Double?, saved: Double?, tempo: Double) -> Double {
-        let flash = flash ?? 0.46
-        if time < flash {
-            let feed = min(1, max(0, time / max(flash, 0.001)))
-            return 0.05 * (1 - pow(1 - feed, 3))
-        }
-        return 0.05 + 0.95 * sweep(at: time, flash: flash, saved: saved, tempo: tempo, calm: false)
+/// Design seconds: lift → negative projection → cone out → develop → lift/file.
+/// The first fast-file cycle is 0.42 + 0.50 + 0.15 + 0.60 + 0.22 = 1.89 s.
+/// File work owns its own clock; a slow file holds the image low rather than holding the exporter.
+enum FilmLabExportBeat {
+    static let lift = 0.32
+    static let negative = 0.10
+    static let firstProjectionAt = lift + negative
+    static let laterNegative = 0.10
+    static let firstProjection = 0.50
+    static let batchProjection = 0.20
+    static let coneOut = 0.15
+    static let develop = 0.60
+    static let settle = 0.18
+    static let file = 0.22
+    static let flights = 2
+    static let gather = 0.30
+    static let endHold = 1.2
+    static let dimOut = 0.4
+    static let home = 0.45
+    static let failed = 0.56
+}
+
+/// Positive density, after the projection and the cone's fade. The first layer reveals shadows;
+/// a saved file lets the normal colour layer finish. A file still being made stays below 0.38.
+enum FilmLabExportDevelop {
+    static func start(projection: Double, duration: Double, tempo k: Double) -> Double {
+        projection + (duration + FilmLabExportBeat.coneOut) * k
     }
 
-    static func sweep(at time: Double, flash: Double?, saved: Double?, tempo: Double, calm: Bool) -> Double {
-        guard !calm else { return 1 }
-        guard let flash, time >= flash else { return 0 }
-        let age = max(0, time - flash)
+    static func amount(at time: Double, projection: Double?, duration: Double,
+                       saved: Double?, off: Double?, tempo k: Double) -> Double {
+        guard let projection else { return 0 }
+        let start = self.start(projection: projection, duration: duration, tempo: k)
+        let lowEnd = start + FilmLabExportBeat.develop * 0.5 * k
         func ease(_ x: Double) -> Double { 1 - pow(1 - min(1, max(0, x)), 3) }
-        func held(_ age: Double) -> Double { 0.94 * ease(age / max(0.001, 2.8 * tempo)) }
-        if let saved {
-            let finish = max(saved, flash + 0.20 * tempo)
-            if time < finish { return held(age) }
-            let atSave = held(max(0, finish - flash))
-            return atSave + (1 - atSave) * ease((time - finish) / max(0.001, 0.16 * tempo))
+        func held(_ t: Double) -> Double {
+            if t <= lowEnd { return 0.32 * ease((t - start) / max(0.001, lowEnd - start)) }
+            return 0.32 + 0.06 * (1 - exp(-(t - lowEnd) / 2.5))
         }
-        return held(age)
+        guard let saved else { return held(time) }
+        let from = max(saved, lowEnd)
+        let to = max(off ?? self.off(projection: projection, duration: duration, saved: saved, tempo: k), from + 0.001)
+        if time <= from { return held(time) }
+        let a = held(from)
+        return a + (1 - a) * ease((time - from) / (to - from))
+    }
+
+    static func off(projection: Double, duration: Double, saved: Double, tempo k: Double) -> Double {
+        max(start(projection: projection, duration: duration, tempo: k) + FilmLabExportBeat.develop * k,
+            saved + FilmLabExportBeat.settle * k)
     }
 }

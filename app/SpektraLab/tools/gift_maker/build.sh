@@ -32,6 +32,7 @@ ESCAPED=${ESCAPED//\"/\\\"}
 /usr/libexec/PlistBuddy -c "Add :FilmLabProjectPath string \"$ESCAPED\"" "$PLIST"
 /usr/libexec/PlistBuddy -c 'Add :NSAppleEventsUsageDescription string 制作安装盘需要设置访达窗口。' "$PLIST"
 /usr/libexec/PlistBuddy -c 'Add :NSRemovableVolumesUsageDescription string 需要读取外置磁盘上的 FilmLab 工程。' "$PLIST"
+/usr/libexec/PlistBuddy -c 'Add :NSDesktopFolderUsageDescription string 将做好的安装盘存到桌面。' "$PLIST"
 /usr/libexec/PlistBuddy -c 'Add :NSHighResolutionCapable bool true' "$PLIST"
 # FilmLab's own icon, from the last built or installed app; without one the helper has no icon.
 ICON="$PROJECT/build/DerivedData/Build/Products/Release-maccatalyst/FilmLab.app/Contents/Resources/SpektraLab.icns"

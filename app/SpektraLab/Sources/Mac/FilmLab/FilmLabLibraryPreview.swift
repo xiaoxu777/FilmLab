@@ -1,7 +1,7 @@
 //  FilmLabLibraryPreview.swift — 图库: the chosen photo large at the right of the grid.
 //
 //  The owner, 2026-11-25: "应该选择图像后右侧可以阅览照片". With a photo chosen the page's centre is grid | preview, a line
-//  between them that is dragged; with nothing chosen (or the preview switched off: the grid header's button, ⌥⌘V) the
+//  between them that is dragged; with nothing chosen (or the preview switched off: the grid header's button, ⌥⌘P) the
 //  grid has the whole width. The picture is `BrowserViewerSplit`'s — the frame's develop where the photo has been
 //  opened in 冲洗, else the file's own preview, exactly what its cell shows, larger — and under it FilmLab's own two
 //  lines: the name, 留用 / 不要, the stars and the label; then the exposure, the lens and the film. A double click
@@ -153,6 +153,8 @@ struct FilmLabLibraryPreview: View {
             if let image { foot(image) }
         }
         .background(Theme.well)
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { FilmLabPhotosArea.shared.set($0, preview: true) }
+        .onDisappear { FilmLabPhotosArea.shared.set(nil, preview: true) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("filmlab.library.preview")
     }
@@ -190,6 +192,8 @@ struct FilmLabLibraryPreview: View {
         .padding(.top, MacMetric.pt(8)).padding(.bottom, MacMetric.pt(11))
         .background(Theme.chrome)
         .overlay(alignment: .top) { Rectangle().fill(Theme.wall).frame(height: 1) }
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { FilmLabPhotosArea.shared.setLibraryFoot($0) }
+        .onDisappear { FilmLabPhotosArea.shared.setLibraryFoot(nil) }
     }
 
     private func marks(_ image: MacImage, _ targets: [MacImage], _ flag: FilmLabFlag?, _ editable: Bool,
@@ -247,7 +251,7 @@ struct FilmLabPreviewToggle: View {
                 .frame(width: MacMetric.pt(24), height: MacMetric.pt(22)).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(layout.previewShown ? L("Hide the preview (⌥⌘V)") : L("Show the preview (⌥⌘V)"))
+        .help(layout.previewShown ? L("Hide the preview (⌥⌘P)") : L("Show the preview (⌥⌘P)"))
         .accessibilityLabel(L("Preview"))
         .accessibilityAddTraits(layout.previewShown ? .isSelected : [])
         .accessibilityIdentifier("filmlab.library.preview.toggle")

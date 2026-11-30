@@ -11,10 +11,9 @@
 //  - **图库 ↔ an editing mode**: the develop page comes up through a veil that fades off it (`FilmLabModeVeil`); back,
 //    the library page fades in.
 //
-//  Nothing here keeps a timer or a queue: each piece follows the mode it is handed, so a second press in the middle of
-//  the first retargets it. The animations are `.animation(_, value: mode)` on the parts themselves — `ShellContent`
-//  clears the transaction's animation for the whole page (a window resize must never animate its layout), and a mode
-//  does not change while the window is resized. Reduce Motion: one short fade, no movement.
+//  The requested tab is immediate; editing-mode navigation waits for the next display opportunity. The return to
+//  图库 prepares its flight in the press's turn, before any page update. Card clocks belong
+//  to their composited drawings, below the shell's layout-animation firewall. Reduce Motion: short fades only.
 //
 //  A check's launch: `--filmlab-mode-slow N` (N times longer, for screenshots), `--filmlab-mode-still` (no transition:
 //  the swap as it was, for a before/after), `--filmlab-mode-probe WAIT` (`FilmLabModeProbe`).
@@ -55,39 +54,87 @@ enum FilmLabModeMotion {
 
     /// The switch's tab: it slides; under Reduce Motion it is simply there.
     static func pill(reduce: Bool) -> Animation? {
-        FilmLabSpring.reduced(reduce) ? nil : animation(reduce: false)
+        still ? nil : FilmLabSpring.reduced(reduce) ? .easeOut(duration: 0.15 * slow) : animation(reduce: false)
     }
 
-    /// One vector owns the transition: first is spring position, second is a bounded wall-time fade.
-    /// Combining two AnyTransitions does not give their nested opacity properties independent clocks.
-    static func partAnimation(leaving: Bool, reduce: Bool) -> Animation? {
-        guard let position = FilmLabSpring.slide(reduce: reduce) else { return nil }
-        return Animation(FilmLabModeClock(position: position, leaving: leaving, slow: slow))
-    }
+
 }
 
-/// A transition's elapsed time, not its spring position, decides which part may draw. SwiftUI supplies time
-/// and the lifetime; no task, timer or body rebuild can restart this clock. Keep drawing until BOTH clocks finish.
+/// Position and opacity have independent clocks; delay is derived from the card's laid-out Y, never an index.
 private struct FilmLabModeClock: CustomAnimation {
     let position: Animation
     let leaving: Bool
     let slow: Double
-
-    static func fadeProgress(time: Double, leaving: Bool, slow: Double) -> Double {
-        let delay = leaving ? 0 : 0.10 * slow
-        let duration = (leaving ? 0.10 : 0.22) * slow
-        let t = min(max((time - delay) / duration, 0), 1)
-        return 1 - pow(1 - t, 3) // monotonic cubic ease-out, exactly at the endpoint by its deadline
-    }
+    var delay: Double = 0
+    var calm = false
 
     func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
         guard let delta = value as? AnimatablePair<CGFloat, CGFloat> else { return nil }
-        let spring = position.animate(value: value, time: time, context: &context)
-        guard spring != nil || time < (leaving ? 0.10 : 0.32) * slow else { return nil }
+        let duration = (calm ? 0.15 : leaving ? 0.20 : 0.22) * slow
+        let elapsed = max(0, time - delay)
+        let end = delay + (calm || leaving ? duration : 0.40 * slow)
+        guard time < end else { return nil }
         context.isLogicallyComplete = false
-        let x = (spring as? AnimatablePair<CGFloat, CGFloat>)?.first ?? delta.first
-        let fade = delta.second * CGFloat(Self.fadeProgress(time: time, leaving: leaving, slow: slow))
-        return AnimatablePair(x, fade) as? V
+        let t = min(elapsed / duration, 1)
+        let fade = leaving ? t * t : t * t * (3 - 2 * t)
+        let x: CGFloat
+        if time < delay { x = 0 }
+        else if calm { x = CGFloat(t) * delta.first }
+        else if leaving { x = CGFloat(t * t) * delta.first }
+        else { x = (position.animate(value: value, time: elapsed, context: &context)
+                    as? AnimatablePair<CGFloat, CGFloat>)?.first ?? delta.first }
+        return AnimatablePair(x, delta.second * CGFloat(fade)) as? V
+    }
+}
+
+/// The press owns the first pill transaction. Commit after a display opportunity, outside the display callback,
+/// so a synchronous export-column build cannot consume that first opportunity. 图库 captures the departing page
+/// synchronously; toLibrary already flushes that flight before deferring navigation. A newer press cancels the old one.
+@MainActor @Observable
+final class FilmLabModeRequest: NSObject {
+    static let shared = FilmLabModeRequest()
+    var mode: WorkspaceMode?
+    private var generation = 0
+    private var link: CADisplayLink?
+    private var commit: (() -> Void)?
+
+    func ask(_ mode: WorkspaceMode, reduce: Bool, commit: @escaping () -> Void) {
+        generation += 1
+        let token = generation
+        link?.invalidate()
+        link = nil; self.commit = nil
+        withAnimation(FilmLabModeMotion.pill(reduce: reduce)) { self.mode = mode }
+        if mode == .library {
+            // Snapshot the still-visible Develop page in this turn. Do not put the flight behind the request's
+            // display-link/flush/async chain; its own flush presents the pill and the prepared layers together.
+            commit()
+        } else {
+            self.commit = commit
+            let display = CADisplayLink(target: self, selector: #selector(presented(_:)))
+            display.add(to: .main, forMode: .common)
+            link = display
+        }
+        // A refused request has no new published surface to reconcile. Return to that surface after settling.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * FilmLabModeMotion.slow) { [weak self] in
+            guard let self, self.generation == token else { return }
+            withAnimation(FilmLabModeMotion.pill(reduce: reduce)) { self.mode = nil }
+        }
+    }
+
+    func reconcile(_ surface: WorkspaceMode) {
+        if mode == surface { mode = nil }
+    }
+
+    @objc private func presented(_ display: CADisplayLink) {
+        display.invalidate(); link = nil
+        let action = commit; commit = nil
+        let token = generation
+        // Flush the pill's already submitted drawing, never any photo-flight transaction.
+        CATransaction.flush()
+        DispatchQueue.main.async { [weak self] in
+            guard self?.generation == token else { return }
+            action?()
+        }
     }
 }
 
@@ -120,139 +167,200 @@ struct FilmLabModePill: View {
 
 // MARK: - the column
 
-/// A part of the develop column that belongs to one mode: it arrives from the side the switch moved towards and leaves
-/// to the other, a short way, fading. The direction is read when the transition runs (`FilmLabModeMotion.direction`):
-/// a transition is stored with its view, and a view that leaves would otherwise go the way the *last* switch went.
-@MainActor
-enum FilmLabModeSlide {
-    static func transition(probeTag: String?) -> AnyTransition {
-        // Interpolate the modifier itself, not a Transition body's expanded opacity/offset endpoints. Each branch
-        // keeps its role even at identity: removal must evaluate the leaving formula all the way from gone = 0.
-        let removal = AnyTransition.modifier(
-            active: FilmLabModePartEffect(position: 1, fade: 1, leaving: true, probeTag: probeTag),
-            identity: FilmLabModePartEffect(position: 0, fade: 0, leaving: true, probeTag: probeTag))
-            .animation(FilmLabModeMotion.partAnimation(leaving: true, reduce: FilmLabModeMotion.calm))
-        // Mode arrivals own their delayed first frame; an edition-only insertion uses the column's layout spring.
-        return .asymmetric(insertion: FilmLabModeMotion.switching ? .identity
-                           : .opacity.animation(FilmLabSpring.slide(reduce: FilmLabModeMotion.calm)),
-                           removal: removal)
+/// One immutable switch description flows through the column, including into the retained stock drawing.
+struct FilmLabColumnSwitch: Equatable {
+    var mode: WorkspaceMode = .develop
+    var started: CFTimeInterval = -.infinity
+    var direction: CGFloat = 1
+    var calm = false
+}
+private struct FilmLabColumnSwitchKey: EnvironmentKey {
+    static var defaultValue: FilmLabColumnSwitch { .init() }
+}
+extension EnvironmentValues {
+    var filmLabColumnSwitch: FilmLabColumnSwitch {
+        get { self[FilmLabColumnSwitchKey.self] }
+        set { self[FilmLabColumnSwitchKey.self] = newValue }
     }
 }
 
-/// An arriving part's own clock (2026-11-27). As an insertion transition, the histogram and 图层 came into 冲洗 at full
-/// strength in their first frame, over the 个性化 column still leaving (`--filmlab-column-probe`: gone 0, opacity 1 from
-/// the first frame; seen in slowed window captures): the insertion's transaction carried no animation to them. Here the
-/// part starts gone and its own `.animation(_:value:)`, on the part itself as in `FilmLabLibraryEntrance`, takes it in
-/// when it appears; SwiftUI starts that clock at the first frame drawn, after the switch's busy main thread.
-private struct FilmLabModeArrival: ViewModifier {
+/// Where a card stands. A card inside a card does nothing (the shared card wrappers, `filmLabAdjustmentCard` and
+/// 个性化's sections, carry the hook too, and their cards often sit inside a part that already moves). A card inside a
+/// mode's block (`filmLabModeBlock`) arrives on its own clock; the block takes it away as one.
+enum FilmLabColumnCardRole { case none, card, block }
+private struct FilmLabColumnOuterKey: EnvironmentKey {
+    static let defaultValue = FilmLabColumnCardRole.none
+}
+/// True when a block holds cards of its own: the block then leaves the arrival to them.
+private struct FilmLabColumnHasCards: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+extension EnvironmentValues {
+    var filmLabColumnOuter: FilmLabColumnCardRole {
+        get { self[FilmLabColumnOuterKey.self] }
+        set { self[FilmLabColumnOuterKey.self] = newValue }
+    }
+}
+
+private struct FilmLabColumnCard: ViewModifier {
     let probeTag: String?
-    @State private var gone: CGFloat = FilmLabModeMotion.switching && !FilmLabModeMotion.still ? 1 : 0
-
+    var block = false
+    @Environment(\.filmLabColumnOuter) private var outer
     func body(content: Content) -> some View {
-        content
-            // Below the drawing's fixed boundary: only a real edition change may animate internal layout.
-            .modifier(FilmLabProLayout())
-            .compositingGroup()
-            .modifier(FilmLabModePartEffect(position: gone, fade: gone, leaving: false, probeTag: probeTag))
-            .animation(FilmLabModeMotion.partAnimation(leaving: false, reduce: FilmLabModeMotion.calm), value: gone)
-            .onAppear { if gone != 0 { gone = 0 } }
+        // The environment may settle after mounting. A role changes values, never the content's branch/identity.
+        let role: FilmLabColumnCardRole = outer == .none && block ? .block : .card
+        FilmLabColumnCardMotion(content: content, probeTag: probeTag, role: role, active: outer != .card)
+            .transformPreference(FilmLabColumnHasCards.self) { if outer == .block { $0 = true } }
     }
 }
 
-/// Independent interpolants, evaluated once on the composited layer. Position may overshoot; opacity never does.
+/// Drawing only: geometry observes layout, never the animated visual offset. At rest there is no running clock.
+private struct FilmLabColumnCardMotion<Body: View>: View {
+    let content: Body
+    let probeTag: String?
+    let role: FilmLabColumnCardRole
+    let active: Bool
+    @Environment(\.filmLabColumnSwitch) private var change
+    @Environment(\.filmLabColumnEntranceTicket) private var entrance
+    @State private var y: CGFloat = 0
+    @State private var gone: CGFloat = FilmLabModeMotion.switching && !FilmLabModeMotion.still ? 1 : 0
+    @State private var hasCards = false
+
+    private var row: Double { Double(min(max(y / 80, 0), 5)) }
+    private func animation() -> Animation? {
+        guard !FilmLabModeMotion.still else { return nil }
+        let delay = change.calm ? 0 : (0.12 + row * 0.045) * FilmLabModeMotion.slow
+        return Animation(FilmLabModeClock(position: FilmLabSpring.slide(reduce: false) ?? .linear(duration: 0),
+                                         leaving: false, slow: FilmLabModeMotion.slow, delay: delay, calm: change.calm))
+    }
+    /// A block whose cards arrive on their own is simply there; it still takes them away as one.
+    private var own: CGFloat { !active || (role == .block && hasCards) ? 0 : gone }
+    private var arriving: Bool { active && entrance == nil && change.started.isFinite && FilmLabModeMotion.switching }
+    var body: some View {
+        content
+            .environment(\.filmLabColumnOuter, role)
+            .onPreferenceChange(FilmLabColumnHasCards.self) { has in if role == .block { hasCards = has } }
+            .transformPreference(FilmLabColumnHasCards.self) { if active { $0 = false } }
+            .modifier(FilmLabProLayout())
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("FilmLab.column")).minY } action: { y = $0 }
+            .compositingGroup()
+            .modifier(FilmLabModePartEffect(position: own, fade: own, leaving: false, probeTag: active ? probeTag : nil))
+            // ShellContent and ModeColumn clear incoming animations. Reapply at the drawing that owns `gone`,
+            // as the old arrival did; withAnimation in onAppear alone cannot cross those firewalls.
+            .animation(arriving ? animation() : nil, value: gone)
+            .onAppear {
+                // Library arrivals have their own rise. A newly opened/photo-switched idle column is simply there.
+                if FilmLabColumnProbe.enabled {
+                    FilmLabColumnProbe.entrance("mode-card tag=\(probeTag ?? "untagged") role=\(role) mode=\(change.mode.rawValue) started=\(change.started) switching=\(FilmLabModeMotion.switching) ticket=\(entrance != nil) arriving=\(arriving) gone=\(gone)",
+                                                press: change.started.isFinite ? change.started : CACurrentMediaTime())
+                }
+                gone = 0
+            }
+            .modifier(FilmLabColumnRise(active: active && !(role == .block && hasCards)))
+            // Restore animation only at this drawing boundary; PartEffect clears layout animation again before
+            // it can reach a grid or a measurement.
+            .transaction { $0.disablesAnimations = false }
+    }
+}
+
 private struct FilmLabModePartEffect: ViewModifier, Animatable {
     var position: CGFloat
     var fade: CGFloat
     let leaving: Bool
     let probeTag: String?
-    var visible = true
-
+    // Removal lives outside the card modifier, where this is the parent's role. Arrival deliberately ignores it.
+    var topLevelOnly = false
+    @Environment(\.filmLabColumnOuter) private var outer
     var animatableData: AnimatablePair<CGFloat, CGFloat> {
         get { .init(position, fade) }
         set { position = newValue.first; fade = newValue.second }
     }
-
     func body(content: Content) -> some View {
-        let reach: CGFloat = FilmLabModeMotion.calm || !FilmLabModeMotion.switching ? 0 : 28
+        let active = !topLevelOnly || outer == .none
+        let reach: CGFloat = FilmLabModeMotion.calm || FilmLabModeMotion.still ? 0 : 36
         let shift = (leaving ? -1 : 1) * FilmLabModeMotion.direction * reach
-        let shown: CGFloat = visible ? min(max(1 - fade, 0), 1) : 0
-        let _ = noteStock(opacity: shown)
-        // As one group: faded leaf by leaf, 冲洗's film grid (some hundred pictures and labels) cost the main thread
-        // 25–40 ms a frame on the way out (measured 2026-11-26, `FilmLabModeProbe`); a group is one layer to move.
-        content
-            .opacity(shown)
-            .filmLabColumnTag(probeTag, motion: .init(gone: position, opacity: shown,
-                                                    phase: !visible ? "hidden" : leaving ? "leaving" : "arriving"))
-            // Drawn shifted, not laid out shifted: an `.offset` moved the part's geometry every frame, so every
-            // GeometryReader in it ran again (the kept film panel rebuilt its drawing each frame: 个性化 → 冲洗 cost
-            // ~120 ms more main thread, measured 2026-11-27).
-            .visualEffect { [x = visible ? shift * position : 0] effect, _ in effect.offset(x: x) }
-            // A fixed boundary, including the FIRST insertion transaction. An animation(value: animatableData)
-            // changes its stored value every display frame and can pass the mode spring into initial layout.
-            // Keep that transaction out of width measurement/format cards; only this composited drawing moves.
-            // Controls below this boundary (SegmentedSwitch, SpkToggle) own their value-scoped animations.
+        let shown: CGFloat = active ? min(max(1 - fade, 0), 1) : 1
+        content.opacity(shown)
+            // The probe's optional tag branches internally. Keep that branch on a marker, away from live content.
+            .background {
+                Color.clear
+                    .filmLabColumnTag(active ? probeTag : nil, motion: .init(gone: position, opacity: shown, phase: leaving ? "leaving" : "arriving"))
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .visualEffect { [x = active ? shift * position : 0] effect, _ in effect.offset(x: x) }
             .transaction { $0.animation = nil }
-    }
-
-    private func noteStock(opacity: CGFloat) {
-        guard probeTag == "keptStock" else { return }
-        // Preserve kept.opacity on the existing content/viewport probe rows as well as the mounted marker.
-        FilmLabColumnProbe.motion("keptStock", gone: position, opacity: opacity, phase: visible ? "arriving" : "hidden")
     }
 }
 
-/// The kept panel uses exactly the same clock. It still cuts on hide; its cached drawing never animates layout.
+/// A transition must be attached to the conditional's result, not buried in the card modifier's internal View.
+@MainActor
+private enum FilmLabModeSlide {
+    static func removalAnimation() -> Animation? {
+        // Moving from its first frame (the owner: the old column must not sit still, then go): CSS "ease", not ease-in.
+        FilmLabModeMotion.still ? nil : .timingCurve(0.25, 0.1, 0.25, 1, duration: (FilmLabModeMotion.calm ? 0.15 : 0.20) * FilmLabModeMotion.slow)
+    }
+
+    static func transition(probeTag: String?) -> AnyTransition {
+        guard !FilmLabModeMotion.still else { return .identity }
+        let removal = AnyTransition.modifier(
+            active: FilmLabModePartEffect(position: 1, fade: 1, leaving: true, probeTag: probeTag, topLevelOnly: true),
+            identity: FilmLabModePartEffect(position: 0, fade: 0, leaving: true, probeTag: probeTag, topLevelOnly: true))
+            .animation(removalAnimation())
+        return .asymmetric(insertion: .identity, removal: removal)
+    }
+}
+
+/// Stock's existing cache owns its lifetime. Move its one outer layer; no switch state crosses the cached drawing.
 struct FilmLabKeptStockArrival: ViewModifier {
     let shown: Bool
     let arriving: Bool
+    @State private var lastTop: CGFloat?
+    private var animation: Animation? {
+        guard !FilmLabModeMotion.still else { return nil }
+        guard shown else { return FilmLabModeSlide.removalAnimation() }
+        guard arriving else { return nil }
+        return Animation(FilmLabModeClock(position: FilmLabSpring.slide(reduce: false) ?? .linear(duration: 0),
+                                         leaving: false, slow: FilmLabModeMotion.slow,
+                                         delay: FilmLabModeMotion.calm ? 0 : 0.12 * FilmLabModeMotion.slow,
+                                         calm: FilmLabModeMotion.calm))
+    }
     func body(content: Content) -> some View {
         content
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("FilmLab.column")).minY } action: {
+                if shown { lastTop = $0 }
+            }
+            // Histogram removal changes the slot's top immediately. Hold the cached drawing's old origin on exit.
+            .visualEffect { [shown, lastTop] effect, geometry in
+                effect.offset(y: shown ? 0 : (lastTop ?? geometry.frame(in: .named("FilmLab.column")).minY)
+                              - geometry.frame(in: .named("FilmLab.column")).minY)
+            }
             .modifier(FilmLabModePartEffect(position: shown ? 0 : 1, fade: shown ? 0 : 1,
-                                            leaving: false, probeTag: "keptStock", visible: shown))
-            .animation(shown && arriving ? FilmLabModeMotion.partAnimation(leaving: false, reduce: FilmLabModeMotion.calm)
-                       : nil, value: shown)
+                                            leaving: !shown, probeTag: "keptStock"))
+            .animation(animation, value: shown)
     }
 }
 
-/// The column's layout takes its final size at once; only the inserted/removed parts' drawing transitions animate.
 private struct FilmLabModeColumn: ViewModifier {
     let mode: WorkspaceMode
     @Environment(\.accessibilityReduceMotion) private var reduce
-    /// The mode last drawn, in a box nothing observes (written in the body).
-    @State private var seen = Seen()
-    private final class Seen { var mode: WorkspaceMode? }
-
     func body(content: Content) -> some View {
-        let _ = note()
+        let calm = FilmLabSpring.reduced(reduce)
+        let _ = { FilmLabModeMotion.calm = calm }()
         content
-            // Reapply below ShellContent; a resize doesn't change Pro, so it still has no layout animation.
-            .animation(FilmLabSpring.reduced(reduce) ? nil : FilmLabSpring.slide(reduce: false), value: ProMode.shared.on)
-            // Clear an incoming mode/layout transaction BEFORE the inner Pro value-scoped hook runs.
-            // Mode changes take final layout immediately; a genuine edition change still animates its layout.
+            .environment(\.filmLabColumnSwitch, FilmLabColumnSwitch(mode: mode, started: FilmLabModeMotion.switchedAt,
+                                                                     direction: FilmLabModeMotion.direction, calm: calm))
+            .coordinateSpace(name: "FilmLab.column")
+            .animation(calm ? nil : FilmLabSpring.slide(reduce: false), value: ProMode.shared.on)
             .transaction { $0.animation = nil }
-            .overlay {
-                if FilmLabSpring.reduced(reduce) { FilmLabEditionVeil().id(ProMode.shared.on) }
-            }
+            .overlay { if calm { FilmLabEditionVeil().id(ProMode.shared.on) } }
             .clipped()
-    }
-
-    private func note() {
-        FilmLabModeMotion.calm = FilmLabSpring.reduced(reduce)
-        if let last = seen.mode, last != mode {
-            FilmLabModeMotion.direction = FilmLabModeMotion.order(mode) > FilmLabModeMotion.order(last) ? 1 : -1
-        }
-        seen.mode = mode
     }
 }
 
-/// The develop page's mode as its column's body last saw it (`DevelopWorkspace.modeSeen`), noted at the top of that body:
-/// the parts the body makes take their first state from `FilmLabModeMotion.switching` as they are made, before
-/// `FilmLabModeColumn`'s body runs (seen 2026-11-27: noted there, the histogram and 图层 were made as if nothing had
-/// changed and came into 冲洗 at full strength). A new page starts with nothing seen: opening one is not a switch.
 @MainActor
 final class FilmLabModeSeen {
     private var mode: WorkspaceMode?
-
     func note(_ now: WorkspaceMode) {
         if let mode, mode != now {
             FilmLabModeMotion.direction = FilmLabModeMotion.order(now) > FilmLabModeMotion.order(mode) ? 1 : -1
@@ -263,24 +371,21 @@ final class FilmLabModeSeen {
 }
 
 extension View {
-    /// On the develop column: its parts move for a change of `mode` (`FilmLabModeColumn`).
     func filmLabModeColumn(_ mode: WorkspaceMode) -> some View { modifier(FilmLabModeColumn(mode: mode)) }
-    /// On a part of the column that only some modes have (`FilmLabModeSlide`).
+    /// On one block of a column (a section, a card): it leaves and arrives on its own clock, by its place in the column.
+    func filmLabColumnCard() -> some View {
+        modifier(FilmLabColumnCard(probeTag: nil)).transition(FilmLabModeSlide.transition(probeTag: nil))
+    }
+    /// On a mode's whole panel: it leaves as one; its cards (`filmLabColumnCard`) arrive one by one, or it arrives
+    /// as one when it has none.
+    func filmLabModeBlock(_ probeTag: String? = nil) -> some View {
+        modifier(FilmLabColumnCard(probeTag: probeTag, block: true)).transition(FilmLabModeSlide.transition(probeTag: probeTag))
+    }
+    // Keep the existing call sites/check tags working while the remaining section owners adopt the card hook.
     func filmLabModePart(_ probeTag: String? = nil) -> some View {
-        modifier(FilmLabModeArrival(probeTag: probeTag)).transition(FilmLabModeSlide.transition(probeTag: probeTag))
+        modifier(FilmLabColumnCard(probeTag: probeTag)).transition(FilmLabModeSlide.transition(probeTag: probeTag))
     }
-    /// On 冲洗's panel, which takes no part: it is there, and gone, in the frame the mode changes in.
-    ///
-    /// The panel is the film grid and the paper grid, some hundred pictures (measured 2026-11-26, `FilmLabModeProbe`,
-    /// the window walked through the modes with the transition off and on, interleaved). Kept for 0.3 s to slide out,
-    /// its taking down came as a second stall after the switch had settled (冲洗 → 二级调色: late frames until ~560 ms
-    /// after the press, against ~160 ms). Faded in, it halved the frames drawn in the half second after the press
-    /// (二级调色 → 冲洗: 13 against 27). So the switch to and from 冲洗 costs what it did, and what shows the way is the
-    /// tab, the histogram and 图层 where they come or go, and the other mode's panel.
-    func filmLabModeHeavyPart() -> some View {
-        // Below the kept panel's blanket protection: only an edition change animates its internal layout.
-        modifier(FilmLabProLayout()).transition(.identity)
-    }
+    func filmLabModeHeavyPart() -> some View { modifier(FilmLabProLayout()).transition(.identity) }
 }
 
 private struct FilmLabProLayout: ViewModifier {
@@ -511,12 +616,15 @@ final class FilmLabModeProbe: NSObject {
 
     /// A mode, as the bar's switch and ⌘1–⌘5 ask for it (`MainWindowLayout.modeSwitch`).
     static func go(_ mode: WorkspaceMode, model: AppServices) {
-        let browser = MacLibraryBrowser.shared
-        if MacShellPath.develop(model.router.path) != nil, let dev = MacShellBar.shared.develop {
-            if mode == .library { FilmLabMotionFlight.toLibrary(model: model) } else { browser.fullGrid = false; dev.chooseSurface(mode) }
-        } else if mode != .library {
-            browser.fullGrid = false
-            MacLibraryGo.choose(mode, rows: MacLibraryUI.store(model).images, model: model)
+        FilmLabModeRequest.shared.ask(mode, reduce: FilmLabModeMotion.calm) {
+            let browser = MacLibraryBrowser.shared
+            if MacShellPath.develop(model.router.path) != nil, let dev = MacShellBar.shared.develop {
+                if mode == .library { FilmLabMotionFlight.toLibrary(model: model) }
+                else if !dev.inCrop { browser.fullGrid = false; dev.chooseSurface(mode) }
+            } else if mode != .library {
+                browser.fullGrid = false
+                MacLibraryGo.choose(mode, rows: MacLibraryUI.store(model).images, model: model)
+            }
         }
     }
 

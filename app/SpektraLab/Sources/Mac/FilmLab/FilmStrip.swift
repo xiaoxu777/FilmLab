@@ -35,6 +35,10 @@ struct ShellFilmStrip: View {
         FilmStripBar(store: store, rows: visible.rows, rowsRevision: visible.revision,
                      showsDecorations: mode == .personalize || mode == .export, open: { open?($0) })
             .equatable()
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                FilmLabPhotosArea.shared.setStrip($0, develop: open == nil)
+            }
+            .onDisappear { FilmLabPhotosArea.shared.setStrip(nil, develop: open == nil) }
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
@@ -125,6 +129,9 @@ struct FilmStripBar: View, Equatable {
                 stripChip(L("Kept"), on: state.current == .flagged) { state.current = state.current == .flagged ? .all : .flagged }
                 stripChip(L("Undeveloped"), on: state.current == .undeveloped) {
                     state.current = state.current == .undeveloped ? .all : .undeveloped
+                }
+                stripChip(L("Developed"), on: state.current == .developed) {
+                    state.current = state.current == .developed ? .all : .developed
                 }
             }
             Spacer(minLength: 0)
@@ -226,6 +233,19 @@ struct FilmStripBar: View, Equatable {
             actions.pasteRequest = .selected
         }
         Button(L("Paste to All Pictures…")) { actions.pasteRequest = .all }
+        Divider()
+        let chosen = FilmLabFlagTargets.of(image, in: rows)
+        let frames = Set(chosen.compactMap { $0.develop?.frameID })
+        let refused = MacLibraryActions.removeRefusal(chosen, frames: frames, store: store)
+        if chosen.allSatisfy(\.isTrashed) {
+            Button(L("Put Back")) { actions.putBack(chosen, store: store) }
+        } else {
+            Button(L("Remove from SpektraLab"), role: .destructive) {
+                actions.removeFromSpektraLab(chosen, frames: frames, store: store)
+            }
+            .disabled(refused != nil)
+            if let refused { Text(refused) }
+        }
     }
 }
 

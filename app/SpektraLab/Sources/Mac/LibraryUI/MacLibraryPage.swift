@@ -6,7 +6,7 @@
 //  `LibraryScreen`'s dialogs (Remove, the import's Change) stay its own.
 //
 //  Keys (§5): ← → ↑ ↓ (⇧ extends), Return opens in Develop, ⌘A, Escape, ⌘+ ⌘−, ⌃⌘S the sidebar,
-//  ⌥⌘V the viewer, ⌘1 ⌘2 ⌘3 the navigator's tabs, Delete removes the chosen frames (asked first),
+//  ⌥⌘P the viewer, ⌘1 ⌘2 ⌘3 the navigator's tabs, Delete removes the chosen cells (asked first),
 //  0–5 rate the chosen pictures (Capture One's keys), ⇧⌘L (the menu's) the Light Table. The header's
 //  loupe and a picture's menu put the chosen pictures on the Light Table (2026-10-24).
 //
@@ -215,8 +215,8 @@ struct MacLibraryPage: View {
                 if let image = browser.primary(rows) { open(image) }
             }
             HiddenKeyEquivalent(title: L("Remove"), key: .delete, enabled: !typing) {
-                let ids = Set(rows.filter { browser.selection.contains($0.id) }.compactMap { $0.develop?.frameID })
-                if !ids.isEmpty { confirmRemoval(ids) }
+                let chosen = rows.filter { browser.selection.contains($0.id) }
+                actions.removeFromSpektraLab(chosen, frames: Set(chosen.compactMap { $0.develop?.frameID }), store: MacLibraryUI.store(model))
             }
             // Esc: while a field is being edited it ends that (the owner, 2026-10-26); otherwise it lets
             // the selection go, as it always has.
@@ -226,8 +226,8 @@ struct MacLibraryPage: View {
             HiddenKeyEquivalent(title: L("Larger Thumbnails"), key: "+", modifiers: .command, enabled: !typing) { browser.resize(by: 1.25) }
             HiddenKeyEquivalent(title: L("Larger Thumbnails"), key: "=", modifiers: .command, enabled: !typing) { browser.resize(by: 1.25) }
             HiddenKeyEquivalent(title: L("Smaller Thumbnails"), key: "-", modifiers: .command, enabled: !typing) { browser.resize(by: 1 / 1.25) }
-            // ⌥⌘V: 图库's preview at the right (it was the old viewer's key; the strip is ⌘B).
-            HiddenKeyEquivalent(title: L("Preview"), key: "v", modifiers: [.command, .option], enabled: !typing) {
+            // ⌥⌘P: 图库's preview at the right; ⌥⌘V remains Paste to All (the strip is ⌘B).
+            HiddenKeyEquivalent(title: L("Preview"), key: "p", modifiers: [.command, .option], enabled: !typing) {
                 FilmLabLibraryLayout.shared.previewShown.toggle()
             }
             MacShortcutButton(.libraryTab, enabled: !typing) { browser.show(.library) }

@@ -210,6 +210,14 @@ struct FilmLabNewProjectSheet: View {
             .transition(.scale(scale: 0.96).combined(with: .opacity))
         }
         .onAppear { if sheet.items.isEmpty { naming = true } }
+        .task {
+            guard FilmLabCheckArgs.newProjectTitle != nil, !FilmLabCheckArgs.newProjectCreated,
+                  let delay = FilmLabCheckArgs.newProjectCreate else { return }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard sheet.shown, !sheet.items.isEmpty, !FilmLabCheckArgs.newProjectCreated else { return }
+            FilmLabCheckArgs.newProjectCreated = true
+            create()
+        }
         .accessibilityIdentifier("filmlab.newproject")
     }
 

@@ -70,6 +70,16 @@ struct DevelopCanvas: View {
     /// tap goes between fit and that; where the preview has no more pixels than the fit, the
     /// picture stays fitted.
     var stopsAtPreviewPixels = false
+    /// The page's edit as saved, film edge and all (the page shows `edit`, which drops the edge in 冲洗): what the
+    /// edge's transition between 冲洗 and 个性化 / 导出 measures the picture's box with (`FilmLabEdgeMorph`).
+    var edgedEdit: FrameEdit? = nil
+    @State private var edgeQ: CGFloat?
+    @State private var edgeMorphing = false
+    @State private var edgeKept: DevelopedPicture?
+    @State private var edgeVeil: CGFloat = 0
+    @State private var edgeMemo = FilmLabEdgeMemo()
+    @State private var edgeRun: FilmLabEdgeRun?
+    @State private var edgeFadeRun: FilmLabEdgeRun?
     @GestureState private var holdingOriginal = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var sourceReady = false
@@ -113,7 +123,8 @@ struct DevelopCanvas: View {
     init(frame: LibraryFrame, edit: FrameEdit, showsOriginal: Bool = false, comparing: Bool = false,
          split: Binding<Double>, initialZoom: CGFloat = 1, developed: DevelopedPicture? = nil, progress: Double? = nil,
          piece: PieceMarks? = nil, allowsOriginalHold: Bool = false, onPageable: ((Bool) -> Void)? = nil,
-         stopsAtPreviewPixels: Bool = false) {
+         stopsAtPreviewPixels: Bool = false, edgedEdit: FrameEdit? = nil) {
+        self.edgedEdit = edgedEdit
         self.onPageable = onPageable
         self.stopsAtPreviewPixels = stopsAtPreviewPixels
         self.allowsOriginalHold = allowsOriginalHold
@@ -139,6 +150,30 @@ struct DevelopCanvas: View {
     var body: some View {
         // The canvas in the space the person chose to judge it in (`CanvasGamut`, the "···" menu).
         canvas.environment(\.gamutProof, model.settings.canvasGamut)
+            .onChange(of: edgeTarget, initial: true) { old, new in edgeTurn(from: old, to: new) }
+            .onChange(of: edgeNeeded, initial: true) { _, needed in edgeSettle(needed: needed) }
+            .onChange(of: frame.id) { _, _ in edgeReset() }
+            .onChange(of: (developed ?? frame.shownDevelop)?.stamp) { _, _ in if edgeNeeded { edgeKept = developed ?? frame.shownDevelop } }
+            .onChange(of: edgeLogLine, initial: true) { _, line in FilmLabEdgeLog.append(line) }
+            .task(id: edgeRun) { @MainActor in
+                guard let run = edgeRun else { return }
+                do { try await Task.sleep(for: .seconds(max(0, run.end.timeIntervalSinceNow))) }
+                catch { return }
+                guard edgeRun == run else { return }
+                if FilmLabEdgeLog.enabled {
+                    FilmLabEdgeLog.append("morph-complete elapsed=\(Date().timeIntervalSince(run.start)) duration=\(run.duration) q=\(run.to)")
+                }
+                edgeRun = nil; edgeMorphing = false
+                edgeSettle(needed: edgeNeeded)
+            }
+            .task(id: edgeFadeRun) { @MainActor in
+                guard let run = edgeFadeRun else { return }
+                do { try await Task.sleep(for: .seconds(max(0, run.end.timeIntervalSinceNow))) }
+                catch { return }
+                guard edgeFadeRun == run else { return }
+                edgeFadeRun = nil; edgeVeil = 0
+                if !edgeNeeded, !edgeMorphing { edgeKept = nil }
+            }
     }
 
     private var canvas: some View {
@@ -158,6 +193,8 @@ struct DevelopCanvas: View {
                 Theme.well
                 printCropped(size: size, pointSize: max(fit.width, fit.height) * min(decodeZoom, decodeCap(fit: fit)))
                     .frame(width: size.width, height: size.height)
+                    // The edge's stand-in rides with the picture, so the 图库 flight hides it with the picture.
+                    .overlay { edgeMorph(area: area).frame(width: area.width, height: area.height) }
                     .filmLabFlightTarget(frame: frame, edit: edit, developed: developed, original: displaysOriginal, enabled: allowsOriginalHold, canvas: geo.frame(in: .named(FilmLabMotionFlight.space)))
                     .position(centre)
             }
@@ -572,7 +609,12 @@ struct DevelopCanvas: View {
     /// The picture's shape: the film's canvas when it wears a film, else the
     /// picture's cut. Comparing shows the develop's shape.
     private var aspect: CGFloat {
-        CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: edit, model: model,
+        // While the edge's transition runs or a kept bitmap stands in, the canvas is laid out for the look it is going
+        // to, so the new render lands where the stand-in already is.
+        if edgeMorphing || edgeNeeded, let look = edgeLook {
+            return (edgeQ ?? edgeTarget) >= 0.5 ? look.bareAspect : look.edgedAspect
+        }
+        return CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: edit, model: model,
                                                showsOriginal: !allowsOriginalHold && showsOriginal && !showsSplit, developed: developed))
     }
 
@@ -947,5 +989,357 @@ struct CollapseHandle: View {
         }
         .buttonStyle(PressStyle())
         .accessibilityLabel(collapsed ? L("Show the controls") : L("Fold the controls away"))
+    }
+}
+
+// MARK: - the film edge between 冲洗 and 个性化 / 导出 (FilmLab round 6, the owner's items 5 and 21)
+//
+// "片边会直接消失" and "照片会卡一下然后变成一整张": the edge is 个性化's and 导出's only, and the canvas swapped it in a
+// frame, then held the edged develop until the bare one was made. Now the picture grows from its box inside the edge to
+// its whole place while the edge fades (about 0.35 s), and the reverse. Nothing is developed for it: the kept bitmap is
+// drawn where the new one will land (its picture box, from the same maps the 图库 flight lands with), and when the new
+// develop is there the stand-in fades off it. Under Reduce Motion the two looks cross-fade in place.
+
+/// The edged picture's box, once per edit (the maps are not free, and the body runs on every zoom step).
+@MainActor final class FilmLabEdgeMemo {
+    struct Look: Equatable {
+        /// The edged canvas's shape, and the bare picture's.
+        let edgedAspect: CGFloat
+        let bareAspect: CGFloat
+        /// The picture's box on the edged canvas, in its unit square (y down).
+        let box: CGRect
+        /// Bare viewport → edged bitmap, including the film's scan registration tilt (the flight's landing map).
+        let landing: MaskMatrix
+        /// The actual gate → edged bitmap. A bare crop can include source pixels outside this gate; those pixels
+        /// are unavailable in the kept bitmap, and its rebate must not pretend to be the missing photograph.
+        let gate: MaskMatrix
+    }
+    private var key: (LibraryFrame.ID, FrameEdit)?
+    private var look: Look?
+    private(set) var reason = "unmeasured"
+
+    func look(frame: LibraryFrame, edited full: FrameEdit, model: AppServices) -> Look? {
+        if let key, key.0 == frame.id, key.1 == full { return look }
+        key = (frame.id, full)
+        look = Self.make(frame: frame, full: full, model: model, reason: &reason)
+        return look
+    }
+
+    private static func make(frame: LibraryFrame, full: FrameEdit, model: AppServices, reason: inout String) -> Look? {
+        reason = "ineligible-edit"
+        guard full.filmEdge.effective, !frame.isPair, !frame.isComposite, full.printCrop.isIdentity else { return nil }
+        reason = "missing-edged-map"
+        guard let from = model.finishedToSource(frame, edit: full) else { return nil }
+        var bare = full
+        bare.filmEdge.active = false; bare.dateBack.active = false; bare.watermarks = []
+        reason = "missing-bare-map"
+        guard let to = model.finishedToSource(frame, edit: bare) else { return nil }
+        let size = frame.displaySizeUnder(bare.pictureGeometry(source: frame.originalSize))
+        let view = MaskFrame.view(finished: to, printCrop: bare.printCrop,
+                                  finishedSize: CGSize(width: size.width, height: size.height))
+        // The bare picture's unit square on the edged canvas's (`FilmLabFlightAsset.withoutEdge`'s landing map).
+        let raw = from.inverted.after(view).m
+        reason = "invalid-landing:\(raw)"
+        guard raw.allSatisfy({ $0.isFinite }), abs(raw[8]) > 1e-12 else { return nil }
+        let m = raw.map { $0 / raw[8] }
+        // Scan registration deliberately tilts the film (FilmLayout). Rejecting off-diagonal entries rejected
+        // ordinary edges. Keep that affine map, rather than stretching its bounding box into the bare fit.
+        guard m.allSatisfy({ $0.isFinite }), abs(m[6]) < 1e-9, abs(m[7]) < 1e-9,
+              m[0] * m[4] - m[1] * m[3] > 1e-8 else { return nil }
+        let landing = MaskMatrix([m[0], m[1], m[2], m[3], m[4], m[5], 0, 0, 1])
+        let corners = [CGPoint.zero, CGPoint(x: 1, y: 0), CGPoint(x: 1, y: 1), CGPoint(x: 0, y: 1)].map { landing.apply($0) }
+        let xs = corners.map(\.x), ys = corners.map(\.y)
+        let box = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        reason = "invalid-size-or-film"
+        guard box.width > 0.05, box.height > 0.05, size.width > 0, size.height > 0,
+              let film = model.filmEdge(for: frame, edit: full), film.film.width > 0, film.film.height > 0 else { return nil }
+        let bareAspect = CGFloat(size.width) / CGFloat(size.height)
+        let g = film.geometry, (gateBox, tilt, centre) = g.pictureBox
+        let gate = MaskFrame.gate(MaskFrame.FilmBox(canvasMM: g.canvasMM, box: gateBox, tilt: tilt, centre: centre)).inverted
+        guard gate.m.allSatisfy({ $0.isFinite }) else { return nil }
+        // A gate can crop the photograph: its source map's box does not determine the film canvas's pixel aspect.
+        // Do not call shownAspect here with a kept develop: that would measure whichever look has landed already.
+        reason = "ok"
+        return Look(edgedAspect: CGFloat(film.film.aspect), bareAspect: bareAspect, box: box, landing: landing, gate: gate)
+    }
+}
+
+/// The edge can be inserted on the same update that changes its target. It has no previous animatable drawing
+/// in that case, and the shell also clears animation transactions. Sample the existing curves by time instead;
+/// a newly inserted stand-in starts at `from`, and neither a layout firewall nor an early completion ends it.
+private struct FilmLabEdgeRun: Equatable, Sendable {
+    let from: CGFloat
+    let to: CGFloat
+    let start: Date
+    let duration: TimeInterval
+    let curve: UnitCurve
+    var end: Date { start.addingTimeInterval(duration) }
+
+    func value(at date: Date) -> CGFloat {
+        let t = min(max(date.timeIntervalSince(start) / duration, 0), 1)
+        return from + (to - from) * CGFloat(curve.value(at: t))
+    }
+}
+
+extension DevelopCanvas {
+    /// 1 where the page shows the bare picture (冲洗), 0 where it shows the edge (个性化, 导出).
+    var edgeTarget: CGFloat { edit.filmEdge.effective ? 0 : 1 }
+
+    var edgeLook: FilmLabEdgeMemo.Look? {
+        guard allowsOriginalHold, let full = edgedEdit else { return nil }
+        return edgeMemo.look(frame: frame, edited: full, model: model)
+    }
+
+    /// The canvas as it is at rest at its fit: what the stand-in can be drawn over without moving anything else.
+    private var edgePlain: Bool {
+        allowsOriginalHold && !showsSplit && !displaysOriginal && abs(zoom - 1) < 0.001 && offset == .zero
+            && !edgeLiveLayer
+    }
+
+    private var edgeLiveLayer: Bool {
+        edit.finishedActs(isComposite: frame.isComposite) && model.openSession(frame.id)?.layer2.picture != nil
+    }
+
+    /// No formatting, extra model reads or I/O unless the check flag is present. onChange compares this state,
+    /// including the individual fit/pass gates, so a nil look or an unchanged `needed=false` is still explained.
+    private var edgeLogLine: String? {
+        guard FilmLabEdgeLog.enabled else { return nil }
+        let look = edgeLook
+        let made = developed ?? frame.shownDevelop
+        func carries(_ picture: DevelopedPicture?) -> String {
+            guard let look, let hasEdge = edgeCarries(picture, look) else { return "nil" }
+            return hasEdge ? "edged" : "bare"
+        }
+        func develop(_ picture: DevelopedPicture?) -> String {
+            guard let picture else { return "nil" }
+            return "\(picture.stamp.debugDescription)@\(picture.size.width)x\(picture.size.height)/\(picture.size.aspect)"
+        }
+        let shape = look.map {
+            "edged=\($0.edgedAspect),bare=\($0.bareAspect),box=\($0.box),map=\($0.landing.m),gate=\($0.gate.m)"
+        } ?? "nil(\(allowsOriginalHold ? (edgedEdit == nil ? "no-edged-edit" : edgeMemo.reason) : "hold-disabled"))"
+        return "frame=\(frame.id) target=\(edgeTarget) look={\(shape)} source=\(developed == nil ? "frame.shownDevelop" : "developed")"
+            + " develop={\(develop(made))} carries=\(carries(made)) kept={\(develop(edgeKept))} keptCarries=\(carries(edgeKept))"
+            + " plain={hold=\(allowsOriginalHold),noSplit=\(!showsSplit),noOriginal=\(!displaysOriginal),fit=\(abs(zoom - 1) < 0.001),zoom=\(zoom),initialZoom=\(initialZoom),zeroOffset=\(offset == .zero),offset=\(offset),noLiveLayer=\(!edgeLiveLayer)}"
+            + " needed=\(edgeNeeded) morphing=\(edgeMorphing) veil=\(edgeVeil) q=\(edgeQ.map { String(describing: $0) } ?? "nil")"
+    }
+
+    /// Whether a develop carries the edge (true), is bare (false), or is neither shape (nil).
+    private func edgeCarries(_ made: DevelopedPicture?, _ look: FilmLabEdgeMemo.Look) -> Bool? {
+        guard let made, made.size.width > 0, made.size.height > 0 else { return nil }
+        let a = CGFloat(made.size.width) / CGFloat(made.size.height)
+        let edged = abs(a - look.edgedAspect) / look.edgedAspect < 0.01
+        let bare = abs(a - look.bareAspect) / look.bareAspect < 0.01
+        // A shape both looks share (a square photo in a 6×6 edge) cannot tell them apart: no stand-in then.
+        guard edged != bare else { return nil }
+        return edged
+    }
+
+    /// The develop on hand is of the other look: the edged one in 冲洗 (from 图库, or before the bare one is made), or
+    /// the bare one in 个性化 before the edged one is made. It stands in, drawn at the place the new one will have.
+    var edgeNeeded: Bool {
+        guard let look = edgeLook, edgePlain, let carries = edgeCarries(developed ?? frame.shownDevelop, look) else { return false }
+        return carries == (edgeTarget == 1)
+    }
+
+    func edgeTurn(from old: CGFloat, to new: CGFloat) {
+        guard edgeQ != nil, old != new, let look = edgeLook, edgePlain,
+              edgeCarries(developed ?? frame.shownDevelop, look) != nil else {
+            edgeRun = nil; edgeMorphing = false; edgeQ = new
+            return
+        }
+        let now = Date()
+        // A rapid reversal starts at the position actually drawn, not the previous target.
+        let from = edgeRun?.value(at: now) ?? edgeQ ?? old
+        edgeFadeRun = nil
+        edgeKept = developed ?? frame.shownDevelop
+        edgeVeil = 1
+        edgeMorphing = true
+        let calm = FilmLabSpring.reduced(UIAccessibility.isReduceMotionEnabled)
+        let slow = FilmLabSpring.slow * FilmLabEdgeMorph.slow
+        edgeQ = new
+        edgeRun = FilmLabEdgeRun(from: from, to: new, start: now, duration: (calm ? 0.2 : 0.35) * slow,
+                                 curve: calm ? .linear : .easeInOut)
+    }
+
+    /// The stand-in stays while it is needed; once the new develop is there, it fades off it.
+    func edgeSettle(needed: Bool) {
+        if needed {
+            edgeFadeRun = nil
+            edgeKept = developed ?? frame.shownDevelop
+            edgeVeil = 1
+        } else if !edgeMorphing, edgeVeil > 0, edgeFadeRun == nil {
+            edgeFadeRun = FilmLabEdgeRun(from: edgeVeil, to: 0, start: Date(),
+                                         duration: 0.22 * FilmLabSpring.slow * FilmLabEdgeMorph.slow, curve: .easeOut)
+        }
+    }
+
+    /// Another photograph: nothing of the last one's transition is carried over.
+    func edgeReset() {
+        var now = Transaction(); now.disablesAnimations = true
+        withTransaction(now) {
+            edgeRun = nil; edgeFadeRun = nil
+            edgeQ = edgeTarget; edgeMorphing = false; edgeVeil = 0
+            edgeKept = edgeNeeded ? (developed ?? frame.shownDevelop) : nil
+        }
+    }
+
+    @ViewBuilder func edgeMorph(area: CGSize) -> some View {
+        let needed = edgeNeeded
+        if let look = edgeLook, edgeMorphing || needed || edgeVeil > 0,
+           let made = needed && !edgeMorphing ? (developed ?? frame.shownDevelop) : edgeKept,
+           let carries = edgeCarries(made, look) {
+            TimelineView(.animation(paused: edgeRun == nil && edgeFadeRun == nil)) { clock in
+                let q = edgeRun?.value(at: clock.date) ?? edgeQ ?? edgeTarget
+                FilmLabEdgeMorph(q: q, picture: made.picture, carriesEdge: carries, area: area,
+                                 edgedRect: edgeRect(area: area, aspect: look.edgedAspect),
+                                 bareRect: edgeRect(area: area, aspect: look.bareAspect), landing: look.landing, gate: look.gate,
+                                 calm: FilmLabSpring.reduced(UIAccessibility.isReduceMotionEnabled))
+                    .opacity(needed || edgeMorphing ? 1 : edgeFadeRun?.value(at: clock.date) ?? edgeVeil)
+                    .onChange(of: q, initial: true) { _, value in
+                        if FilmLabEdgeLog.enabled, let run = edgeRun {
+                            FilmLabEdgeLog.append("morph-clock elapsed=\(clock.date.timeIntervalSince(run.start)) duration=\(run.duration) q=\(value)")
+                        }
+                    }
+            }
+            // Timeline samples are final drawing values, never another implicit animation of the samples.
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// The fit of a shape at zoom 1, centred, as the canvas lays its picture out (`fitSize`).
+    private func edgeRect(area: CGSize, aspect a: CGFloat) -> CGRect {
+        let inset = (12 * 10 / 9 / InterfaceScale.padTarget).rounded()
+        let room = CGSize(width: max(area.width - inset * 2, 1), height: max(area.height - inset * 2, 1))
+        let fit = room.width / max(room.height, 1) > a
+            ? CGSize(width: (room.height * a).rounded(), height: room.height)
+            : CGSize(width: room.width, height: (room.width / a).rounded())
+        return CGRect(x: (area.width - fit.width) / 2, y: (area.height - fit.height) / 2, width: fit.width, height: fit.height)
+    }
+}
+
+/// An opt-in check trace, also available to a Release check copy. File work stays off the UI actor and is ordered.
+private enum FilmLabEdgeLog {
+    static let enabled = CommandLine.arguments.contains("--filmlab-edge-log")
+    private static let queue = DispatchQueue(label: "filmlab.edge-log", qos: .utility)
+
+    static func append(_ state: String?) {
+        guard enabled, let state else { return }
+        let line = "\(Date().timeIntervalSince1970) \(state)\n"
+        queue.async {
+            let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/FilmLab-edge.txt")
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: url.path) { _ = FileManager.default.createFile(atPath: url.path, contents: nil) }
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: Data(line.utf8))
+            } catch { NSLog("[filmlab-edge] log write failed: %@", error.localizedDescription) }
+        }
+    }
+}
+
+/// The kept develop between the two looks: `q` 0 is the edged look (the whole canvas at its fit), 1 the bare look
+/// (the picture's box at the bare fit). An edged bitmap's edge fades as it goes; a bare bitmap is the box itself.
+struct FilmLabEdgeMorph: View {
+    /// `--filmlab-edge-slow N`: only this transition, N times longer (for frame captures).
+    static let slow: Double = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--filmlab-edge-slow"), i + 1 < args.count,
+              let n = Double(args[i + 1]), n.isFinite else { return 1 }
+        return max(n, 0.1)
+    }()
+
+    var q: CGFloat
+    let picture: PictureRef
+    let carriesEdge: Bool
+    let area: CGSize
+    let edgedRect: CGRect
+    let bareRect: CGRect
+    let landing: MaskMatrix
+    let gate: MaskMatrix
+    let calm: Bool
+
+    var body: some View {
+        // Bitmap unit square → area points at each endpoint. The edged bitmap must be untilted as its picture
+        // fills the bare fit; using only the landing map's bounding box leaves the sprocket holes in that picture.
+        let edged = Self.place(edgedRect), bare = Self.place(bareRect)
+        let from = carriesEdge ? edged : edged.after(landing)
+        let to = carriesEdge ? bare.after(landing.inverted) : bare
+        // One decode size for the whole run (largest endpoint axis), rather than a new decode at each tick.
+        let point = max(Self.extent(from), Self.extent(to))
+        ZStack(alignment: .topLeading) {
+            Theme.well
+            if calm {
+                look(0, from: from, to: to, point: point).opacity(Double(1 - q))
+                look(1, from: from, to: to, point: point).opacity(Double(q))
+            } else {
+                look(min(max(q, 0), 1), from: from, to: to, point: point)
+            }
+        }
+        .frame(width: area.width, height: area.height, alignment: .topLeading)
+    }
+
+    @ViewBuilder private func look(_ t: CGFloat, from: MaskMatrix, to: MaskMatrix, point: CGFloat) -> some View {
+        let canvas = Self.mix(from, to, t)
+        if carriesEdge {
+            ZStack(alignment: .topLeading) {
+                placed(canvas, point: point).opacity(Double(1 - t))
+                placed(canvas, point: point)
+                    .mask(alignment: .topLeading) {
+                        // Clip to the photographed gate as well as the bare viewport: an uncropped bare viewport
+                        // can reach into the rebate of a bitmap made through a narrower gate.
+                        Path { path in
+                            let map = canvas.after(gate)
+                            path.move(to: map.apply(.zero))
+                            path.addLine(to: map.apply(CGPoint(x: 1, y: 0)))
+                            path.addLine(to: map.apply(CGPoint(x: 1, y: 1)))
+                            path.addLine(to: map.apply(CGPoint(x: 0, y: 1)))
+                            path.closeSubpath()
+                        }
+                    }
+                    .mask(alignment: .topLeading) {
+                        Path { path in
+                            let map = canvas.after(landing)
+                            path.move(to: map.apply(.zero))
+                            path.addLine(to: map.apply(CGPoint(x: 1, y: 0)))
+                            path.addLine(to: map.apply(CGPoint(x: 1, y: 1)))
+                            path.addLine(to: map.apply(CGPoint(x: 0, y: 1)))
+                            path.closeSubpath()
+                        }
+                    }
+            }
+        } else {
+            placed(canvas, point: point)
+        }
+    }
+
+    private func placed(_ map: MaskMatrix, point: CGFloat) -> some View {
+        let size = carriesEdge ? edgedRect.size : bareRect.size
+        let m = map.m
+        let transform = CGAffineTransform(a: CGFloat(m[0]) / size.width, b: CGFloat(m[3]) / size.width,
+                                          c: CGFloat(m[1]) / size.height, d: CGFloat(m[4]) / size.height,
+                                          tx: CGFloat(m[2]), ty: CGFloat(m[5]))
+        return Color.clear.frame(width: area.width, height: area.height)
+            .overlay(alignment: .topLeading) {
+                FramePicture(picture: picture, pointSize: point, contentMode: .fill)
+                    .frame(width: size.width, height: size.height)
+                    .transformEffect(transform)
+            }
+    }
+
+    private static func place(_ r: CGRect) -> MaskMatrix {
+        MaskMatrix([Double(r.width), 0, Double(r.minX), 0, Double(r.height), Double(r.minY), 0, 0, 1])
+    }
+
+    private static func extent(_ map: MaskMatrix) -> CGFloat {
+        let m = map.m
+        return CGFloat(max(hypot(m[0], m[3]), hypot(m[1], m[4])))
+    }
+
+    private static func mix(_ a: MaskMatrix, _ b: MaskMatrix, _ t: CGFloat) -> MaskMatrix {
+        MaskMatrix(zip(a.m, b.m).map { $0.0 + ($0.1 - $0.0) * Double(t) })
     }
 }

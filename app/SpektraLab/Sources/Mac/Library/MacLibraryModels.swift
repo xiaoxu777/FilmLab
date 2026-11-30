@@ -541,7 +541,7 @@ protocol MacLibraryData: AnyObject, Observable {
     func newSession(named name: String, in folder: URL) async throws -> MacSource
     /// A `.spkcatalog`, a SpektraLab session folder, a `.cocatalog`, a Capture One session folder, or
     /// any other folder (linked, kept in step).
-    func open(_ url: URL) async throws -> MacSource
+    func open(_ url: URL, name: String?) async throws -> MacSource
     /// A referenced folder into a SpektraLab catalog or session (nil: the selected one), kept in step.
     func addFolder(_ url: URL, to source: MacSource.ID?) async throws
     func stopWatching(_ folder: MacWatchedFolder.ID) async throws
@@ -595,4 +595,9 @@ protocol MacLibraryData: AnyObject, Observable {
     /// *Update from Capture One* on a copied catalog (nil: the selected one): `capture_one.update`,
     /// SpektraLab's changes winning; its counts said in the activity line; the tree and rows read again.
     func updateFromCaptureOne(_ source: MacSource.ID?) async throws -> MacUpdateReport
+}
+
+// Existing open callers keep the source’s usual name.
+extension MacLibraryData {
+    func open(_ url: URL) async throws -> MacSource { try await open(url, name: nil) }
 }

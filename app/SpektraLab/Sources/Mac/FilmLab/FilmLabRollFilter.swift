@@ -1,5 +1,5 @@
 //  FilmLabRollFilter.swift — 图库's quick filters over the roll in front (design A, the owner chose it 2026-11-23):
-//  全部 · 打过星的 · 精选 ★4+ · 还没冲洗 · 已导出, each with its count, at the top of the sidebar.
+//  全部 · 打过星的 · 精选 ★4+ · 还没冲洗 · 已冲洗 · 已导出, each with its count, at the top of the sidebar.
 //
 //  They narrow what is loaded (`MacLibraryData.images`), on this Mac, and both the 图库 grid and the strip under the
 //  picture show the narrowed rows. The store's own filters (the Filters tab) still narrow what is loaded first.
@@ -12,7 +12,7 @@
 import SwiftUI
 
 enum FilmLabRollFilter: String, CaseIterable, Identifiable {
-    case all, rated, picks, flagged, rejected, undeveloped, exported
+    case all, rated, picks, flagged, rejected, undeveloped, developed, exported
     var id: String { rawValue }
 
     var title: String {
@@ -23,6 +23,7 @@ enum FilmLabRollFilter: String, CaseIterable, Identifiable {
         case .flagged: L("Kept")
         case .rejected: L("Rejected")
         case .undeveloped: L("Not Developed Yet")
+        case .developed: L("Developed")
         case .exported: L("Exported")
         }
     }
@@ -35,6 +36,7 @@ enum FilmLabRollFilter: String, CaseIterable, Identifiable {
         case .flagged: "flag"
         case .rejected: "xmark"
         case .undeveloped: "circle.dashed"
+        case .developed: "checkmark.circle"
         case .exported: "square.and.arrow.up"
         }
     }
@@ -50,6 +52,7 @@ enum FilmLabRollFilter: String, CaseIterable, Identifiable {
         case .undeveloped:
             guard let id = row.develop?.frameID else { return true }
             return !library.hasDeveloped(id)
+        case .developed: return !FilmLabRollFilter.undeveloped.matches(row, library: library)
         case .exported:
             guard let id = row.develop?.frameID else { return false }
             return FilmLabExportLog.shared.wasExported(id)
@@ -62,7 +65,7 @@ enum FilmLabRollFilter: String, CaseIterable, Identifiable {
 @Observable
 final class FilmLabRollFilterState {
     static let shared = FilmLabRollFilterState()
-    var current: FilmLabRollFilter = .all
+    var current: FilmLabRollFilter = FilmLabCheckArgs.filter ?? .all
     /// The colour label the sidebar's dots narrow to, on top of `current`; nil for any.
     var label: MacColorLabel?
     /// The dots, in the design's order (the five of the strip's menu and keys 6–9).
@@ -100,7 +103,7 @@ final class FilmLabRollFilterState {
         let flags = hideRejected || current == .flagged || current == .rejected ? FilmLabFlags.shared.revision : 0
         let key = FilterKey(store: ObjectIdentifier(store), rows: revision, filter: current, label: label,
                             hideRejected: hideRejected, flags: flags,
-                            columns: current == .undeveloped ? store.rowColumnsRevision : 0,
+                            columns: (current == .undeveloped || current == .developed) ? store.rowColumnsRevision : 0,
                             exports: current == .exported ? FilmLabExportLog.shared.exported.count : 0)
         if key != filterKey {
             filtered = apply(store.actionRows, library: library)
@@ -136,9 +139,10 @@ final class FilmLabRollFilterState {
             }
             rollCounts = counts; countKey = key
         }
-        // Develop arrivals change this one counter, not the rating/flag/export scans.
+        // Develop arrivals change these complementary counts, not the rating/flag/export scans.
         var result = rollCounts
         result[.all] = store.total; result[.undeveloped] = store.undevelopedCount
+        result[.developed] = max(0, store.actionRows.count - store.undevelopedCount)
         return result
     }
 
@@ -190,11 +194,11 @@ struct FilmLabRollFilters: View {
                 .accessibilityIdentifier("filmlab.roll-filter.\(f.rawValue)")
                 .filmLabArrive(3 + n)
             }
-            hideRejectedRow
+            hideRejectedRow.filmLabArrive(11)
         }
         .padding(.horizontal, MacMetric.pt(6))
         .padding(.top, MacMetric.pt(6))
-        labelDots.filmLabArrive(11)
+        labelDots.filmLabArrive(12)
         }
         // Facet filters need the whole collection; paging is asynchronous and the grid stays lazy.
         .task(id: "\(store.selectedSourceID?.uuidString ?? "")|\(store.selectedCollectionID ?? "")|\(store.query)|\(store.total)|\(store.hasMore)") { await store.loadAll() }

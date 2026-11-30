@@ -45,6 +45,7 @@ struct FilmLabSettingsAbout: View {
                 .padding(MacMetric.pt(20))
                 .macSettingsItem("About", "This app")
             }
+            FilmLabUpdateSettingsGroup()                                   // 检查更新 (Sources/Mac/Update, update6)
             MacSettingsGroup(title: L("Licences and credits")) {
                 VStack(alignment: .leading, spacing: MacMetric.pt(16)) {
                     // This modified-version notice (GPL-3.0 §5(a)) and both profile attributions must remain visible in full.
@@ -105,9 +106,25 @@ struct FilmLabSettingsAgents: View {
 
 struct FilmLabSettingsShortcuts: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var search = FilmLabCheckArgs.shortcutsSearch ?? ""
+    @State private var folded: Set<String> = FilmLabCheckArgs.shortcutsFold ?? Set(UserDefaults.standard.stringArray(forKey: "filmlab.shortcuts.folded") ?? [])
 
+    private var searching: Bool { !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private func rows(_ group: MacShortcutCatalogue.Group) -> [MacShortcutCatalogue.Row] {
+        let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return MacShortcutCatalogue.rows(group).filter {
+            !searching || $0.title.localizedCaseInsensitiveContains(text) || $0.keys.joined(separator: " ").localizedCaseInsensitiveContains(text)
+        }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: MacMetric.pt(MacSettingsMetric.gap)) {
+            HStack(spacing: MacMetric.pt(8)) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.dim)
+                TextField(L("Search shortcuts"), text: $search).textFieldStyle(.plain)
+                    .font(MacMetric.font(14)).accessibilityIdentifier("filmlab.shortcuts.search")
+            }
+            .padding(MacMetric.pt(12)).background(Theme.field, in: RoundedRectangle(cornerRadius: 8))
             MacSettingsGroup(title: nil) {
                 MacSettingsRow(label: L("Space bar"), last: true) {
                     MacSettingsSegments(label: L("Space bar"),
@@ -116,115 +133,66 @@ struct FilmLabSettingsShortcuts: View {
                 }
                 .macSettingsItem("Keyboard", "Space bar")
             }
-            group(L("Mode"), rows: modeRows)
-            group(L("Selection", as: "shortcuts"), rows: selectionRows)
-            group(L("Viewing", as: "shortcuts"), rows: viewingRows)
-            group(L("Edit"), rows: editingRows)
-            group(L("Library"), rows: libraryRows)
+            ForEach(MacShortcutCatalogue.Group.allCases) { group in
+                let matches = rows(group)
+                if !searching || !matches.isEmpty { card(group, matches) }
+            }
+            if searching && MacShortcutCatalogue.Group.allCases.allSatisfy({ rows($0).isEmpty }) {
+                Text(L("No shortcuts found")).font(MacMetric.font(14)).foregroundStyle(Theme.dim)
+                    .frame(maxWidth: .infinity).padding(MacMetric.pt(24))
+            }
         }
     }
 
-    private struct Row: Identifiable {
-        let id: String
-        let title: String
-        let keys: [String]
-        var caption: String? = nil
-    }
-    private func shortcut(_ key: MacShortcut) -> Row {
-        Row(id: key.rawValue, title: key.title, keys: key.bindings.map(Self.keycap))
-    }
-    private func group(_ title: String, rows: [Row]) -> some View {
-        MacSettingsGroup(title: title) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
-                MacSettingsRow(label: row.title + (row.caption.map { " · " + $0 } ?? ""), compact: true, last: i == rows.count - 1) {
-                    HStack(spacing: MacMetric.pt(6)) {
-                        ForEach(Array(row.keys.enumerated()), id: \.offset) { _, key in
-                            Text(verbatim: key).font(MacMetric.font(12, .medium).monospaced())
-                                .foregroundStyle(Theme.text).fixedSize()
-                                .padding(.horizontal, MacMetric.pt(8)).frame(minHeight: MacMetric.pt(24))
-                                .background(Theme.field, in: RoundedRectangle(cornerRadius: MacMetric.pt(5)))
+    private func card(_ group: MacShortcutCatalogue.Group, _ rows: [MacShortcutCatalogue.Row]) -> some View {
+        let open = searching || !folded.contains(group.id)
+        return VStack(spacing: 0) {
+            Button {
+                withAnimation(reduce ? nil : .spring(response: 0.38, dampingFraction: 0.82)) {
+                    if folded.contains(group.id) { folded.remove(group.id) } else { folded.insert(group.id) }
+                }
+                if FilmLabCheckArgs.shortcutsFold == nil { UserDefaults.standard.set(folded.sorted(), forKey: "filmlab.shortcuts.folded") }
+            } label: {
+                HStack(spacing: MacMetric.pt(9)) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").frame(width: MacMetric.pt(14))
+                    Text(group.title).font(MacMetric.font(15, .semibold))
+                    Spacer()
+                    Text(rows.count.formatted()).font(MacMetric.font(12)).foregroundStyle(Theme.dim)
+                }
+                .foregroundStyle(Theme.text).padding(MacMetric.pt(14)).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityIdentifier("filmlab.shortcuts.group.\(group.id)")
+            if open {
+                VStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        HStack(alignment: .center, spacing: MacMetric.pt(12)) {
+                            Text(row.title).font(MacMetric.font(13.5)).foregroundStyle(Theme.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if row.proOnly {
+                                Text(L("Pro")).font(MacMetric.font(10, .semibold)).foregroundStyle(Theme.dim)
+                                    .padding(.horizontal, MacMetric.pt(6)).padding(.vertical, MacMetric.pt(3))
+                                    .background(Theme.field, in: Capsule()).fixedSize()
+                            }
+                            Spacer(minLength: 0)
+                            HStack(spacing: MacMetric.pt(5)) {
+                                ForEach(Array(row.keys.enumerated()), id: \.offset) { _, key in
+                                    Text(verbatim: key).font(MacMetric.font(12.5, .medium).monospaced())
+                                        .foregroundStyle(Theme.text).fixedSize()
+                                        .padding(.horizontal, MacMetric.pt(7)).frame(minHeight: MacMetric.pt(26))
+                                        .background(Theme.field, in: RoundedRectangle(cornerRadius: 5))
+                                }
+                            }
+                            .fixedSize().frame(minWidth: MacMetric.pt(100), alignment: .trailing)
                         }
+                        .padding(.horizontal, MacMetric.pt(14)).padding(.vertical, MacMetric.pt(9))
+                        .accessibilityIdentifier("filmlab.shortcuts.row.\(row.id)")
                     }
                 }
+                .transition(.opacity.animation(.easeOut(duration: 0.18)))
             }
         }
-    }
-
-    private var modeRows: [Row] {
-        var keys: [MacShortcut] = [.modeLibrary, .modeDevelop]
-        if ProMode.shared.on { keys.append(.modeGrading) }
-        keys += [.modePersonalize, .modeExport]
-        var rows = keys.map(shortcut)
-        // P is the pick flag in both editions. The menu's actual Light Table key is ⇧⌘L.
-        if ProMode.shared.on { rows.append(Row(id: "table", title: L("Light Table"), keys: ["⇧⌘L"])) }
-        rows.append(Row(id: MacShortcut.proMode.rawValue, title: L("Switch Simple / Pro"),
-                        keys: MacShortcut.proMode.bindings.map(Self.keycap)))
-        return rows
-    }
-    private var selectionRows: [Row] {
-        [Row(id: "pick", title: FilmLabFlag.pick.title, keys: ["P", "Z"]),
-         Row(id: "reject", title: FilmLabFlag.reject.title, keys: ["X"]),
-         Row(id: "unflag", title: L("Remove Flag"), keys: ["U"]),
-         Row(id: "stars", title: L("Rating"), keys: ["1–5"]),
-         Row(id: "no-stars", title: L("Clear rating"), keys: ["0"])]
-        + [MacShortcut.red, .yellow, .green, .blue].map(shortcut)
-        + [MacShortcut.selectAll, .selectNone, .invert].map(shortcut)
-    }
-    private var viewingRows: [Row] {
-        var rows = [MacShortcut.original, .compare, .fit, .actualSize, .zoomIn, .zoomOut, .fullScreen, .browser, .column].map(shortcut)
-        if ProMode.shared.on {
-            rows += [MacShortcut.tableDrag, .tableClick, .tableLoupe, .tableFit, .tableActual, .tableZoomIn, .tableZoomOut, .tableRight, .tableLeft].map { key in
-                // Keep P labelled only as 留用; L is the Light Table loupe's other shipped binding.
-                let specs = key == .tableLoupe ? key.bindings.filter { $0.input != "p" } : key.bindings
-                return Row(id: key.rawValue, title: key.title, keys: specs.map(Self.keycap), caption: L("Light Table"))
-            }
-        }
-        return rows
-    }
-    private var editingRows: [Row] {
-        var rows = [Row(id: "undo", title: L("Undo"), keys: ["⌘Z"]),
-                    Row(id: "redo", title: L("Redo"), keys: ["⇧⌘Z"])]
-        rows += [MacShortcut.crop, .copy, .copyChoosing, .paste, .pasteChoosing, .pasteAll, .reset, .newVariant, .cloneVariant].map(shortcut)
-        if ProMode.shared.on {
-            rows += MaskKey.allCases.map { key in
-                Row(id: "mask.\(key.title)", title: key.title, keys: key.specs.prefix(1).map(Self.keycap), caption: L("Local"))
-            }
-        }
-        return rows
-    }
-    private var libraryRows: [Row] {
-        [Row(id: "arrows", title: L("Move selection"), keys: ["←", "→", "↑", "↓"]),
-         Row(id: "extend", title: L("Extend selection"), keys: ["⇧←", "⇧→", "⇧↑", "⇧↓"]),
-         Row(id: "open", title: L("Open in Develop"), keys: ["↩"]),
-         Row(id: "remove", title: L("Remove from Library"), keys: ["⌫"]),
-         Row(id: "escape", title: L("Select None"), keys: ["Esc"])]
-        + [MacShortcut.previous, .next, .first, .last, .grid, .filters, .libraryTab, .filtersTab, .infoTab, .export].map(shortcut)
-        + [Row(id: "import", title: L("Import"), keys: [Self.keycap(MacKeySpec(MacShortcut.importKey, modifiers: MacShortcut.importModifiers))]),
-           Row(id: "home", title: L("Home"), keys: ["⇧⌘H"]),
-           Row(id: "settings", title: L("Settings"), keys: ["⌘,"]),
-           Row(id: "back", title: L("Back"), keys: ["⌘["])]
-    }
-
-    private static func keycap(_ spec: MacKeySpec) -> String {
-        var prefix = ""
-        if spec.flags.contains(.control) { prefix += "⌃" }
-        if spec.flags.contains(.alternate) { prefix += "⌥" }
-        if spec.flags.contains(.shift) { prefix += "⇧" }
-        if spec.flags.contains(.command) { prefix += "⌘" }
-        let key: String
-        switch spec.input {
-        case UIKeyCommand.inputLeftArrow: key = "←"
-        case UIKeyCommand.inputRightArrow: key = "→"
-        case UIKeyCommand.inputUpArrow: key = "↑"
-        case UIKeyCommand.inputDownArrow: key = "↓"
-        case UIKeyCommand.inputHome: key = "↖"
-        case UIKeyCommand.inputEnd: key = "↘"
-        case UIKeyCommand.inputEscape: key = "Esc"
-        case UIKeyCommand.f2: key = "F2"
-        case UIKeyCommand.f3: key = "F3"
-        case " ": key = L("Space bar")
-        default: key = spec.input.uppercased()
-        }
-        return prefix + key
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.rule, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

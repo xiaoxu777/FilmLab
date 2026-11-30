@@ -51,12 +51,17 @@ struct MacModeSwitch: View {
             ? modes.reduce(CGFloat(2)) { $0 + (segmentWidths[$1] ?? 0) } : nil
         let calm = FilmLabSpring.reduced(reduceMotion)
         // The page publishes its bar a turn later. Collapse and retarget on the same edition change.
-        let selected: WorkspaceMode = !showAdvanced && current == .edit ? .develop : current
+        let requested = FilmLabModeRequest.shared.mode ?? current
+        let selected: WorkspaceMode = !showAdvanced && requested == .edit ? .develop : requested
         HStack(spacing: 0) {
             ForEach(modes, id: \.self) { mode in
                 let on = selected == mode
                 let allowed = enabled(mode)
-                Button { choose(mode) } label: {
+                let hidden = mode == .edit && !showAdvanced
+                Button {
+                    guard !hidden else { return }
+                    FilmLabModeRequest.shared.ask(mode, reduce: reduceMotion) { choose(mode) }
+                } label: {
                     Text(mode.title)
                         .font(MacMetric.font(12, .medium))
                         .lineLimit(1).fixedSize()
@@ -73,27 +78,34 @@ struct MacModeSwitch: View {
                         .padding(.horizontal, MacMetric.pt(12))
                         .frame(minWidth: MacMetric.pt(48))
                         .frame(height: MacMetric.pt(30))
-                        .contentShape(Rectangle())
-                        // The title's colour turns as the tab slides under it (`FilmLabModePill`).
+                        // Keep the title's selection clock inside the slot's immediate hide transaction.
                         .animation(FilmLabSpring.select(reduce: reduceMotion), value: on)
+                        .fixedSize()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                            segmentWidths[mode] = width
+                        }
+                        // Collapse the actual label, not just a wrapper around an intrinsically wide Button.
+                        // Measure first so the permanent five-tab toolbar slot keeps its width in both editions.
+                        .frame(width: mode == .edit ? (hidden ? 0 : (segmentWidths[mode] ?? MacMetric.pt(72))) : nil,
+                               alignment: .leading)
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .transaction { if hidden { $0.animation = nil } }
                 }
-                .disabled(!allowed)
+                .buttonStyle(PressStyle(scale: 0.97))
+                .disabled(!allowed || hidden)
                 .help(allowed ? "" : (unavailable(mode) ?? ""))
                 .accessibilityHint(allowed ? "" : (unavailable(mode) ?? ""))
                 .accessibilityAddTraits(on ? .isSelected : [])
                 .accessibilityIdentifier("mac.mode.\(mode.rawValue)")
                 .fixedSize()
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                    segmentWidths[mode] = width
-                }
-                // Measure the intrinsic button BEFORE collapsing its slot, including in 普通版.
-                .frame(width: mode == .edit ? (showAdvanced ? (segmentWidths[mode] ?? MacMetric.pt(72)) : 0) : nil,
-                       alignment: .leading)
+                .frame(width: hidden ? 0 : nil, alignment: .leading)
                 .clipped()
-                .opacity(mode == .edit && !showAdvanced ? 0 : 1)
-                .allowsHitTesting(mode != .edit || showAdvanced)
-                .accessibilityHidden(mode == .edit && !showAdvanced)
-                .buttonStyle(PressStyle(scale: 0.97))
+                .opacity(hidden ? 0 : 1)
+                .allowsHitTesting(!hidden)
+                .accessibilityHidden(hidden)
+                // The hidden button has zero width immediately, including during the edition's slide.
+                .transaction { if hidden { $0.animation = nil } }
                 .filmLabBarProbe("mode.\(mode.rawValue)")
             }
         }
@@ -123,6 +135,7 @@ struct MacModeSwitch: View {
         // The tray collapses inside a permanent five-tab slot. WindowToolbar measures this outer width, so
         // neither fitting nor centring can change during a Pro flip; the freed space stays at the trailing edge.
         .frame(width: fullWidth, alignment: .leading)
+        .onChange(of: current) { _, surface in FilmLabModeRequest.shared.reconcile(surface) }
     }
 }
 

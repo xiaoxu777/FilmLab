@@ -499,6 +499,42 @@ enum FilmLabCheckArgs {
         return a[i + 1]
     }
 
+    // Read once; absent flags have no effect and no check writes preferences.
+    static let shortcutsSearch = value("--filmlab-shortcuts-search")
+    static let shortcutsFold: Set<String>? = value("--filmlab-shortcuts-fold").map { Set($0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }) }
+    static let menuDump = value("--filmlab-menu-dump")
+    static let selectFile = value("--filmlab-select")
+    static let versionTestFolder = value("--filmlab-version-test")
+    static let versionTestLog = value("--filmlab-version-test-log")
+    static let versionTestReopen = CommandLine.arguments.contains("--filmlab-version-test-reopen")
+    static let filter = value("--filmlab-filter").flatMap(FilmLabRollFilter.init(rawValue:))
+    static let newProjectTitle = value("--filmlab-new-project")
+    static let newProjectItems = importURLs("--filmlab-new-project-items")
+    static let newProjectCreate = seconds("--filmlab-new-project-create")
+    static let pasteDemo = value("--filmlab-paste-demo").flatMap(Int.init)
+    static let pasteDemoHold = seconds("--filmlab-paste-demo-hold") ?? 1.6
+    private static func seconds(_ flag: String) -> Double? {
+        guard let n = value(flag).flatMap(Double.init), n.isFinite, n >= 0 else { return nil }
+        return n
+    }
+    private static var miscShown = false
+    static func showMisc() {
+        guard !miscShown else { return }
+        miscShown = true
+        if let title = newProjectTitle, let items = newProjectItems {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                FilmLabHome.shared.welcome = false
+                FilmLabHome.shared.showHome()
+                FilmLabNewProject.shared.open(with: items)
+                FilmLabNewProject.shared.name = title
+            }
+        }
+        if let count = pasteDemo, count > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { MacLibraryActions.shared.startPasteDemo(count) }
+        }
+    }
+    static var newProjectCreated = false
+
     /// Personal-greeting stills, for this launch alone; neither flag writes preferences.
     static var greetingName: String? { value("--filmlab-greeting") }
     static var greetingStyle: String? { value("--filmlab-greeting-style") }
@@ -560,10 +596,25 @@ enum FilmLabCheckArgs {
         } }
     }
 
+    private static var selectScheduled = false
+
     /// A page asked for, for `--capture-window` (design A round 7): `--filmlab-show lighttable` opens the Light Table as it
     /// stands (nothing is put on it), `--filmlab-show import --filmlab-show-path <folder>` opens the import page with that
     /// folder picked, as Finder's panel would hand it over. Nothing is imported: that takes the page's own Import button.
     static func showPage(model: AppServices) {
+        FilmLabVersionTest.startIfAsked(model)
+        if !selectScheduled, let name = selectFile {
+            selectScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                guard MacShellPath.develop(model.router.path) == nil,
+                      MacShellPath.split(model.router.path).stacked.isEmpty else { return }
+                let rows = model.macLibrary.images
+                guard let row = rows.first(where: { $0.fileName == name }) else { return }
+                let browser = MacLibraryBrowser.shared
+                browser.click(row.id, command: false, shift: false, in: rows)
+                browser.scrollTarget = row.id
+            }
+        }
         guard let page = value("--filmlab-show") else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             switch page {

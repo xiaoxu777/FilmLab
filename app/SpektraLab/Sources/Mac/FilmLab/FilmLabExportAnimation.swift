@@ -1,9 +1,139 @@
-// FilmLabExportAnimation.swift — enlarger → flash → folder.
+// FilmLabExportAnimation.swift — darkroom: negative projection → develop → print → folder.
 // Export owns the work; this consumer owns only timestamped presentation. One clock draws the stage;
 // the deadline task commits landings even when the page is away. No interpolated SwiftUI stage state.
 
 import SwiftUI
 import UIKit
+
+/// Launch-only switches, shared by every animation entry point. Logging is independent of drawing.
+enum FilmLabExportOptions {
+    static let animation = !CommandLine.arguments.enumerated().contains { index, value in
+        value == "--filmlab-export-animation" && index + 1 < CommandLine.arguments.count
+            && CommandLine.arguments[index + 1] == "off"
+    }
+    static let timeLog = CommandLine.arguments.contains("--filmlab-export-time-log")
+}
+
+/// Check-only observation: no polling, and no observer/task/clock reads without the log argument.
+/// `.saved` is the folder placement acknowledgement; Line.ended is earlier than the copy/rename.
+@MainActor
+enum FilmLabExportTimeLog {
+    private static var watching = false
+    private static var began: Double?
+    private static var ended = false
+    private static var saved: Set<Int> = []
+    private static var problems: Set<Int> = []
+    private static var events: Set<String> = []
+
+    // A fast second run can replace the lines before the observer samples the first run's end.
+    // The footer resets the show synchronously before MacExportRun.start, even for identical IDs.
+    static func resetBatch() {
+        guard FilmLabExportOptions.timeLog else { return }
+        began = nil; ended = false; saved = []; problems = []; events = []
+    }
+
+    static func start() {
+        guard FilmLabExportOptions.timeLog, !watching else { return }
+        watching = true
+        watch()
+    }
+
+    /// Called at the run's start/end before clear()/a new start can replace the observed batch.
+    /// The ordinary observer still supplies intermediate file-saved times, with animation on or off.
+    static func sampleNow() {
+        guard FilmLabExportOptions.timeLog else { return }
+        start()
+        sample()
+    }
+
+    private static func quoted(_ value: String) -> String {
+        String(data: (try? JSONEncoder().encode(value)) ?? Data(), encoding: .utf8) ?? "\"\""
+    }
+
+    private static func watch(changedAt: Double? = nil) {
+        withObservationTracking {
+            sample(changedAt: changedAt)
+        } onChange: {
+            let at = CACurrentMediaTime()
+            Task { @MainActor in watch(changedAt: at) }
+        }
+    }
+
+    private static func sample(changedAt: Double? = nil) {
+        let run = MacExportRun.shared
+        let lines = run.lines, running = run.isRunning
+        guard !lines.isEmpty else { return }
+        if running && (began == nil || ended) {
+            // The first invalidation is the assignment of the new batch's lines in start().
+            began = changedAt ?? CACurrentMediaTime()
+            ended = false; saved = []; problems = []; events = []
+            emit("batch-began pictures=\(lines.count)", at: began)
+        }
+        guard began != nil, !ended else { return }
+        var counts = ["saved": 0, "failed": 0, "notSaved": 0, "stopped": 0, "leftOut": 0]
+        for line in lines {
+            if case .saved(let url) = line.state {
+                counts["saved", default: 0] += 1
+                if saved.insert(line.id).inserted { emit("file-saved index=\(line.id + 1) name=\(quoted(url.lastPathComponent))") }
+                continue
+            }
+            let state: String, reason: String
+            switch line.state {
+            case .failed(let why):
+                if run.serviceItems.indices.contains(line.id), case .notSaved = run.serviceItems[line.id].state {
+                    state = "notSaved"
+                } else { state = "failed" }
+                if run.serviceItems.indices.contains(line.id), case .failed(let detail) = run.serviceItems[line.id].state, !detail.isEmpty {
+                    reason = detail
+                } else { reason = why }
+            case .leftOut(let why): state = "leftOut"; reason = why
+            case .stopped: state = "stopped"; reason = "Stopped"
+            case .waiting(let why):
+                guard !running else { continue }
+                state = "notSaved"; reason = why.isEmpty ? "Batch ended while waiting" : why
+            case .running:
+                guard !running else { continue }
+                state = "notSaved"; reason = "Batch ended while running"
+            case .saved: continue
+            }
+            counts[state, default: 0] += 1
+            if problems.insert(line.id).inserted {
+                emit("file-problem index=\(line.id + 1) name=\(quoted(line.name)) state=\(state) reason=\(quoted(reason))")
+            }
+        }
+        if !running {
+            for (i, item) in run.serviceItems.enumerated() {
+                let state: String, reason: String
+                switch item.state {
+                case .done: state = "done"; reason = ""
+                case .failed(let why): state = "failed"; reason = why
+                case .notSaved(let why): state = "notSaved"; reason = why
+                case .stopped: state = "stopped"; reason = "Stopped"
+                case .waiting(let why): state = "waiting"; reason = why.text
+                case .running: state = "running"; reason = ""
+                }
+                // Snapshot only: never consume takeExport(), clear(), or touch the file system.
+                emit("service-item index=\(i + 1) name=\(quoted(item.fileName)) state=\(state) file=\(item.file.map { quoted($0.absoluteString) } ?? "null") reason=\(quoted(reason))")
+            }
+            emit("batch-ended saved=\(counts["saved", default: 0]) failed=\(counts["failed", default: 0]) notSaved=\(counts["notSaved", default: 0]) stopped=\(counts["stopped", default: 0]) leftOut=\(counts["leftOut", default: 0]) total=\(lines.count)")
+            ended = true
+        }
+    }
+
+    static func animation(_ event: String) {
+        guard FilmLabExportOptions.timeLog, FilmLabExportOptions.animation,
+              !FilmLabExportShow.shared.demo else { return }
+        sample()
+        guard began != nil, events.insert(event).inserted else { return }
+        emit(event)
+    }
+
+    private static func emit(_ event: String, at time: Double? = nil) {
+        guard let began else { return }
+        let seconds = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), max(0, (time ?? CACurrentMediaTime()) - began))
+        FileHandle.standardError.write(Data("EXPORT-TIME \(seconds) \(event)\n".utf8))
+    }
+}
 
 @MainActor
 @Observable
@@ -33,14 +163,19 @@ final class FilmLabExportStage {
     }
 
     func source(_ id: LibraryFrame.ID, library: FrameCatalog, model: AppServices) -> FilmLabExportShow.Source? {
-        guard let kept = library.frame(id) else { return nil }
+        guard FilmLabExportOptions.animation, let kept = library.frame(id) else { return nil }
         let frame = MacShownFrame.of(kept, model: model)
         let session = model.openSession(id)
         let edit = id == current ? (session?.shownEdit ?? frame.edit) : frame.edit
         let aspect = CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: edit, model: model, developed: session?.developed))
-        let rect = FilmLabExportGeometry.fit(in: viewer, aspect: aspect)
+        // Before the viewer is measured, fit() rounds its 1 px placeholder to a square (or zero).
+        // Use a useful-sized carrier so a batch cannot lock that placeholder as its paper aspect.
+        // The real shown aspect already includes the film canvas, rotation and finished-print crop.
+        let viewerMeasured = viewer.width > 1 && viewer.height > 1
+        let bounds = viewerMeasured ? viewer : CGRect(x: 0, y: 0, width: 600, height: 600)
+        let rect = FilmLabExportGeometry.fit(in: bounds, aspect: aspect)
         let measured = viewerSurface.flatMap { $0.frameID == id ? $0.pictureInWindow : nil }
-        let global = id == current ? globalPicture(rect, frameID: id) : nil
+        let global = id == current && viewerMeasured ? globalPicture(rect, frameID: id) : nil
         return .init(frame: frame, rect: rect, viewer: viewer, tray: tray,
                      exposure: id == current && global != nil && !FilmLabExportPurposeUI.shared.previewing,
                      windowRect: measured, model: model, edit: edit, globalRect: global)
@@ -79,16 +214,23 @@ final class FilmLabExportThumbnail {
             renderer.scale = scale
             return renderer.uiImage
         }
-        if ThumbnailStore.shared.cachedAny(picture) != nil { image = raster() }
-        else {
-            Task { @MainActor [weak self] in
+        // Never rasterise inline in follow(): folder placement and render completion also need
+        // the main actor. The presentation task yields first and has lower scheduling priority.
+        Task(priority: .utility) { @MainActor [weak self] in
+            await Task.yield()
+            guard self != nil else { return }
+            if ThumbnailStore.shared.cachedAny(picture) == nil {
                 // Cover a cropped source as well. FrameView uses this same cached bitmap for the final crop.
                 let crop = frame.pictureGeometry.crop
                 let zoom = min(4, 1 / max(min(crop.width, crop.height), 0.1))
                 guard let px = PictureLoading.maxPixel(points: edge, scale: scale, zoom: zoom),
                       await PictureLoading.picture(picture, maxPixel: px) != nil else { return }
-                self?.image = raster()
             }
+            // Late decoding must not change a held frame after the presentation clock stops.
+            let show = FilmLabExportShow.shared
+            guard !show.clockFrozen,
+                  !show.hasRun || (FilmLabExportMotion.freeze.map({ show.clock() < $0 }) ?? true) else { return }
+            self?.image = raster()
         }
     }
 }
@@ -119,22 +261,29 @@ final class FilmLabExportShow {
         var received: Double
         var saved: Double?
         var failed: Double?
+        var failureShown: Double?
         var exposure: Double?
-        var flash: Double?
+        var projection: Double?
         var off: Double?
         var flight: Double?
         var landed: Double?
         var silent = false
         var k = 1.0
+        var projectionDuration: Double {
+            exposure == 0 ? FilmLabExportBeat.firstProjection : FilmLabExportBeat.batchProjection
+        }
     }
 
     private(set) var photos: [Int: Photo] = [:]
     private(set) var opening: Source?
     private(set) var activeID: Int?
-    private(set) var flightID: Int?
+    private(set) var flightIDs: [Int] = []
+    /// Reduce Motion: the last two photos filed, for the paper's cross-fade.
+    private(set) var calmShown: [Int] = []
     private(set) var previousID: Int?
     private(set) var landed = 0
     private(set) var total = 0
+    private(set) var paperAspect: CGFloat = 1.5
     private(set) var fraction = 0.0
     private(set) var running = false
     private(set) var clockFrozen = false
@@ -151,6 +300,8 @@ final class FilmLabExportShow {
     private(set) var bumps: [Double] = []
     private(set) var bumpAt: Double?
     private(set) var readyAt: Double?
+    private(set) var endAt: Double?
+    private(set) var exiting = false
     var calm = false
     private(set) var collapsedAt: Double?
     private(set) var curtainHidden = false
@@ -160,41 +311,55 @@ final class FilmLabExportShow {
         return (frozenPhotos ?? photos).values.filter { min($0.saved ?? .infinity, $0.failed ?? .infinity) <= clock() }.count
     }
     func collapse() {
-        guard collapsedAt == nil else { return }
+        guard FilmLabExportOptions.animation, !freezeIfDue(), collapsedAt == nil else { return }
         collapsedAt = clock()
-        let token = generation
-        collapseTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(FilmLabExportMotion.seconds(0.24))) } catch { return }
-            guard let self, self.generation == token else { return }
-            self.curtainHidden = true
-        }
+        advance(clock())
     }
     func updateEstimate(at date: Date = .now) {
-        guard !clockFrozen else { return }
+        guard FilmLabExportOptions.animation, !clockFrozen else { return }
         estimate.update(at: date, total: total, completed: completed)
     }
 
-    var hasRun: Bool { total > 0 }
+    var hasRun: Bool {
+        FilmLabExportOptions.animation ? total > 0 : !MacExportRun.shared.lines.isEmpty
+    }
     var identity: UUID { generation }
     func photo(_ id: Int) -> Photo? { (frozenPhotos ?? photos)[id] }
     var active: Photo? { activeID.flatMap { photo($0) } }
-    var flying: Photo? { flightID.flatMap { photo($0) } }
+    var flying: [Photo] { flightIDs.compactMap { photo($0) } }
     var previous: Photo? { previousID.flatMap { photo($0) } }
     var idle: Bool { !hasRun || ready }
 
+    func setCalm(_ value: Bool) {
+        guard calm != value else { return }
+        calm = value
+        guard hasRun, !ready, !freezeIfDue() else { return }
+        let t = clock()
+        if value {
+            // An accessibility change can arrive mid-flight. File those saved prints immediately,
+            // and let an unfinished paper resume from the normal entry if motion is enabled again.
+            for id in flightIDs { file(id, at: t, silent: true) }
+            flightIDs = []
+            if let id = activeID, var p = photos[id], p.failed == nil {
+                p.exposure = nil; p.projection = nil; p.off = nil; photos[id] = p; activeID = nil
+            }
+        } else if let id = activeID, var p = photos[id], p.failed != nil, p.projection == nil {
+            p.exposure = t; p.projection = t + FilmLabExportBeat.laterNegative; photos[id] = p
+        }
+        advance(t)
+    }
+
+    @ObservationIgnored private var hasPaperAspect = false
     @ObservationIgnored private var frozenPhotos: [Int: Photo]?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var deadlineAt: Double?
-    @ObservationIgnored private var collapseTask: Task<Void, Never>?
-    @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var stopSeen = false
     @ObservationIgnored private var finishedAt: Double?
     @ObservationIgnored private var nextAt = 0.0
     @ObservationIgnored private var lastLanding: Double?
     @ObservationIgnored private var filed: Set<Int> = []
     @ObservationIgnored private var terminals: Set<Int> = []
-    @ObservationIgnored private var resolve: ((LibraryFrame.ID) -> Source?)?
 
     /// Design seconds; slowing the drawing never delays the exporter. Freeze affects this consumer only.
     func clock(_ date: Date = .now) -> Double {
@@ -202,33 +367,38 @@ final class FilmLabExportShow {
         return FilmLabExportMotion.freeze.map { min(t, $0) } ?? t
     }
     func begin(total: Int, folder: URL?, demo: Bool = false, at date: Date = .now, opening: Source? = nil) {
-        reset()
+        guard FilmLabExportOptions.animation else { return }
+        reset(logBatch: false)
         self.opening = opening.map(prepared)
         self.total = total; self.folder = folder; self.demo = demo; began = date
         estimate.begin(at: date)
         running = true
     }
-    func reset() {
-        cancelDeadline(); watcher?.cancel(); watcher = nil; collapseTask?.cancel(); collapseTask = nil
+    func reset(logBatch: Bool = true) {
+        if logBatch { FilmLabExportTimeLog.resetBatch() }
+        guard FilmLabExportOptions.animation else { return }
+        cancelDeadline()
         collapsedAt = nil; curtainHidden = false; bumps = []; estimate = FilmLabExportProgress()
         generation = UUID(); stopSeen = false; finishedAt = nil; nextAt = 0
-        photos = [:]; frozenPhotos = nil; opening = nil; activeID = nil; flightID = nil; previousID = nil
+        photos = [:]; frozenPhotos = nil; opening = nil; activeID = nil; flightIDs = []; previousID = nil; calmShown = []
+        paperAspect = 1.5; hasPaperAspect = false
         landed = 0; total = 0; fraction = 0; running = false; clockFrozen = false; ready = false; stopped = false
         problems = []; folder = nil; demo = false; stopAt = nil; exitAt = nil; checkAt = nil
-        abortAt = nil; bumpAt = nil; readyAt = nil; lastLanding = nil; filed = []; terminals = []
+        abortAt = nil; bumpAt = nil; readyAt = nil; endAt = nil; exiting = false; lastLanding = nil; filed = []; terminals = []
     }
 
     /// Each terminal is consumed once. Keep following while away: returning draws today's timestamps,
     /// rather than reconstructing a new fly-in from a stale view's onAppear.
     func follow(_ run: MacExportRun, source: @escaping (LibraryFrame.ID) -> Source?) {
-        guard !demo else { return }
-        resolve = source
+        guard FilmLabExportOptions.animation, !demo else { return }
         guard !run.lines.isEmpty else { if hasRun && !running { reset() }; return }
+        // Do not resurrect the just-reset result while start() is replacing the old run's lines.
         if !hasRun {
+            guard run.isRunning else { return }
             let date = run.lines.compactMap(\.began).min() ?? .now
             begin(total: run.lines.count, folder: run.folder, at: date)
-            resolve = source
         }
+        guard !freezeIfDue() else { return }
         if run.stopping && !stopSeen { requestStop() }
         // Read every line: completion order can differ from input order. A cursor that stops at the
         // first running line hides concurrent completions and makes the wall-clock estimate wrong.
@@ -256,20 +426,17 @@ final class FilmLabExportShow {
         }
         updateEstimate()
         if !run.isRunning { finish() }
-        if run.isRunning && watcher == nil {
-            let token = generation
-            watcher = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(25))
-                    guard let self, self.generation == token, let resolver = self.resolve else { return }
-                    self.follow(run, source: resolver)
-                    if !run.isRunning { self.watcher = nil; return }
-                }
-            }
-        }
+        // The window-level curtain observes the run even when the Develop page is away.
+        // A second 25-ms poll used to repeat this work regardless of whether progress changed.
     }
 
     func accept(_ line: MacExportRun.Line, source: Source?, tracksInterval: Bool = true) {
+        guard FilmLabExportOptions.animation else { return }
+        guard !freezeIfDue() else { return }
+        if line.id == 0, !hasPaperAspect, let size = source?.size,
+           size.width > 0, size.height > 0 {
+            paperAspect = size.width / size.height; hasPaperAspect = true
+        }
         let event = max(0, Date.now.timeIntervalSince(began) / FilmLabExportMotion.slow)
         let t = FilmLabExportMotion.freeze.map { min(event, $0) } ?? event
         if case .waiting = line.state {
@@ -297,6 +464,7 @@ final class FilmLabExportShow {
             if tracksInterval, case .failed = line.state { estimate.completion(at: line.ended ?? .now) }
             problems.append(line); terminals.insert(line.id)
         case .stopped:
+            problems.append(line)
             terminals.insert(line.id)
             if !stopSeen { requestStop() }
         }
@@ -316,25 +484,42 @@ final class FilmLabExportShow {
     }
 
     func requestStop() {
-        guard !stopSeen else { return }
+        guard FilmLabExportOptions.animation, !stopSeen, !ready, endAt == nil, !freezeIfDue() else { return }
         stopSeen = true; stopped = true; stopAt = max(0, Date.now.timeIntervalSince(began) / FilmLabExportMotion.slow)
-        if let id = activeID, var p = photos[id] { p.off = stopAt; photos[id] = p }
         advance(clock())
     }
     func finish() {
-        guard finishedAt == nil else { return }
+        guard FilmLabExportOptions.animation, finishedAt == nil, !freezeIfDue() else { return }
         running = false; finishedAt = max(clock(), Date.now.timeIntervalSince(began) / FilmLabExportMotion.slow)
-        if !calm, (finishedAt ?? .infinity) <= clock(), landed == 0, photos.values.allSatisfy({ $0.saved == nil }),
-           photos.values.filter({ $0.received.isFinite }).allSatisfy({ ($0.failed ?? .infinity) < ($0.flash ?? .infinity) }) {
-            activeID = nil; abortAt = finishedAt; exitAt = finishedAt; readyAt = (finishedAt ?? clock()) + 0.4
-        }
+        FilmLabExportTimeLog.animation("show-finished")
         advance(clock())
+    }
+
+    /// A click during the end's hold: the dim lifts now and the folder goes home.
+    func dismissEnd() {
+        guard FilmLabExportOptions.animation, !ready, !freezeIfDue(), endAt != nil, let exit = exitAt else { return }
+        let now = clock()
+        guard now < exit else { return }
+        exitAt = now; readyAt = now + FilmLabExportBeat.dimOut + (calm || landed == 0 ? 0 : FilmLabExportBeat.home)
+        advance(now)
+    }
+
+    /// Consume deadlines up to the held instant before ignoring later exporter/UI events.
+    private func freezeIfDue() -> Bool {
+        if clockFrozen { return true }
+        if let freeze = FilmLabExportMotion.freeze, clock() >= freeze {
+            advance(freeze)
+            return true
+        }
+        return false
     }
 
     private func file(_ id: Int, at t: Double, silent: Bool) {
         guard !filed.contains(id), var p = photos[id] else { return }
+        if calm, let source = p.source { p.source = prepared(source) }
         filed.insert(id); landed += 1; p.landed = t; p.silent = silent; photos[id] = p
         lastLanding = t
+        if calm, p.saved != nil { calmShown = Array((calmShown + [id]).suffix(2)) }
         // Closely spaced landings cannot turn a fast producer into a vibrating folder.
         if bumpAt.map({ t - $0 >= 0.15 }) ?? true {
             bumpAt = t
@@ -349,32 +534,55 @@ final class FilmLabExportShow {
         let freezesNow = FilmLabExportMotion.freeze.map { t >= $0 } ?? false
         if freezesNow { clockFrozen = true }
         defer { if freezesNow { frozenPhotos = photos } }
-        if let id = flightID, let p = photos[id], let start = p.flight, t >= start + 0.34 * p.k {
-            file(id, at: start + 0.34 * p.k, silent: false); flightID = nil
+        if let at = collapsedAt, t >= at + 0.24, !curtainHidden {
+            curtainHidden = true
+            FilmLabExportTimeLog.animation("dim-gone")
+        }
+        for id in flightIDs {
+            if let p = photos[id], let start = p.flight, t >= start + FilmLabExportBeat.file * p.k {
+                file(id, at: start + FilmLabExportBeat.file * p.k, silent: false)
+                flightIDs.removeAll { $0 == id }
+            }
         }
         let saved = photos.values.filter { ($0.saved ?? .infinity) <= t && !filed.contains($0.id) }.sorted { $0.id < $1.id }
         if calm || stopSeen {
-            for p in saved where p.id != flightID { file(p.id, at: t, silent: true) }
+            for p in saved where !flightIDs.contains(p.id) { file(p.id, at: t, silent: true) }
         }
-        // Never silently discard a backlog. Only active/next/previous and one flying print are drawn;
-        // queued records cost no views, and catch-up changes tempo rather than skipping photographs.
+        // Round 6: the animation never plays on after the files. Saved photos waiting for their turn beyond the next
+        // one are filed at once (the count stays true); once the export has ended only the print on the paper and
+        // those already in the air finish.
+        if !calm, !stopSeen, abortAt == nil {
+            let queued = saved.filter { $0.id != activeID && !flightIDs.contains($0.id) && $0.exposure == nil }
+            let ended = finishedAt.map { $0 <= t } ?? false
+            // The paper owns the one non-flying saved print. A saved paper plus a saved neighbour
+            // would make the displayed count lag the files by an extra, invisible print.
+            let paperSaved = active?.saved.map { $0 <= t } ?? false
+            for p in queued.dropFirst(ended || paperSaved ? 0 : 1) { file(p.id, at: t, silent: true) }
+        }
         if stopSeen {
-            if let at = stopAt, t >= at + 0.2 { activeID = nil }
+            if let at = stopAt, t >= at + 0.3 { activeID = nil }
         } else if calm {
-            activeID = nil
+            // Failed sheets still get their quiet grey/error hold; only saved photos cross-fade.
+            if let id = activeID, let p = photos[id], let at = p.failureShown,
+               t >= at + FilmLabExportBeat.failed { activeID = nil }
+            if activeID == nil, var p = photos.values.filter({
+                ($0.failed ?? .infinity) <= t && $0.failureShown == nil
+            }).min(by: { $0.id < $1.id }) {
+                p.failureShown = t; photos[p.id] = p; activeID = p.id
+            }
         } else if abortAt == nil {
-            if let id = activeID, var p = photos[id], let flash = p.flash {
+            if let id = activeID, var p = photos[id], let projection = p.projection {
                 if let fail = p.failed, fail <= t {
                     p.off = fail
-                    if t >= fail + 0.56 { previousID = id; activeID = nil; nextAt = fail + 0.56 }
+                    if p.failureShown == nil { p.failureShown = t }
+                    let next = (p.failureShown ?? fail) + FilmLabExportBeat.failed
+                    if t >= next { previousID = id; activeID = nil; nextAt = next }
                 } else if let save = p.saved, save <= t {
-                    let minimum = flash + 0.4 * p.k
-                    let off = max(minimum, save > minimum ? save + 0.16 * p.k : minimum)
+                    let off = FilmLabExportDevelop.off(projection: projection, duration: p.projectionDuration, saved: save, tempo: p.k)
                     p.off = off
-                    let launch = off + (total == 1 ? 0.02 : 0) * p.k
-                    if t >= launch, flightID == nil {
+                    if t >= off, flightIDs.count < FilmLabExportBeat.flights {
                         // A delayed main-actor wake must not backdate an entire flight out of visibility.
-                        p.flight = t; flightID = id; previousID = id; activeID = nil; nextAt = t
+                        p.flight = t; flightIDs.append(id); previousID = id; activeID = nil; nextAt = t
                     }
                 }
                 photos[id] = p
@@ -384,12 +592,14 @@ final class FilmLabExportShow {
                     $0.received <= t && $0.exposure == nil && !filed.contains($0.id)
                 }.min { $0.id < $1.id }
                 if var p = candidate, t >= nextAt {
-                    let first = !photos.values.contains { $0.exposure != nil }
-                    p.k = saved.count > 2 ? 0.12 : p.id < 3 ? 1 : p.id < 9 ? 0.75 : 0.55
+                    let first = t < FilmLabExportBeat.firstProjectionAt && !photos.values.contains { $0.exposure != nil }
+                    // Ahead of the motion (its file is already saved): a quicker cycle.
+                    p.k = first ? 1 : (p.saved ?? .infinity) <= t ? 0.6 : 0.85
                     if let source = p.source { p.source = prepared(source) }
                     let start = max(t, nextAt, p.received)
                     p.exposure = first ? 0 : start
-                    p.flash = first ? 0.46 : start + 0.3 * p.k
+                    p.projection = first ? FilmLabExportBeat.firstProjectionAt : start + FilmLabExportBeat.laterNegative * p.k
+                    if let fail = p.failed, fail <= t { p.failureShown = t }
                     if first {
                         // Demo's viewer lift can be a different frame from the first selected negative.
                         if opening == nil { opening = p.source }
@@ -401,27 +611,33 @@ final class FilmLabExportShow {
                     if var next = photos[p.id + 1], let source = next.source, source.thumbnail == nil {
                         next.source = prepared(source); photos[next.id] = next
                     }
-                    // A failed sheet before its flash must never light the lamp.
+                    // A failed sheet before its projection must never light the lamp.
                     photos[p.id] = p; activeID = p.id
                 }
             }
         }
         let pending = photos.values.contains { ($0.saved ?? .infinity) <= t && !filed.contains($0.id) }
-        if let finish = finishedAt, finish <= t, activeID == nil, flightID == nil, !pending, exitAt == nil {
-            let wholeFailure = landed == 0 && !stopped
-            if calm { exitAt = t; readyAt = t + 0.4 }
-            else if wholeFailure { abortAt = t; exitAt = t; readyAt = t + 0.4 }
-            else {
-                let last = max(lastLanding ?? t, stopAt.map { $0 + 0.2 } ?? 0)
-                if !stopped && landed > 0 { checkAt = last }
-                exitAt = stopped ? max(t, last) : last + (total == 1 ? 0.18 : 0.53)
-                readyAt = (exitAt ?? t) + 0.85
-            }
+        let stopFaded = stopAt.map { t >= $0 + 0.3 } ?? true
+        if let finish = finishedAt, finish <= t, stopFaded, activeID == nil, flightIDs.isEmpty, !pending, exitAt == nil {
+            // Leave a short, lamp-out "Stopped" beat before its saved-count summary.
+            endAt = t + (stopped ? 0.3 : 0)
+            if !stopped && problems.isEmpty && landed > 0 { checkAt = t + (calm ? 0 : FilmLabExportBeat.gather) }
+            if landed == 0 { abortAt = t }
+            exitAt = t + (stopped ? 0.8 : (calm ? 0 : FilmLabExportBeat.gather) + FilmLabExportBeat.endHold)
+            readyAt = (exitAt ?? t) + FilmLabExportBeat.dimOut + (calm || landed == 0 ? 0 : FilmLabExportBeat.home)
         }
+        if let exitAt, t >= exitAt { exiting = true }
         // Retain only visible neighbours/prints, plus the opening copy until the scrim has gone.
-        let retained = Set([activeID, flightID, previousID, activeID.map { $0 + 1 }].compactMap { $0 })
+        let retained = Set([activeID, previousID, activeID.map { $0 + 1 }].compactMap { $0 } + flightIDs + calmShown)
         for id in filed where !retained.contains(id) && photos[id]?.source != nil { photos[id]?.source = nil }
-        if let end = readyAt, t >= end { ready = true; opening = nil; cancelDeadline(); return }
+        if FilmLabExportOptions.timeLog, let exitAt, t >= exitAt + 0.4 {
+            FilmLabExportTimeLog.animation("dim-gone")
+        }
+        if let end = readyAt, t >= end {
+            ready = true; opening = nil; cancelDeadline()
+            FilmLabExportTimeLog.animation("show-ready")
+            return
+        }
         schedule(after: t)
     }
 
@@ -436,16 +652,18 @@ final class FilmLabExportShow {
     private func schedule(after t: Double) {
         var times: [Double] = []
         if let freeze = FilmLabExportMotion.freeze, t < freeze { times.append(freeze) }
-        if let p = flying, let a = p.flight { times.append(a + 0.34 * p.k) }
+        for p in flying { if let a = p.flight { times.append(a + FilmLabExportBeat.file * p.k) } }
         if let p = active {
-            if let f = p.failed { times.append(f + 0.56) }
-            else if flightID == nil, let save = p.saved, let flash = p.flash {
-                let minimum = flash + 0.4 * p.k
-                times.append(max(minimum, save > minimum ? save + 0.16 * p.k : minimum) + (total == 1 ? 0.02 * p.k : 0))
+            if let f = p.failed { times.append((p.failureShown ?? f) + FilmLabExportBeat.failed) }
+            else if flightIDs.count < FilmLabExportBeat.flights, let save = p.saved, let projection = p.projection {
+                times.append(FilmLabExportDevelop.off(projection: projection, duration: p.projectionDuration, saved: save, tempo: p.k))
             }
         }
-        if let s = stopAt, activeID != nil { times.append(s + 0.2) }
+        if let s = stopAt, t < s + 0.3 { times.append(s + 0.3) }
+        if let c = collapsedAt, !curtainHidden { times.append(c + 0.24) }
+        if let exitAt, t < exitAt { times.append(exitAt) }
         if let end = readyAt { times.append(end) }
+        if FilmLabExportOptions.timeLog, let exitAt, t < exitAt + 0.4 { times.append(exitAt + 0.4) }
         guard !clockFrozen, let at = times.min(),
               FilmLabExportMotion.freeze.map({ at <= $0 }) ?? true else { cancelDeadline(); return }
         // Progress does not move a saved photo's deadline. Replacing its task on every tick could
@@ -472,14 +690,13 @@ final class FilmLabExportShow {
 @MainActor
 struct FilmLabExportFlight: View {
     let current: LibraryFrame.ID
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
     static let calmCheck = CommandLine.arguments.contains("--filmlab-reduce-motion")
-    private var show: FilmLabExportShow { .shared }
-    private var run: MacExportRun { .shared }
-    private var calm: Bool { reduceMotion || Self.calmCheck }
     var body: some View {
+        if FilmLabExportOptions.animation { geometry }
+    }
+    private var geometry: some View {
         GeometryReader { geo in
             let stage = FilmLabExportStage.shared
             // This overlay is attached outside the page's `.coordinateSpace(name:)` (PadDevelopPage), so a
@@ -500,17 +717,12 @@ struct FilmLabExportFlight: View {
                 .init(frameID: current, space: .init(local: CGRect(origin: .zero, size: geo.size),
                                                    global: geo.frame(in: .global)))
             } action: { FilmLabExportStage.shared.pageCoordinates = $0 }
-            .onChange(of: run.lines, initial: true) { _, _ in follow() }
-            .onChange(of: run.isRunning) { _, _ in follow() }
-            .onChange(of: run.stopping) { _, _ in follow() }
-            .onChange(of: calm, initial: true) { _, value in show.calm = value; follow() }
             .onAppear { FilmLabExportStage.shared.current = current; FilmLabExportCheck.source = source }
             .onChange(of: current) { _, value in
                 FilmLabExportStage.shared.current = value; FilmLabExportCheck.source = source
             }
             .allowsHitTesting(false).accessibilityHidden(true)
     }
-    private func follow() { show.calm = calm; show.follow(run, source: source) }
     private func source(_ id: LibraryFrame.ID) -> FilmLabExportShow.Source? {
         FilmLabExportStage.shared.source(id, library: library, model: model)
     }
@@ -531,13 +743,15 @@ struct FilmLabExportPrintFace: View {
                         .saturation(0.45).colorInvert().colorMultiply(Color(hex: 0xB08A62)).opacity(negative)
                 }
             } else {
-                Rectangle().fill(Color(hex: negative > 0 ? 0x4A2B14 : 0xDDD6C8))
+                Rectangle().fill(LinearGradient(colors: negative > 0
+                    ? [Color(hex: 0x4A2B14), FilmLabExportMaterials.negativeBase] : FilmLabExportMaterials.paper,
+                                                startPoint: .top, endPoint: .bottom))
                 Text(String(number)).font(.system(size: 20, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(hex: negative > 0 ? 0xB59366 : 0x776C5A))
+                    .foregroundStyle(Color(hex: 0xB59366))
             }
         }
         .frame(width: source?.size.width ?? 184, height: source?.size.height ?? 106)
-        .animation(.linear(duration: 0.15), value: source?.thumbnail?.image != nil)
+        .animation(FilmLabExportShow.shared.clockFrozen ? nil : .linear(duration: 0.15), value: source?.thumbnail?.image != nil)
     }
 }
 
@@ -547,6 +761,28 @@ struct FilmLabExportPrintFace: View {
 struct FilmLabExportTray: View {
     private var show: FilmLabExportShow { .shared }
     var body: some View {
+        if FilmLabExportOptions.animation { content }
+        else {
+            VStack(alignment: .leading, spacing: 4) {
+                let run = MacExportRun.shared
+                if run.isRunning {
+                    Text("\(run.saved) / \(run.lines.count)").monospacedDigit()
+                } else {
+                    Text(FilmLabExportResult.text(saved: run.saved, problems: run.problems.count, stopped: run.wasStopped))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                    if !run.problems.isEmpty {
+                        let detail = run.problems.map { $0.name + Fmt.dot + ($0.problem ?? "") }.joined(separator: Fmt.dot)
+                        Text(detail).font(Theme.Font.ui(11.5)).foregroundStyle(Theme.danger)
+                            .lineLimit(1).truncationMode(.middle).help(detail)
+                    }
+                }
+            }
+            .font(Theme.Font.ui(15, .medium)).foregroundStyle(Theme.text)
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            .accessibilityIdentifier("filmlab.export.tray")
+        }
+    }
+    private var content: some View {
         HStack(spacing: 12) {
             Group {
                 if show.ready, show.landed > 0, let folder = show.folder, !show.demo {
@@ -579,10 +815,32 @@ struct FilmLabExportTray: View {
         .accessibilityIdentifier("filmlab.export.tray")
     }
     private var icon: some View {
-        FilmLabExportFolder(count: show.ready ? show.landed : 0, check: show.ready && !show.stopped && show.landed > 0 ? 1 : 0)
+        FilmLabExportFolder(count: show.ready ? show.landed : 0, check: show.ready && !show.stopped && show.problems.isEmpty && show.landed > 0 ? 1 : 0)
             .scaleEffect(0.25).frame(width: 30, height: 24)
             .opacity(show.ready && show.landed > 0 ? 1 : 0.35)
             .animation(FilmLabExportMotion.fade(0.15), value: show.ready)
+    }
+}
+
+/// The curtain and the column foot must report the same number of unwritten pictures.
+@MainActor
+enum FilmLabExportResult {
+    static func text(saved n: Int, problems: Int, stopped: Bool) -> String {
+        let summary: String
+        if problems > 0 {
+            let translated = L("\(n) exported, \(problems) failed")
+            // The catalog is maintained by a parallel session. Keep this new key readable until
+            // its translations land there; L remains the first choice once that catalog is built.
+            if translated == "\(n) exported, \(problems) failed" {
+                switch Language.shared.current {
+                case .simplified: summary = "已导出 \(n) 张，\(problems) 张失败"
+                case .traditional: summary = "已匯出 \(n) 張，\(problems) 張失敗"
+                case .japanese: summary = "\(n) 枚を書き出し、\(problems) 枚が失敗"
+                case .english: summary = translated
+                }
+            } else { summary = translated }
+        } else { summary = n == 1 ? L("1 photo exported") : L("\(n) photos exported") }
+        return stopped ? L("Stopped") + Fmt.dot + summary : summary
     }
 }
 
@@ -607,10 +865,11 @@ struct FilmLabExportDone: View {
         }
         .font(Theme.Font.ui(15, .medium))
         .foregroundStyle(Theme.text)
-        .task {
+        .task(id: show.identity) {
+            let batch = show.identity
             guard !show.stopped, show.problems.isEmpty else { return }
             try? await Task.sleep(for: .seconds(6))
-            guard !Task.isCancelled, !show.running, !run.isRunning else { return }
+            guard !Task.isCancelled, show.identity == batch, show.ready, !show.running, !run.isRunning else { return }
             withAnimation(FilmLabExportMotion.fade(0.25)) { run.reset(); show.reset() }
         }
         .contentShape(Rectangle())
@@ -640,11 +899,7 @@ struct FilmLabExportDone: View {
         show.problems.map { $0.name + Fmt.dot + L(shown: $0.problem ?? "") }.joined(separator: Fmt.dot)
     }
     private var titleText: String {
-        let n = show.landed, problems = show.problems.count
-        let saved = n == 1 ? L("1 photo exported") : L("\(n) photos exported")
-        if show.stopped { return L("Stopped") + Fmt.dot + saved }
-        if problems == 0 { return saved }
-        return n == 0 ? L("\(problems) not exported") : L("\(n) saved") + Fmt.dot + L("\(problems) not exported")
+        FilmLabExportResult.text(saved: show.landed, problems: show.problems.count, stopped: show.stopped)
     }
 }
 
@@ -660,6 +915,7 @@ enum FilmLabExportCheck {
     /// Wait for the real store, make the strip's frames, then select them as command-clicks would. No export opens
     /// the viewer or changes the pipeline. The caller waits for this before resolving the footer's batch IDs.
     static func launch(model: AppServices, current: LibraryFrame.ID?, go: @escaping @MainActor ([LibraryFrame.ID]?) -> Void) {
+        FilmLabExportTimeLog.start()
         let args = CommandLine.arguments
         let demo = args.firstIndex(of: "--filmlab-export-demo").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
         let choose = FilmLabCheckArgs.value("--filmlab-choose").flatMap(Int.init) ?? demo
@@ -697,6 +953,7 @@ enum FilmLabExportCheck {
         await Task.yield()
         if let i = demoIndex, i + 2 < args.count, let count = Int(args[i + 1]), count > 0,
            let seconds = Double(args[i + 2]), seconds.isFinite, seconds >= 0 {
+            guard FilmLabExportOptions.animation else { return }
             let rows = FilmLabRollFilterState.shared.apply(store.images, library: model.library)
             var ids = chosenIDs ?? rows.compactMap { $0.develop?.frameID }.filter { model.library.frame($0) != nil }
             // Demo uses the real selected project frames prepared above, never ExportService. Missing
@@ -710,6 +967,17 @@ enum FilmLabExportCheck {
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled else { return }
             go(chosenIDs)
+            // `--filmlab-export-again SECONDS`: the same export again SECONDS after the first has ended, i.e. during
+            // the animation's end hold (a second batch must replace the old show cleanly).
+            if let again = FilmLabCheckArgs.value("--filmlab-export-again").flatMap(Double.init), again.isFinite, again >= 0 {
+                let run = MacExportRun.shared
+                while !run.isRunning && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+                while run.isRunning && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+                try? await Task.sleep(for: .seconds(again))
+                guard !Task.isCancelled else { return }
+                FileHandle.standardError.write(Data("EXPORT-AGAIN show.ready=\(FilmLabExportShow.shared.ready) exitAt=\(String(describing: FilmLabExportShow.shared.exitAt)) clock=\(FilmLabExportShow.shared.clock())\n".utf8))
+                go(chosenIDs)
+            }
         }
     }
 

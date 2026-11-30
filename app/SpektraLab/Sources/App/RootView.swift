@@ -25,8 +25,8 @@ struct RootView: View {
         .background(Theme.background.ignoresSafeArea())
         // window: the room the window's controls take, for the top bars to clear (WindowLayout.swift).
         .background(WindowControlsProbe(shape: model.window).ignoresSafeArea())
-        // The named first-launch gift alone hides this entire painted root, including the shell's ground.
-        .modifier(FilmLabGreetingRoot())
+        // A launch tour owns the immersive surface; ordinary visits keep this same root mounted.
+        .modifier(FilmLabOpeningRoot())
         // the appearance Settings chose, Dark
         // or Light, where every page, cover and sheet asked for dark (an reference device's is always dark).
         .appColorScheme()

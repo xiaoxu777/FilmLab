@@ -38,6 +38,16 @@ struct FilmLabPersonalizeColumn: View {
     @Environment(AppServices.self) private var model
     @State private var width: CGFloat = 378
     @State private var checkScrollRoom: CGFloat = 0
+    @State private var watermarkTyping = false
+    @AppStorage("filmlab.personalize.edge.more") private var edgeMore = false
+
+    private var foldStates: [Bool] {
+        let e = session.edit
+        return [e.appliesFilm && e.filmEdge.active,
+                e.appliesFilm && e.dateBack.active && !FilmEdgeOptions.printsNothing(e.dateBack, e.filmEdge),
+                e.watermarks.contains { $0.on } || watermarkTyping,
+                !FeatureFlags.simpleWindow && edgeMore]
+    }
 
     private var single: Bool { frame.pair == nil && session.pair == nil }
     private var checkScrollTarget: String? {
@@ -55,17 +65,23 @@ struct FilmLabPersonalizeColumn: View {
                     VStack(spacing: 0) {
                         if let piece { piece }
                         if single {
-                            if FeatureFlags.filmEdge { FilmLabEdgeSection(session: session, frame: frame, width: width) }
-                            if FeatureFlags.dateBack { FilmLabDateSection(session: session, frame: frame, width: width) }
+                            if FeatureFlags.filmEdge { FilmLabEdgeSection(session: session, frame: frame, width: width, edit: session.edit).equatable() }
+                            if FeatureFlags.dateBack { FilmLabDateSection(session: session, frame: frame, width: width, edit: session.edit,
+                                previewVisible: session.edit.dateBack.active || FilmLabPersonalizeCheck.expands("date-back")).equatable() }
                         }
-                        if session.takesWatermarks { FilmLabMarkSection(session: session, frame: frame, width: width) }
+                        if session.takesWatermarks { FilmLabMarkSection(session: session, frame: frame, width: width,
+                                edit: session.edit, shownEdit: session.shownEdit, shownMarks: session.shownMarks,
+                                pickedMark: session.pickedMark, typingInput: watermarkTyping, typing: $watermarkTyping).equatable() }
                     }
+                    .filmLabFoldAnimation(value: foldStates)
                     .frame(maxWidth: .infinity, alignment: .top)
                     .padding(.bottom, checkScrollTarget == nil ? 12 : max(12, checkScrollRoom))
                 }
                 .scrollIndicators(.hidden)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { if checkScrollTarget != nil { checkScrollRoom = $0 } }
                 .task(id: frame.id) {
+                    FilmLabPersonalizeCheck.walkTrace("scroll task start target=\(checkScrollTarget ?? "none")")
+                    defer { FilmLabPersonalizeCheck.walkTrace("scroll task end cancelled=\(Task.isCancelled)") }
                     await FilmLabPersonalizeCheck.applyDate(session, frame: frame)
                     guard let target = checkScrollTarget,
                           await FilmLabPersonalizeCheck.settle(session, frameID: frame.id) else { return }
@@ -73,6 +89,7 @@ struct FilmLabPersonalizeColumn: View {
                     guard await FilmLabPersonalizeCheck.settle(session, frameID: frame.id),
                           FilmLabPersonalizeCheck.consume(.scroll) else { return }
                     scroll.scrollTo(target, anchor: .top)
+                    FilmLabPersonalizeCheck.walkTrace("scroll applied target=\(target)")
                 }
             }
             FilmLabPersonalizeBatchRow(session: session, frame: frame, ids: ids)
@@ -80,6 +97,8 @@ struct FilmLabPersonalizeColumn: View {
         // The cards are drawn to a width: the column's.
         .onGeometryChange(for: CGFloat.self) { ($0.size.width / 2).rounded() * 2 } action: { width = max(280, $0) }
         .accessibilityIdentifier("filmlab.personalize")
+        .environment(\.filmLabIndependentSegments, true)
+        .onAppear { FilmLabPersonalizeCheck.columnAppeared() }
     }
 }
 
@@ -94,6 +113,8 @@ struct FilmLabPersonalizeSection<Content: View>: View {
     var enabled = true
     let id: String
     @ViewBuilder var content: () -> Content
+    @Environment(\.filmLabColumnOuter) private var columnOuter
+    @Environment(\.filmLabColumnRising) private var columnRising
 
     var body: some View {
         VStack(spacing: 0) {
@@ -118,15 +139,26 @@ struct FilmLabPersonalizeSection<Content: View>: View {
             .padding(.horizontal, 16)
             .frame(height: 60)
             .contentShape(Rectangle())
-            if isOn || FilmLabPersonalizeCheck.expands(id) {
+            FilmLabFoldBody(open: isOn || FilmLabPersonalizeCheck.expands(id)) {
                 content()
                     .padding(.bottom, 14)
-                    .transition(.opacity)
+                    .onAppear { FilmLabPersonalizeCheck.walkTrace("fold body appear id=\(id) open=\(isOn || FilmLabPersonalizeCheck.expands(id))") }
+                    .onDisappear { FilmLabPersonalizeCheck.walkTrace("fold body disappear id=\(id) open=\(isOn || FilmLabPersonalizeCheck.expands(id))") }
             }
             Rectangle().fill(Theme.rule).frame(height: 1)
         }
+        .filmLabFoldAnimation(value: isOn || FilmLabPersonalizeCheck.expands(id))
         .accessibilityElement(children: .contain)
+        .filmLabColumnCard()
         .id(id)
+        .onAppear { FilmLabPersonalizeCheck.walkTrace("section appear id=\(id) outer=\(columnOuter) rising=\(columnRising)") }
+        .onDisappear { FilmLabPersonalizeCheck.walkTrace("section disappear id=\(id) outer=\(columnOuter) rising=\(columnRising)") }
+        .onChange(of: isOn || FilmLabPersonalizeCheck.expands(id)) { _, next in
+            FilmLabPersonalizeCheck.walkTrace("section fold target id=\(id) open=\(next)")
+        }
+        .task(id: id) {
+            await FilmLabPersonalizeCheck.runToggle(id: id, selection: $isOn, enabled: enabled)
+        }
     }
 }
 
@@ -143,31 +175,48 @@ struct FilmLabPersonalizeLabel: View {
 // MARK: - 日期后背
 
 /// 日期后背: the switch, then the faces as cards, the corner, the size and the brightness.
-struct FilmLabDateSection: View {
+struct FilmLabDateSection: View, Equatable {
     let session: OpenFrameSession
     let frame: LibraryFrame
     let width: CGFloat
+    let edit: FrameEdit
+    let previewVisible: Bool
 
-    private var edge: FilmEdgeSettings { session.edit.filmEdge }
-    private var back: DateBackSettings { session.edit.dateBack }
-    private var appliesFilm: Bool { session.edit.appliesFilm }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        guard a.session === b.session, a.frame == b.frame, a.width == b.width,
+              a.edit.dateBack == b.edit.dateBack, a.edit.appliesFilm == b.edit.appliesFilm,
+              a.edit.filmEdge.effective == b.edit.filmEdge.effective,
+              a.edit.filmEdge.format == b.edit.filmEdge.format,
+              a.previewVisible == b.previewVisible else { return false }
+        // A closed date section needs camera capability, not scan/holes/mode. An open
+        // position preview must still follow a real change in its film canvas.
+        return !a.previewVisible
+            || FilmLabPersonalizeFilmInputs(a.edit, previewOnly: true) == FilmLabPersonalizeFilmInputs(b.edit, previewOnly: true)
+    }
+
+    private var edge: FilmEdgeSettings { edit.filmEdge }
+    private var back: DateBackSettings { edit.dateBack }
+    private var appliesFilm: Bool { edit.appliesFilm }
     private var printsNothing: Bool { FilmEdgeOptions.printsNothing(back, edge) }
 
     var body: some View {
         FilmLabPersonalizeSection(title: L("Date Back"), symbol: "calendar",
                                   value: back.style.label,
                                   offValue: printsNothing ? L("This camera prints no date") : nil,
-                                  isOn: Binding(get: { back.active && !printsNothing && appliesFilm }, set: { setDate($0) }),
+                                  isOn: Binding(get: {
+                                      let live = session.edit
+                                      return live.dateBack.active && !FilmEdgeOptions.printsNothing(live.dateBack, live.filmEdge) && live.appliesFilm
+                                  }, set: { setDate($0) }),
                                   enabled: appliesFilm && !printsNothing, id: "date-back") {
-            DateStepPanel(frame: frame, draft: FilmLabEdgeDraft.binding(session), control: .constant(.corner), width: width,
+            DateStepPanel(frame: frame, draft: FilmLabEdgeDraft.dateBinding(session, snapshot: edit), control: .constant(.corner), width: width,
                           editing: { down in if down { session.began(.shoot) } else { session.ended() } }, changed: {},
-                          pick: pickFace, flat: true)
+                          pick: pickFace, flat: true, liveDraft: FilmLabEdgeDraft.binding(session))
         }
     }
 
     /// The date's switch (as `FilmEdgeColumn`'s): switched on with a face this camera cannot print, it takes one it can.
     private func setDate(_ on: Bool) {
-        guard on != back.active else { return }
+        guard on != session.edit.dateBack.active else { return }
         withAnimation(.easeOut(duration: 0.18)) {
             session.change { e in
                 e.dateBack.active = on
@@ -180,10 +229,11 @@ struct FilmLabDateSection: View {
     }
 
     private func pickFace(_ face: DateBackFace) {
-        guard FilmEdgeOptions.face(face, back, edge) else { return }
-        var b = back
+        let live = session.edit
+        guard FilmEdgeOptions.face(face, live.dateBack, live.filmEdge) else { return }
+        var b = live.dateBack
         b.tap(face)
-        guard b != back else { return }
+        guard b != live.dateBack else { return }
         session.change { $0.dateBack = b }
     }
 }
@@ -192,6 +242,27 @@ struct FilmLabDateSection: View {
 /// film edge, the date and the advance's seed, nothing else (`FilmEdgeColumn.draft`).
 @MainActor
 enum FilmLabEdgeDraft {
+    /// A value getter keeps the date panel out of Observation's whole-session edit dependency.
+    /// Its setter merges ONLY the date into the live edit: an equal date section may have skipped
+    /// an unrelated watermark change, and must never write that older snapshot back.
+    static func dateBinding(_ session: OpenFrameSession, snapshot: FrameEdit) -> Binding<FrameEdit> {
+        Binding(get: { snapshot }, set: { new in
+            // A ruler's long-lived task may carry an older snapshot. Merge changed fields
+            // into today's date rather than replacing other date controls with that snapshot.
+            var date = session.edit.dateBack
+            func merge<T: Equatable>(_ path: WritableKeyPath<DateBackSettings, T>) {
+                if new.dateBack[keyPath: path] != snapshot.dateBack[keyPath: path] {
+                    date[keyPath: path] = new.dateBack[keyPath: path]
+                }
+            }
+            merge(\.active); merge(\.style); merge(\.order); merge(\.placement); merge(\.corner)
+            merge(\.insetXMM); merge(\.insetYMM); merge(\.size); merge(\.brightnessEV)
+            merge(\.customText); merge(\.alsoData); merge(\.brightness)
+            guard date != session.edit.dateBack else { return }
+            session.change { $0.dateBack = date }
+        })
+    }
+
     static func binding(_ session: OpenFrameSession) -> Binding<FrameEdit> {
         Binding(get: { session.edit }, set: { new in
             let (e, d, seed) = (new.filmEdge, new.dateBack, new.frameSeed)
@@ -259,5 +330,27 @@ struct FilmLabPersonalizeBatchRow: View {
         MacLibraryActions.shared.pasteSettings(onto: rows, store: store, model: model)
         model.library.clipboard = held
         done = true
+    }
+}
+
+// controls6/h part 2: the film inputs read by the two sections, separate from watermarks,
+// Layer 2 and render-completion bookkeeping. The action closures still edit the live session.
+struct FilmLabPersonalizeFilmInputs: Equatable {
+    let edge: FilmEdgeSettings
+    let photo: Geometry
+    let stock: String
+    let frameSeed: Int
+    let appliesFilm: Bool
+
+    init(_ edit: FrameEdit, previewOnly: Bool = false) {
+        var visible = edit.filmEdge
+        if previewOnly {
+            // Equality keys only: these engine finish controls do not enter FilmPainter.
+            // Never normalise the live edit or the geometry handed to the painter.
+            visible.fog = 0; visible.leaks = 0; visible.edgeBrightness = 1; visible.orientation = nil
+            if visible.view != .strip { visible.scan = .clean }
+        }
+        edge = visible; photo = edit.geometry; stock = edit.params.filmStock
+        frameSeed = edit.frameSeed; appliesFilm = edit.appliesFilm
     }
 }

@@ -16,15 +16,11 @@ enum MacShortcut: String, CaseIterable {
     /// 普通 | 专业.
     case modeLibrary, modeDevelop, modeGrading, modePersonalize, modeExport, proMode
     case original
-    case newVariant, cloneVariant
 
     var bindings: [MacKeySpec] {
         func k(_ input: String, _ flags: UIKeyModifierFlags = []) -> MacKeySpec { MacKeySpec(input: input, flags: flags) }
         switch self {
         case .original: return [k(" ")]
-        // Capture One's own on the Mac (PRD-G §3; its support pages, 2026-11-13). Delete Variant has none there.
-        case .newVariant: return [k(UIKeyCommand.f2)]
-        case .cloneVariant: return [k(UIKeyCommand.f3)]
         // Capture One's - * +, and 6 7 8 9 beside the stars' 0–5 (design A).
         case .red: return [k("-"), k("6")]
         case .yellow: return [k("*"), k("7")]
@@ -40,7 +36,8 @@ enum MacShortcut: String, CaseIterable {
         case .column: return [k("t", .command), k("s", [.command, .control])]
         case .grid: return [k("g")]
         case .crop: return [k("c")]
-        case .lightTable: return [k("p")]
+        // AppMenuCommands owns ⇧⌘L in Go; registering it here would duplicate its menu key.
+        case .lightTable: return []
         case .compare: return [k("y")]
         // ⌘C and ⌘V are the clipboard's (the owner, 2026-11-05: "cmd + c would enter the current copy
         // settings clipboard, and cmd + v would paste the settings"); ⇧⌘C, which was Copy Settings, now
@@ -88,8 +85,6 @@ enum MacShortcut: String, CaseIterable {
     var title: String {
         switch self {
         case .original: L("Original")
-        case .newVariant: L("New Variant")
-        case .cloneVariant: L("Clone Variant")
         case .red: L("Red")
         case .yellow: L("Yellow")
         case .green: L("Green")
@@ -150,7 +145,7 @@ enum MacShortcut: String, CaseIterable {
 /// sends the unshifted input with the flag. Both spellings are registered with the shift flag, and `{` `}` bare too (an
 /// event whose flags the system has folded into the character). ⌥M: `m` with the option flag, and `µ` (what ⌥M types
 /// on a US layout) with it.
-enum MaskKey: CaseIterable {
+enum MaskKey: String, CaseIterable {
     case showMask, maskAlone, brush, eraser, smaller, larger, softer, harder, putDown
 
     var specs: [MacKeySpec] {
@@ -180,6 +175,136 @@ enum MaskKey: CaseIterable {
         case .harder: L("Harder Brush")
         case .putDown: L("Put the Tool Down")
         }
+    }
+}
+
+/// The settings and menu share this order, including commands owned outside MacShortcut.
+@MainActor enum MacShortcutCatalogue {
+    enum Group: String, CaseIterable, Identifiable {
+        case modes, selection, viewing, developing, clipboard, exporting, windows
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .modes: L("Mode")
+            case .selection: L("Selection and Flags")
+            case .viewing: L("Viewing", as: "shortcuts")
+            case .developing: L("Developing and Grading")
+            case .clipboard: L("Copy, Paste and Undo")
+            case .exporting: L("Export")
+            case .windows: L("Window")
+            }
+        }
+    }
+    struct Row: Identifiable {
+        let id: String
+        let title: String
+        let specs: [MacKeySpec]
+        let keys: [String]
+        var proOnly = false
+    }
+    static func rows(_ group: Group) -> [Row] {
+        func shortcut(_ key: MacShortcut, pro: Bool = false) -> Row {
+            Row(id: key.rawValue, title: key.title, specs: key.bindings, keys: key.bindings.map(keycap), proOnly: pro)
+        }
+        func row(_ id: String, _ title: String, _ keys: [String], pro: Bool = false) -> Row {
+            Row(id: id, title: title, specs: [], keys: keys, proOnly: pro)
+        }
+        switch group {
+        case .modes:
+            return [shortcut(.modeLibrary), shortcut(.modeDevelop), shortcut(.modeGrading, pro: true),
+                    shortcut(.modePersonalize), shortcut(.modeExport), row("table", L("Light Table"), ["⇧⌘L"], pro: true), shortcut(.proMode)]
+        case .selection:
+            return [row("pick", FilmLabFlag.pick.title, ["P", "Z"]), row("reject", FilmLabFlag.reject.title, ["X"]),
+                    row("unflag", L("Remove Flag"), ["U"]), row("stars", L("Rating"), ["1–5"]), row("no-stars", L("Clear rating"), ["0"])]
+                + [MacShortcut.red, .yellow, .green, .blue, .selectAll, .selectNone, .invert, .previous, .next, .first, .last].map { key in
+                    key == .selectNone ? row(key.rawValue, key.title, ["⇧⌘A", "Esc"]) : shortcut(key)
+                }
+                + [row("arrows", L("Move selection"), ["←", "→", "↑", "↓"]),
+                   row("extend", L("Extend selection"), ["⇧←", "⇧→", "⇧↑", "⇧↓"]),
+                   row("open", L("Open in Develop"), ["↩"]), row("remove", L("Remove from Library"), ["⌫"])]
+        case .viewing:
+            return [MacShortcut.original, .compare, .fit, .actualSize, .zoomIn, .zoomOut, .fullScreen, .grid].map { shortcut($0) }
+                + [row("preview", L("Preview"), ["⌥⌘P"]), row("larger", L("Larger Thumbnails"), ["⌘+", "⌘="]),
+                   row("smaller", L("Smaller Thumbnails"), ["⌘−"])]
+                + [MacShortcut.tableDrag, .tableClick, .tableLoupe, .tableFit, .tableActual, .tableZoomIn, .tableZoomOut,
+                   .tableRight, .tableLeft].map { key in
+                    let r = shortcut(key, pro: true)
+                    return Row(id: r.id, title: L("Light Table") + " · " + r.title, specs: r.specs, keys: r.keys, proOnly: true)
+                }
+        case .developing:
+            return [shortcut(.crop), shortcut(.reset)] + MaskKey.allCases.map { key in
+                Row(id: "mask.\(key.rawValue)", title: key.title, specs: key.specs, keys: [keycap(key.specs[0])], proOnly: true)
+            } + [row("curve.delete", L("Delete Point"), ["⌫", "⌦"], pro: true),
+                 row("layer.previous", L("Previous Layer"), ["↑"], pro: true),
+                 row("layer.next", L("Next Layer"), ["↓"], pro: true), row("layer.delete", L("Delete Layer"), ["⌫"], pro: true),
+                 row("watermark.delete", L("Delete Watermark"), ["⌫"], pro: true),
+                 row("watermark.left", L("Move Left"), ["←", "⇧←"], pro: true), row("watermark.right", L("Move Right"), ["→", "⇧→"], pro: true),
+                 row("watermark.up", L("Move Up"), ["↑", "⇧↑"], pro: true), row("watermark.down", L("Move Down"), ["↓", "⇧↓"], pro: true)]
+        case .clipboard:
+            return [row("undo", L("Undo"), ["⌘Z"]), row("redo", L("Redo"), ["⇧⌘Z"])]
+                + [MacShortcut.copy, .copyChoosing, .paste, .pasteChoosing, .pasteAll].map { shortcut($0) }
+        case .exporting: return [shortcut(.export), row("export.go", L("Start Export"), ["⌘↩"])]
+        case .windows:
+            return [MacShortcut.browser, .column, .filters, .libraryTab, .filtersTab, .infoTab].map { shortcut($0) }
+                + [row("import", L("Import"), [keycap(MacKeySpec(MacShortcut.importKey, modifiers: MacShortcut.importModifiers))]),
+                   row("home", L("Home"), ["⇧⌘H"]), row("settings", L("Settings"), ["⌘,"]), row("back", L("Back"), ["⌘["])]
+        }
+    }
+    /// Match the title before the key: arrow and tool keys have different owners on different pages.
+    static func location(title: String, specs: [MacKeySpec], catalogue: [(Group, [Row])]) -> (Group, Int)? {
+        // A title and its exact keys distinguish the sidebar tabs from the similarly titled modes.
+        for (group, rows) in catalogue {
+            if let i = rows.firstIndex(where: { $0.title == title && !$0.specs.isEmpty && $0.specs == specs }) { return (group, i) }
+        }
+        for (group, rows) in catalogue {
+            if let i = rows.firstIndex(where: { row in
+                let titleMatches = row.title == title || (row.id == "pick" && title == row.title + " (P / Z)")
+                return titleMatches && (row.specs.isEmpty ? specs.contains { row.keys.contains(keycap($0)) } : true)
+            }) { return (group, i) }
+        }
+        let selection = catalogue.first { $0.0 == .selection }?.1 ?? []
+        if (0...5).contains(where: { MacWords.rating($0) == title }) {
+            let id = title == MacWords.rating(0) ? "no-stars" : "stars"
+            return (.selection, selection.firstIndex { $0.id == id } ?? 0)
+        }
+        if [L("Previous"), L("Next"), L("Up"), L("Down"), L("Remove")].contains(title) {
+            let id = title == L("Remove") ? "remove" : (specs.contains { $0.flags.contains(.shift) } ? "extend" : "arrows")
+            return (.selection, selection.firstIndex { $0.id == id } ?? 0)
+        }
+        // Dialog keys belong to no tool merely because that tool also uses Esc or Return.
+        // Their own catalogue title can still match above (Select None, Put the Tool Down).
+        let pageKeys = !specs.isEmpty && specs.allSatisfy {
+            $0.flags.isEmpty && [UIKeyCommand.inputEscape, "\r", "\u{3}"].contains($0.input)
+        }
+        if !pageKeys {
+            for (group, rows) in catalogue {
+                if let i = rows.firstIndex(where: { !$0.specs.isEmpty && $0.specs == specs }) { return (group, i) }
+            }
+        }
+        return nil
+    }
+    static func keycap(_ spec: MacKeySpec) -> String {
+        var prefix = ""
+        if spec.flags.contains(.control) { prefix += "⌃" }
+        if spec.flags.contains(.alternate) { prefix += "⌥" }
+        if spec.flags.contains(.shift) { prefix += "⇧" }
+        if spec.flags.contains(.command) { prefix += "⌘" }
+        let key: String
+        switch spec.input {
+        case UIKeyCommand.inputLeftArrow: key = "←"
+        case UIKeyCommand.inputRightArrow: key = "→"
+        case UIKeyCommand.inputUpArrow: key = "↑"
+        case UIKeyCommand.inputDownArrow: key = "↓"
+        case UIKeyCommand.inputHome: key = "↖"
+        case UIKeyCommand.inputEnd: key = "↘"
+        case UIKeyCommand.inputEscape: key = "Esc"
+        case UIKeyCommand.inputDelete: key = "⌫"
+        case "\u{7f}": key = "⌦"
+        case "\r", "\u{3}": key = "↩"
+        case " ": key = L("Space bar")
+        default: key = spec.input.uppercased()
+        }
+        return prefix + key
     }
 }
 
@@ -379,17 +504,46 @@ final class MacShortcutRegistry {
         var seen: Set<MacKeySpec> = []
         let editing = typing
         builtTyping = editing
-        let items = order.reversed().compactMap { entries[$0] }.compactMap { entry -> UIKeyCommand? in
-            guard let key = entry.specs.first(where: { MacKeySpec.standard[$0] == nil }), seen.insert(key).inserted else { return nil }
-            // While a field is edited, a plain key is the field's: no item may take it first (issue #112).
-            if editing, key.flags.isEmpty, !entry.allowsDuringTextEditing { return nil }
+        let catalogue = MacShortcutCatalogue.Group.allCases.map { ($0, MacShortcutCatalogue.rows($0)) }
+        var grouped: [MacShortcutCatalogue.Group: [(Int, Int, UIKeyCommand)]] = [:]
+        // Disabled page registrations must not take the canonical key of a live command.
+        let registrations = order.reversed().enumerated().sorted { a, b in
+            let liveA = entries[a.element]?.enabled == true, liveB = entries[b.element]?.enabled == true
+            return liveA != liveB ? liveA : a.offset < b.offset
+        }
+        for (n, owner) in registrations {
+            guard let entry = entries[owner] else { continue }
+            let available = entry.specs.filter { !$0.input.isEmpty && MacKeySpec.standard[$0] == nil }
+            guard !available.isEmpty else { continue } // Edit owns standard selectors.
+            guard let key = available.first(where: { !seen.contains($0) }) else { continue }
+            seen.insert(key)
+            if editing, key.flags.isEmpty, !entry.allowsDuringTextEditing { continue }
             let c = command(key, title: entry.title)
             if !entry.enabled { c.attributes = .disabled }
-            return c
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            let place = MacShortcutCatalogue.location(title: entry.title, specs: entry.specs, catalogue: catalogue) ?? (.windows, Int.max)
+            grouped[place.0, default: []].append((place.1, n, c))
+        }
+        let groups = MacShortcutCatalogue.Group.allCases.compactMap { group -> UIMenu? in
+            let children = (grouped[group] ?? []).sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }.map { $0.2 }
+            guard !children.isEmpty else { return nil }
+            return UIMenu(title: group.title, identifier: UIMenu.Identifier("com.spektralab.shortcuts." + group.id), children: children)
+        }
+        FilmLabUpdateMenu.insert(into: builder)                          // FilmLab › 检查更新… (Sources/Mac/Update)
         builder.remove(menu: UIMenu.Identifier("com.spektralab.shortcuts"))
         builder.insertSibling(UIMenu(title: L("Keyboard Shortcuts"), identifier: UIMenu.Identifier("com.spektralab.shortcuts"),
-                                     children: items), afterMenu: builder.menu(for: .view) == nil ? .edit : .view)
+                                     children: groups), afterMenu: builder.menu(for: .view) == nil ? .edit : .view)
+        if let path = FilmLabCheckArgs.menuDump {
+            let root = builder.menu(for: .root).map { "root: " + $0.children.map(\.title).joined(separator: " | ") }
+                ?? "root: <unavailable>"
+            let dump = root + "\n" + groups.map { menu in
+                menu.title + "\n" + menu.children.compactMap { element -> String? in
+                    guard let c = element as? UIKeyCommand else { return nil }
+                    return "  \(c.title) | key=\(c.input ?? "") modifiers=\(c.modifierFlags.rawValue) disabled=\(c.attributes.contains(.disabled))"
+                }.joined(separator: "\n")
+            }.joined(separator: "\n")
+            do { try dump.write(toFile: path, atomically: true, encoding: .utf8) }
+            catch { Log.warn(.library, "shortcuts menu dump failed", ["error": error.localizedDescription]) }
+        }
     }
 }
 

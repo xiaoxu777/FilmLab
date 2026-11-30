@@ -69,6 +69,7 @@ final class ExportService {
     }
 
     struct Batch: Equatable, Sendable {
+        let id = UUID()
         var recipe: ExportRecipe
         var items: [Item]
         var index = 0
@@ -115,7 +116,38 @@ final class ExportService {
     @ObservationIgnored var cropIsFrame: () -> Bool = { false }
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "export")
 
-    private(set) var batch: Batch?
+    // A Mac placement can be awaiting a copy after rendering has finished. Keep its batch and
+    // files alive across clear()/start(); only that consumer releases its lease.
+    @ObservationIgnored private var retainedBatches: [UUID: Batch] = [:]
+    @ObservationIgnored private let sweepOwner = UUID()
+    private(set) var batch: Batch? {
+        didSet {
+            if let batch, retainedBatches[batch.id] != nil { retainedBatches[batch.id] = batch }
+            if batch?.folder != oldValue?.folder { protectTempFiles() }
+        }
+    }
+
+    func retainBatch(_ id: UUID) {
+        if let batch, batch.id == id { retainedBatches[id] = batch }
+        protectTempFiles()
+    }
+    func retainedBatch(_ id: UUID) -> Batch? {
+        if let batch, batch.id == id { return batch }
+        return retainedBatches[id]
+    }
+    func releaseBatch(_ id: UUID) {
+        let released = retainedBatches.removeValue(forKey: id)
+        protectTempFiles()
+        guard let released, batch?.id != id, let folder = released.folder else { return }
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+    }
+    /// The process registry includes every service's current batch (even a finished Share batch)
+    /// and retained placement snapshots. A second window must not sweep either out from under us.
+    private func protectTempFiles() {
+        let folders = retainedBatches.values.compactMap(\.folder) + [batch?.folder].compactMap { $0 }
+        ExportTempSweep.shared.protect(folders, owner: sweepOwner)
+    }
+
     /// Whether an export here ends in a file: where the engine makes pictures.
     var wroteFiles: Bool { scheduler.engine.makesPictures }
 
@@ -124,10 +156,13 @@ final class ExportService {
         self.library = library
         self.scheduler = scheduler
         self.darkroom = darkroom
-        // Whatever an earlier launch left: a batch's files are its own, for as long as its sheet is.
-        let folder = Self.folder
-        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+        // The shared root can contain another window's batch. Only old, unowned UUID directories
+        // are crash leftovers; registration and the sweep's final check share a process-wide lock.
+        let root = Self.folder
+        Task.detached(priority: .utility) { ExportTempSweep.shared.sweep(root, kind: .batches) }
     }
+
+    deinit { ExportTempSweep.shared.protect([], owner: sweepOwner) }
 
     var batchIdentity: UUID { generation }
     var isExporting: Bool { batch.map { !$0.finished } ?? false }
@@ -270,7 +305,7 @@ final class ExportService {
     }
 
     private func discardFiles() {
-        guard let folder = batch?.folder else { return }
+        guard let batch, retainedBatches[batch.id] == nil, let folder = batch.folder else { return }
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
     }
 
@@ -281,6 +316,9 @@ final class ExportService {
         let made: Prepared
         let began: Date
         let fetched: Double?
+        // Begin waiting in the SAME actor turn as submit. RenderQueue keeps only 100 outcomes;
+        // waiting until an earlier encoder drains can otherwise turn a finished job into cancelled.
+        var outcome: Task<JobOutcome, Never>?
     }
 
     private func allowsPipeline(_ frame: LibraryFrame) -> Bool {
@@ -320,10 +358,15 @@ final class ExportService {
                 guard !Task.isCancelled, generation == token else {
                     if let candidate { darkroom?.forget(candidate.job.id) }; return
                 }
-                guard let candidate else { continue }
+                guard var candidate else { continue }
                 jobs[candidate.job.id] = candidate.frame.id
                 if !flights.isEmpty, !fits(candidate, beside: flights) { deferred = candidate; break }
-                scheduler.submit(candidate.job)
+                let job = candidate.job
+                candidate.outcome = Task { [weak self, scheduler] in
+                    guard let self, !Task.isCancelled, self.generation == token else { return .cancelled }
+                    scheduler.submit(job)
+                    return await scheduler.outcome(of: job.id)
+                }
                 flights.append(candidate)
             }
             guard !flights.isEmpty else { continue }
@@ -331,11 +374,23 @@ final class ExportService {
             batch?.index = first.index
             await complete(first, recipe: recipe, folder: folder, token: token)
         }
+        guard !Task.isCancelled, generation == token else { return }
+        // A preparation path must either submit a flight or give the row a terminal reason.
+        // Do not leave an unsubmitted row waiting forever if its source disappeared mid-batch.
+        for i in 0..<count {
+            switch batch?.items[i].state {
+            case .waiting, .running: set(i, .notSaved("The file was not written"))
+            default: break
+            }
+        }
         darkroom?.originals?.copies.trim()
     }
 
     private func prepare(_ i: Int, recipe: ExportRecipe, folder: URL?) async -> Flight? {
-        guard !Task.isCancelled, let item = batch?.items[i], var frame = library.frame(item.id) else { return nil }
+        guard !Task.isCancelled, let item = batch?.items[i] else { return nil }
+        guard var frame = library.frame(item.id) else {
+            set(i, .notSaved("Nothing to develop it from")); return nil
+        }
         let began = Date()
         var fetched: Double?
         // An original that stays in Photos is brought here before its export is planned from it.
@@ -402,7 +457,8 @@ final class ExportService {
             }
             // Every export bakes Edit's Light, Curve and Colour (design/v5 §3.5): the frame's layer as it stands.
             var order = ExportOrder(format: recipe.format, colour: recipe.colour, quality: recipe.quality,
-                                    url: folder.appendingPathComponent(item.fileName), metadataFrom: source,
+                                    url: folder.appendingPathComponent(String(i + 1), isDirectory: true)
+                                        .appendingPathComponent(item.fileName), metadataFrom: source,
                                     adjustments: frame.edit.editPassActs ? frame.edit.adjustments : nil,
                                     layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
                                     printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,
@@ -422,6 +478,9 @@ final class ExportService {
     private func complete(_ flight: Flight, recipe: ExportRecipe, folder: URL?, token: UUID) async {
         let i = flight.index, job = flight.job, frame = flight.frame, made = flight.made
         let began = flight.began, fetched = flight.fetched
+        guard let receipt = flight.outcome else {
+            set(i, .notSaved("The file was not written")); return
+        }
         let watcher = Task { [weak self] in
             while !Task.isCancelled {
                 guard self?.generation == token else { return }
@@ -435,7 +494,7 @@ final class ExportService {
                 try? await Task.sleep(for: .milliseconds(60))
             }
         }
-        let outcome = await scheduler.outcome(of: job.id)
+        let outcome = await receipt.value
         let file = await darkroom?.awaitExport(job.id)
         let detail = darkroom?.exportFailureDetail(job.id)
         watcher.cancel(); jobs[job.id] = nil; darkroom?.forget(job.id)
@@ -471,14 +530,17 @@ final class ExportService {
             }
         case .cancelled:
             if let written = file, case .written(let w) = written { try? FileManager.default.removeItem(at: w.url) }
-            set(i, .stopped)
-            noted("stopped")
+            // Explicit Stop changes generation and returns above. A cancellation that reaches
+            // here was not Stop: expose the lost job as a failure, never a successful short batch.
+            let why = detail ?? "Export job cancelled without Stop"
+            set(i, .failed(why))
+            noted("failed", why)
             return
         case .failed(let message):
             // The engine's words may name a profile: they go to the log, not to the page.
             log.error("the export of \(item.fileName, privacy: .public) failed: \(message, privacy: .public)")
             probeFailure(i, detail ?? message)
-            set(i, .failed(""))
+            set(i, .failed(detail ?? message))
             noted("failed", message)
         }
     }
@@ -497,5 +559,73 @@ final class ExportService {
         guard let probe = MacPerfProbe.shared, let items = batch?.items, items.indices.contains(i) else { return }
         let item = items[i]
         probe.exportFailed(i, file: library.frame(item.id)?.fileName ?? item.fileName, message: message)
+    }
+}
+
+/// Sweeping runs only on the utility tasks that call sweep(). The lock makes the final
+/// age/type/ownership check and removal indivisible with a service or copy claiming a path.
+/// It is process-wide: a per-service list would miss a second window's active export.
+final class ExportTempSweep: @unchecked Sendable {
+    static let shared = ExportTempSweep()
+    enum Kind: Equatable { case batches, parts }
+    private let lock = NSLock()
+    private var protectedPaths: [UUID: Set<String>] = [:]
+    private static let timeLog = CommandLine.arguments.contains("--filmlab-export-time-log")
+
+    private func path(_ url: URL) -> String { url.standardizedFileURL.resolvingSymlinksInPath().path }
+
+    func protect(_ urls: [URL], owner: UUID) {
+        let paths = Set(urls.map(path))
+        lock.lock(); defer { lock.unlock() }
+        if paths.isEmpty { protectedPaths[owner] = nil } else { protectedPaths[owner] = paths }
+    }
+
+    /// UUID().uuidString is uppercase, canonical 8-4-4-4-12. Do not widen this to a prefix match.
+    private func matches(_ name: String, kind: Kind) -> Bool {
+        let uuid: String
+        switch kind {
+        case .batches: uuid = name
+        case .parts:
+            guard name.hasPrefix("."), name.hasSuffix(".spkpart") else { return false }
+            uuid = String(name.dropFirst().dropLast(".spkpart".count))
+        }
+        return UUID(uuidString: uuid)?.uuidString == uuid
+    }
+
+    func sweep(_ folder: URL, kind: Kind, now: Date = Date()) {
+        let fm = FileManager.default
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        trace("root", folder)
+        // Never follow a root symlink, traverse recursively in search of candidates, or infer age
+        // from a name. Unknown attributes are kept. Children include hidden entries for .spkpart.
+        guard let root = try? fm.attributesOfItem(atPath: folder.path), root[.type] as? FileAttributeType == .typeDirectory,
+              let children = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        let cutoff = now.addingTimeInterval(-3_600)
+        for child in children {
+            let candidate = path(child)
+            var removed = false
+            lock.lock()
+            if matches(child.lastPathComponent, kind: kind),
+               !protectedPaths.values.contains(where: { $0.contains(candidate) }),
+               let attributes = try? fm.attributesOfItem(atPath: child.path),
+               let modified = attributes[.modificationDate] as? Date, modified < cutoff,
+               attributes[.type] as? FileAttributeType == (kind == .batches ? .typeDirectory : .typeRegular) {
+                // attributesOfItem reports symlinks as .typeSymbolicLink, so matching names cannot
+                // turn a symlink to a live directory or a person's file into a removal candidate.
+                do { try fm.removeItem(at: child); removed = true } catch { /* kept, including a failed removal */ }
+            }
+            lock.unlock()
+            if removed { Log.note(.export, "export sweep removed", ["path": child.path]) }
+            trace(removed ? "removed" : "kept", child)
+        }
+    }
+
+    private func trace(_ action: String, _ url: URL) {
+        guard Self.timeLog else { return }
+        // Preserve the timing log's one-record-per-line rule for unusual paths.
+        let shown = url.path.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r")
+        FileHandle.standardError.write(Data("EXPORT-TIME 0.000 sweep \(action)=\(shown)\n".utf8))
     }
 }

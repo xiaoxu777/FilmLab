@@ -89,6 +89,17 @@ struct MacLibraryGrid: View, Equatable {
             }
         }
         .onChange(of: searching) { _, on in browser.typing = on }
+        .background {
+            // A full-grid browser is in front of the develop page's layer keys.
+            if browser.fullGrid, !FilmLabHome.shared.shown {
+                HiddenKeyEquivalent(title: L("Remove"), key: .delete,
+                                    enabled: !browser.typing && !browser.modal && router.cover == nil && router.sheets.isEmpty
+                                        && MacShellPath.split(router.path).stacked.isEmpty && !MacLibraryActions.shared.confirmingRemoval) {
+                    let chosen = rows.filter { browser.selection.contains($0.id) }
+                    MacLibraryActions.shared.removeFromSpektraLab(chosen, frames: Set(chosen.compactMap { $0.develop?.frameID }), store: store)
+                }
+            }
+        }
     }
 
     /// The floating panel's header (`MacBrowserHeader.slim`): the count and what is chosen, the
@@ -340,6 +351,7 @@ struct MacLibraryGrid: View, Equatable {
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { rect in
                     if bar == .slim, previewToggle { FilmLabPhotosArea.shared.set(rect) }
                 }
+                .onDisappear { if bar == .slim, previewToggle { FilmLabPhotosArea.shared.set(nil) } }
                 .onChange(of: browser.scrollTarget) { _, id in
                     guard let id else { return }
                     if let i = rows.firstIndex(where: { $0.id == id }) { proxy.scrollTo(MacRowLayout.RowID(i / layout.columns)) }
@@ -461,10 +473,6 @@ struct MacLibraryGrid: View, Equatable {
             Divider()
             pasteItem(chosen)
         }
-        // 新建变体 · 克隆变体, then 删除变体 where the image has more than one (PRD-G §3): on a cell among several chosen,
-        // one new variant per chosen image. A pair's or a double's are greyed with the reason (§7.5), not left out.
-        Divider()
-        MacVariantItems(chosen: chosen, availability: context.variants)
         // 从 SpektraLab 中移除 for every picture, edited or not: it goes into its source's 回收站 (an edited
         // one's frame asked about first, `MacLibraryActions.removeFromSpektraLab`). In 回收站, and only
         // there, 放回 and 移到废纸篓 instead. Offered where the page has the library's dialogs.
@@ -562,37 +570,26 @@ struct MacBadgeLine: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        // The variant's number where the image has more than one (PRD-G §3: "2 / 3", from `variantNumber` and
-        // `variantCount`, never the helper's `position`). A line too narrow for it all (the smallest cell, five stars, a
-        // label) takes the next of these that fits — "2/3", then the rating as "★5" — and nothing overlaps or is cut
-        // with "…" (`MacBadgeRow`; measured at 9 pt: "2 / 3" 20 pt, "2/3" 15, "★★★★★" 47, the smallest cell 64).
+        // Let the rating shrink as a whole when the cell is narrow.
         ViewThatFits(in: .horizontal) {
-            row(spaced: true, compactStars: false)
-            row(spaced: false, compactStars: false)
-            row(spaced: false, compactStars: true)
+            row(compactStars: false)
+            row(compactStars: true)
         }
         .frame(maxWidth: .infinity)
         .clipped()
         .accessibilityHidden(true)
     }
 
-    private func row(spaced: Bool, compactStars: Bool) -> some View {
+    private func row(compactStars: Bool) -> some View {
         let stale = image.develop.flatMap { library.presentationFrame($0.frameID) }
             .map { MacPreviewStaleness.outOfDate($0, model: model) } ?? false
-        let variant = image.variantCount > 1 ? (spaced ? "\(image.variantNumber) / \(image.variantCount)" : "\(image.variantNumber)/\(image.variantCount)") : ""
         let stars = compactStars ? (image.rating > 0 ? "★\(image.rating)" : "") : "five separate stars"
-        let keys = ["left|\(stale)|\(variant)", "stars|\(stars)", "right|\(image.colorLabel?.rawValue ?? 0)|\(image.isOffline)"]
+        let keys = ["left|\(stale)", "stars|\(stars)", "right|\(image.colorLabel?.rawValue ?? 0)|\(image.isOffline)"]
             .map { MacBadgeIntrinsicKey(text: $0, fontSize: 9 / MacMetric.scale, displayScale: displayScale) }
         return MacBadgeRow(gap: MacMetric.pt(4), intrinsicKeys: keys) {
             HStack(spacing: MacMetric.pt(4)) {
                 if stale {
                     Image(systemName: "arrow.triangle.2.circlepath").font(MacMetric.font(9)).foregroundStyle(Theme.secondaryText)
-                }
-                if image.variantCount > 1 {
-                    Text(spaced ? "\(image.variantNumber) / \(image.variantCount)" : "\(image.variantNumber)/\(image.variantCount)")
-                        .font(MacMetric.font(9)).monospacedDigit().foregroundStyle(Theme.secondaryText)
-                        .fixedSize()
-                        .accessibilityIdentifier("mac.library.cell.variant")
                 }
             }
             .fixedSize()
@@ -1358,7 +1355,6 @@ private struct MacLibraryMenuContents<Content: View>: View {
         var frames: [UUID], existing: Set<UUID>
         var canDevelop: Bool, favourite: Bool
         var removeRefusal: String?
-        var variants: MacVariantItems.Availability
     }
     private struct Key: Equatable {
         var rows: Int, selection: Int, structure: Int
@@ -1408,8 +1404,7 @@ private struct MacLibraryMenuContents<Content: View>: View {
         let existing = Set(frames.filter { library.containsFrame($0) })
         let ready = Context(chosen: chosen, picked: many ? picked : [image], frames: frames, existing: existing,
                             canDevelop: canDevelop, favourite: favourite,
-                            removeRefusal: MacLibraryActions.removeRefusal(chosen, frames: existing, store: store),
-                            variants: MacVariantItems.Availability.read(chosen, model: model))
+                            removeRefusal: MacLibraryActions.removeRefusal(chosen, frames: existing, store: store))
         entries[id] = ready
         return ready
     }

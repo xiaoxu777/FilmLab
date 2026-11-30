@@ -71,11 +71,11 @@ struct DecodeSection: View {
     /// The white balance's first ruler's label, from the top of its band.
     static let firstBaseline: CGFloat = 22
 
-    static func height(_ tool: DecodeTool) -> CGFloat {
+    static func height(_ tool: DecodeTool, reach: PanelNotes.SceneReach = .raw) -> CGFloat {
         header + chips + {
             switch tool {
             case .exposure: exposureHeight
-            case .whiteBalance: ScenePanel.embeddedHeight
+            case .whiteBalance: ScenePanel.embeddedHeight(reach)
             case .curve: curveHeight
             }
         }()

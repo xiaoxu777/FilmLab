@@ -102,7 +102,7 @@ struct FilmLabFlagMark: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(flag?.title ?? FilmLabFlag.pick.title + " (P / Z)")
+        .help(flag.map { $0.title + ($0 == .pick ? " (P / Z)" : " (X)") } ?? FilmLabFlag.pick.title + " (P / Z)")
         .accessibilityLabel(flag?.title ?? L("Flag"))
     }
 }
@@ -113,10 +113,10 @@ struct FilmLabFlagItems: View {
 
     var body: some View {
         Menu(L("Flag")) {
-            Button(FilmLabFlag.pick.title) { FilmLabFlags.shared.set(.pick, for: images) }
-            Button(FilmLabFlag.reject.title) { FilmLabFlags.shared.set(.reject, for: images) }
+            Button(FilmLabFlag.pick.title + "  P / Z") { FilmLabFlags.shared.set(.pick, for: images) }
+            Button(FilmLabFlag.reject.title + "  X") { FilmLabFlags.shared.set(.reject, for: images) }
             Divider()
-            Button(L("Remove Flag")) { FilmLabFlags.shared.set(nil, for: images) }
+            Button(L("Remove Flag") + "  U") { FilmLabFlags.shared.set(nil, for: images) }
         }
     }
 }

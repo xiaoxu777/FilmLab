@@ -223,7 +223,8 @@ struct FilmLabExportFooter: View {
 
     private var ui: FilmLabExportUI { .shared }
     private var run: MacExportRun { .shared }
-    private var busy: Bool { run.isRunning || exporter.isExporting || (FilmLabExportShow.shared.hasRun && !FilmLabExportShow.shared.ready) }
+    // The animation never holds the next export: a new batch replaces a show still in its end hold (`start` resets it).
+    private var busy: Bool { run.isRunning || exporter.isExporting }
 
     var body: some View {
         @Bindable var ui = ui

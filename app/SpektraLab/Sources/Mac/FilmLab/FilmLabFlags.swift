@@ -66,7 +66,7 @@ final class FilmLabFlags {
         guard !table.isEmpty else { return nil }
         if let f = table[key(image)] { return f }
         // An image that gained a second variant: its first cell's id took a variant, its flag was written without one.
-        if image.id.variant != nil, image.isPrimaryVariant { return table[image.id.image] }
+        if image.isPrimaryVariant { return table[image.id.image] }
         return nil
     }
 
@@ -86,9 +86,9 @@ final class FilmLabFlags {
             let source = image.id.source
             var t = table(source)
             let k = key(image)
-            let old = t[k] ?? (image.id.variant != nil && image.isPrimaryVariant ? t[image.id.image] : nil)
+            let old = t[k] ?? (image.isPrimaryVariant ? t[image.id.image] : nil)
             guard old != flag else { continue }
-            if image.id.variant != nil, image.isPrimaryVariant { t[image.id.image] = nil }
+            if image.variant != nil, image.isPrimaryVariant { t[image.id.image] = nil }
             t[k] = flag
             tables[source] = t
             touched.insert(source)
@@ -106,7 +106,38 @@ final class FilmLabFlags {
     // MARK: the files
 
     private func key(_ image: MacImage) -> String {
-        image.id.variant.map { image.id.image + "#" + $0 } ?? image.id.image
+        // The last cell loses the variant in its UI id; the helper's UUID remains its flag's identity.
+        image.variant.map { image.id.image + "#" + $0 } ?? image.id.image
+    }
+
+    /// Before deleting a version, bind a legacy image-wide flag to its old primary, never the next one.
+    /// Write first and propagate errors: deleting the helper row must not outrun this migration on disk.
+    func preserveVersionKeys(source: MacSource.ID, image: String, primary: String?) throws {
+        guard let primary else { return }
+        var next = table(source)
+        guard let legacy = next[image] else { return }
+        let key = image + "#" + primary
+        if next[key] == nil { next[key] = legacy }
+        next[image] = nil
+        guard let file = file(source) else { throw CocoaError(.fileNoSuchFile) }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(File(flags: next))
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
+        tables[source] = next
+        revision += 1
+    }
+
+    /// The isolated launch check also exercises an older project's path-only primary flag.
+    func legacyPrimaryForVersionTest(_ image: MacImage) {
+        guard Bundle.main.bundleIdentifier?.contains(".check.") == true,
+              FilmLabCheckArgs.versionTestFolder != nil, image.isPrimaryVariant else { return }
+        var next = table(image.id.source)
+        next[image.id.image] = flag(image)
+        next[key(image)] = nil
+        tables[image.id.source] = next
+        save(image.id.source)
+        revision += 1
     }
 
     private func table(_ source: MacSource.ID) -> [String: FilmLabFlag] {

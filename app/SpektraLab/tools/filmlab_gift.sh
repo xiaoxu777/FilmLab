@@ -128,7 +128,20 @@ for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/pytho
   fi
 done
 [[ -n "$PYTHON" ]] || fail '需要 Python 3.10 或更新版本，请先安装 Homebrew Python。'
-[[ $# == 1 ]] || fail '请输入一个朋友的名字。'
+# Usage: filmlab_gift.sh NAME [--out-dir DIR]. No option keeps the original build/dist behaviour.
+OUT_DIR=''
+if [[ $# == 3 && "$2" == --out-dir ]]; then
+  [[ -n "$3" ]] || fail '请选择保存安装盘的文件夹。'
+  OUT_DIR=${3:a}
+  set -- "$1"
+fi
+[[ $# == 1 ]] || fail '用法：filmlab_gift.sh 名字 [--out-dir 文件夹]'
+if [[ -n "$OUT_DIR" ]]; then
+  [[ -d "$OUT_DIR" && -w "$OUT_DIR" && -x "$OUT_DIR" ]] || fail '保存文件夹不存在或无法写入，请重新选择。'
+  # Probe an actual write too: permissions/ACLs and a full disk can disagree with -w.
+  probe=$(mktemp "$OUT_DIR/.filmlab-gift-check.XXXXXX") || fail '无法写入保存文件夹，请重新选择。'
+  rm -f "$probe" || fail '无法清理保存文件夹中的临时文件，请重新选择。'
+fi
 NAME=$("$PYTHON" - "$1" <<'PY'
 import sys, unicodedata
 raw = sys.argv[1]
@@ -208,6 +221,36 @@ run zsh tools/filmlab_dmg.sh "$work/FilmLab.app" "$work/installer.dmg" \
   || fail '安装盘制作失败，请查看日志。'
 # Verify before publishing: even a failed verification never replaces a previous good gift.
 run hdiutil verify "$work/installer.dmg" || fail '安装盘校验失败，请查看日志。'
-final="$HERE/build/dist/FilmLab-$VERSION-$NAME.dmg"
-mv -f "$work/installer.dmg" "$final" || fail '安装盘保存失败，请查看日志。'
+if [[ -n "$OUT_DIR" ]]; then
+  # Exclusive creation also protects a file arriving after the name check, across volumes.
+  run "$PYTHON" - "$work/installer.dmg" "$OUT_DIR" "FilmLab-$VERSION-$NAME" > "$work/output-path" <<'PY'
+import pathlib, shutil, signal, sys
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
+signal.signal(signal.SIGTERM, stop)
+source, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+stem = sys.argv[3]
+number = 1
+while True:
+    target = folder / (stem + (f' {number}' if number > 1 else '') + '.dmg')
+    try:
+        output = target.open('xb')
+    except FileExistsError:
+        number += 1
+        continue
+    try:
+        with output, source.open('rb') as data:
+            shutil.copyfileobj(data, output)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    print(target)
+    break
+PY
+  [[ $? == 0 ]] || fail '安装盘保存失败，请查看日志。'
+  final=$(cat "$work/output-path")
+else
+  final="$HERE/build/dist/FilmLab-$VERSION-$NAME.dmg"
+  mv -f "$work/installer.dmg" "$final" || fail '安装盘保存失败，请查看日志。'
+fi
 exit 0

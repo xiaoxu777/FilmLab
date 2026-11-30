@@ -120,9 +120,9 @@ final class FilmLabImport {
 
     func stop() { task?.cancel() }
 
-    private func open(_ url: URL, store: any MacLibraryData, router: AppRouter, done: () -> Void) async {
+    private func open(_ url: URL, name: String? = nil, store: any MacLibraryData, router: AppRouter, done: () -> Void) async {
         do {
-            _ = try await store.open(url)
+            _ = try await store.open(url, name: name)
             if MacShellPath.develop(router.path) != nil { router.toLibrary() }
             done()
             FilmLabHome.shared.hideHome()
@@ -204,12 +204,12 @@ final class FilmLabImport {
         guard run?.finished != false, !items.isEmpty else { return }
         let folders = items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
         if mode == .inPlace, !copies, items.count == 1, let only = folders.first {
-            Task { await open(only, store: store, router: router, done: {}) }
+            Task { await open(only, name: name, store: store, router: router, done: {}) }
             return
         }
         let target = Self.freeFolder(folder.appendingPathComponent(Self.folderName(name), isDirectory: true))
         copyItems(items, into: target, name: name) { [weak self] in
-            await self?.open(target, store: store, router: router, done: {})
+            await self?.open(target, name: name, store: store, router: router, done: {})
         }
     }
 

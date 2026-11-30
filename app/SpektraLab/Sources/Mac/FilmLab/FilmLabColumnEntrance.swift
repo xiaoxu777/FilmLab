@@ -1,5 +1,5 @@
-// 图库 → 冲洗 only. SwiftUI reports bounds; ONE external UIView draws opaque section veils. Their CA animations
-// survive a blocked main thread. No snapshots, platform views in the stock drawing, or explicit transaction flush.
+// 图库 → an editing workspace. One plain plate guards incomplete geometry; the actual cards rise,
+// rather than revealing stationary content through fading covers. Drawing transforms never alter the photo gate.
 import SwiftUI
 import UIKit
 
@@ -12,19 +12,21 @@ enum FilmLabColumnEntrance {
     }()
     static var pending: Ticket?
     static var ownsPageVeil = false
-    @MainActor final class Ticket {
+    @MainActor @Observable final class Ticket {
         let press = FilmLabModeProbe.columnPress ?? CACurrentMediaTime()
         let frame: LibraryFrame.ID?
         var appeared: CFTimeInterval?
-        var finished = false
-        weak var view: FilmLabColumnVeils?
+        @ObservationIgnored var finished = false
+        var ready = false
+        var mode: WorkspaceMode = .develop
+        @ObservationIgnored weak var view: FilmLabColumnVeils?
         init(frame: LibraryFrame.ID?) { self.frame = frame }
         func log(_ text: String) { FilmLabColumnProbe.entrance(text, press: press) }
     }
     /// Before flight preparation (also before its cache-miss exit); launch/develop and photo switches never arm it.
     static func arm(frame: LibraryFrame.ID?, inLibrary: Bool) {
         pending = nil; ownsPageVeil = false
-        guard !off, inLibrary else { return }
+        guard !off, !FilmLabModeMotion.still, inLibrary else { return }
         pending = Ticket(frame: frame)
     }
     @MainActor final class Visit {
@@ -36,10 +38,10 @@ enum FilmLabColumnEntrance {
                 checked = true; self.frame = frame
                 if let asked = pending, asked.frame == nil || asked.frame == frame {
                     pending = nil
-                    if mode == .develop { ticket = asked; ownsPageVeil = true }
+                    if mode != .library { asked.mode = mode; ticket = asked; ownsPageVeil = true }
                 }
             }
-            return self.frame == frame && mode == .develop && ticket?.finished == false ? ticket : nil
+            return self.frame == frame && mode == ticket?.mode && ticket?.finished == false ? ticket : nil
         }
     }
     enum Section: Int, CaseIterable { case histogram, layers, film, paper, decode, grain, viewport, fallback }
@@ -55,7 +57,10 @@ extension View {
     func filmLabColumnSection(_ section: FilmLabColumnEntrance.Section) -> some View {
         // A viewport contains the film/paper/decode anchors. A fresh anchorPreference value here replaced that
         // entire subtree's dictionary with just .viewport; transform the accumulated value instead.
-        transformAnchorPreference(key: FilmLabColumnEntrance.Bounds.self, value: .bounds) { value, anchor in
+        modifier(FilmLabColumnSectionCard(section: section))
+        .environment(\.filmLabColumnRiseIndex, section == .viewport ? FilmLabColumnEntrance.Section.film.rawValue
+                     : section == .fallback ? nil : section.rawValue)
+        .transformAnchorPreference(key: FilmLabColumnEntrance.Bounds.self, value: .bounds) { value, anchor in
             value[section, default: []].append(anchor)
         }
     }
@@ -71,12 +76,16 @@ private struct FilmLabColumnEntranceHost: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var done = false
     func body(content: Content) -> some View {
-        content.overlayPreferenceValue(FilmLabColumnEntrance.Bounds.self) { anchors in
+        content
+        .environment(\.filmLabColumnEntranceTicket, ticket)
+        .overlayPreferenceValue(FilmLabColumnEntrance.Bounds.self) { anchors in
             if let ticket, !done {
                 GeometryReader { room in
                     let frames = anchors.mapValues { $0.map { room[$0] }.reduce(CGRect.null) { $0.union($1) } }
-                    let required = Set<FilmLabColumnEntrance.Section>([.histogram])
-                        .union(stock ? [.film, .paper, .decode, .viewport] : []).union(layers ? [.layers] : []).union(grain ? [.grain] : [])
+                    let required: Set<FilmLabColumnEntrance.Section> = ticket.mode == .develop || ticket.mode == .edit
+                        ? Set([.histogram]).union(stock ? [.film, .paper, .decode, .viewport] : [])
+                            .union(layers ? [.layers] : []).union(grain ? [.grain] : [])
+                        : [.fallback]
                     FilmLabColumnVeilPlate(ticket: ticket, frames: frames, required: required,
                                            reduce: reduce || FilmLabModeMotion.calmCheck, done: { done = true })
                         .frame(width: room.size.width, height: room.size.height)
@@ -113,12 +122,12 @@ final class FilmLabColumnVeils: UIView {
     var reduce = false
     private var installed = false
     private var initialSize = CGSize.zero
-    private var veils: [CALayer] = []
     private var link: CADisplayLink?
     private var ticked = false
     private var lifted = false
     private var attempts = 0
     private var fallback = false
+    private var overdue = false
     init(ticket: FilmLabColumnEntrance.Ticket, done: @escaping () -> Void) {
         self.ticket = ticket; self.done = done
         super.init(frame: .zero)
@@ -134,6 +143,11 @@ final class FilmLabColumnVeils: UIView {
             let l = CADisplayLink(target: self, selector: #selector(firstTick(_:)))
             l.add(to: .main, forMode: .common); link = l
             start()
+            // A section that never reports its geometry must not keep the column hidden: after this, rise anyway.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, !self.installed, !self.ticket.finished else { return }
+                self.overdue = true; self.start()
+            }
         }
     }
     override func layoutSubviews() {
@@ -152,59 +166,30 @@ final class FilmLabColumnVeils: UIView {
             ticket.log("start attempt=\(attempts) bounds=\(bounds) window=\(window != nil) appearedMedia=\(ticket.appeared ?? 0) installed=\(installed) ticked=\(ticked) finished=\(ticket.finished) required=\(names) have=\(have) missing=\(missing) invalid=\(invalid) frames=[\(geometry)]")
         }
         guard !ticket.finished, !installed, window != nil, valid(bounds),
-              ticket.appeared != nil || ticked, complete || ticked else { return }
+              ticket.appeared != nil || ticked || overdue, complete || overdue else { return }
         installed = true; initialSize = bounds.size
         fallback = !complete
-        // The first display callback is a hard deadline. Missing geometry gets a whole-column CA fade NOW,
-        // never another main-queue wait or an opaque plate cut away later.
-        let colour = UIColor(Theme.background).resolvedColor(with: traitCollection).cgColor
-        let sections = frames.filter { $0.key != .viewport }.map { part -> (key: FilmLabColumnEntrance.Section, value: CGRect) in
-            let stock = [.film, .paper, .decode].contains(part.key)
-            return (part.key, part.value.intersection(stock ? (frames[.viewport] ?? bounds).intersection(bounds) : bounds))
-        }.sorted { $0.key.rawValue < $1.key.rawValue }.filter {
-            !$0.value.isNull && !$0.value.isInfinite && !$0.value.intersection(bounds).isEmpty
-        }
-        let visible = fallback ? [(key: FilmLabColumnEntrance.Section.fallback, value: bounds)] : sections
-        if fallback { ticket.log("fallback whole-column deadline=first-display missing=\(missing) invalid=\(invalid)") }
-        // The veils start to lift when they first reach the screen (`lift`), not at the column's appearance
-        // (2026-11-27: timed from `onAppear` + 50 ms, the whole stagger had run while the main thread was still building
-        // the page, ~350 ms before the column was first on screen, and it simply popped in).
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        for part in visible {
-            let veil = CALayer(); veil.name = String(describing: part.key); veil.frame = part.value.intersection(bounds)
-            veil.backgroundColor = colour; veil.opacity = 1
-            layer.addSublayer(veil); veils.append(veil)
-        }
-        backgroundColor = .clear
-        CATransaction.commit() // Normal SwiftUI commit only; NEVER flush here.
+        // Keep the plain cover until the required sections have geometry. The first display callback may precede
+        // the stock anchors; it is a probe sample, not permission to reveal an incomplete layout.
+        ticket.log("geometry-ready fallback=\(fallback) missing=\(missing) invalid=\(invalid)")
         lift()
     }
 
-    /// The veils' fades, one after another, on the render server: they run through the main thread's second stall
-    /// after the page's first frame (~0.5 s, measured 2026-11-27). Each is a group with no begin time of its own, which
-    /// Core Animation stamps with the moment the transaction reaches the screen — the frame the column is first seen
-    /// in — and the fade inside it starts `index × delay` later. No clock of the main thread's decides when it starts.
     private func lift() {
         guard installed, !lifted, !ticket.finished else { return }
         lifted = true
-        let duration = (reduce ? 0.15 : 0.30) * FilmLabColumnEntrance.slow
-        let delay = (reduce ? 0 : 0.035) * FilmLabColumnEntrance.slow
-        let fallback = fallback
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        CATransaction.setCompletionBlock { [weak self] in self?.finish(fallback ? "completed-fallback" : "completed") }
-        for (index, veil) in veils.enumerated() {
-            veil.opacity = 0
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 1; fade.toValue = 0; fade.duration = duration
-            fade.beginTime = Double(index) * delay; fade.fillMode = .backwards
-            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            let group = CAAnimationGroup()
-            group.animations = [fade]; group.duration = Double(index) * delay + duration
-            veil.add(group, forKey: "entrance")
-            let box = window.map { convert(veil.frame, to: $0) } ?? veil.frame
-            ticket.log("veil index=\(index) section=\(veil.name ?? "?") window=\(box) startsAfterShownMS=\(Double(index) * delay * 1000) installedPressMS=\((CACurrentMediaTime() - ticket.press) * 1000)")
+        let scale = FilmLabColumnEntrance.slow * FilmLabModeMotion.slow
+        // Publish outside UIViewRepresentable's update/layout. Cards start from opacity 0, so this plain plate
+        // can disappear without a cover fade. The first visible movement is their own 14 pt rise.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.ticket.finished else { return }
+            self.ticket.ready = true
+            self.backgroundColor = .clear
+            self.ticket.log("rise ready media=\(CACurrentMediaTime()) scale=\(scale) reduce=\(self.reduce)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + (self.reduce ? 0.25 : 0.95) * scale) { [weak self] in
+                self?.finish("completed-rise")
+            }
         }
-        CATransaction.commit()
     }
     private func valid(_ rect: CGRect?) -> Bool {
         rect.map { !$0.isNull && !$0.isInfinite && $0.width > 0 && $0.height > 0 } ?? false
@@ -212,23 +197,103 @@ final class FilmLabColumnVeils: UIView {
     @objc private func firstTick(_ display: CADisplayLink) {
         ticked = true; link?.invalidate(); link = nil
         ticket.log("first-display media=\(CACurrentMediaTime()) displayTimestamp=\(display.timestamp) appearedMedia=\(ticket.appeared ?? 0)")
-        // Where each veil's fade stood at this first callback (1 = not started): shows whether it started with the frame.
-        if FilmLabColumnProbe.enabled {
-            ticket.log("first-display veils " + veils.map { "\($0.name ?? "?")=\(String(format: "%.2f", $0.presentation()?.opacity ?? -1))" }.joined(separator: " "))
-        }
-        if !installed { start(); CATransaction.flush() }
+        if !installed { start() }
     }
     func finish(_ reason: String) {
         guard !ticket.finished else { return }
         ticket.finished = true; link?.invalidate(); link = nil
-        ticket.log("veils removed count=\(veils.count) reason=\(reason) media=\(CACurrentMediaTime())")
-        for (index, veil) in veils.enumerated() {
-            veil.removeAllAnimations(); veil.removeFromSuperlayer()
-            ticket.log("veil removed index=\(index) section=\(veil.name ?? "?") reason=\(reason) media=\(CACurrentMediaTime())")
-        }
-        veils.removeAll(); isHidden = true
+        // Cards wait for `ready` at opacity 0: every way out (a resize, an unmount) lets them come.
+        if !ticket.ready { DispatchQueue.main.async { [ticket] in ticket.ready = true } }
+        ticket.log("rise finished reason=\(reason) media=\(CACurrentMediaTime())")
+        isHidden = true
         let completion = done; done = nil
         // Dismantling already removes the hierarchy; don't write SwiftUI state from dismantleUIView.
         if reason != "unmounted" { DispatchQueue.main.async { completion?() } }
+    }
+}
+
+private struct FilmLabColumnRiseIndexKey: EnvironmentKey {
+    static let defaultValue: Int? = nil
+}
+private struct FilmLabColumnRisingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+private struct FilmLabColumnEntranceKey: EnvironmentKey {
+    static var defaultValue: FilmLabColumnEntrance.Ticket? { nil }
+}
+extension EnvironmentValues {
+    var filmLabColumnRising: Bool {
+        get { self[FilmLabColumnRisingKey.self] }
+        set { self[FilmLabColumnRisingKey.self] = newValue }
+    }
+    var filmLabColumnRiseIndex: Int? {
+        get { self[FilmLabColumnRiseIndexKey.self] }
+        set { self[FilmLabColumnRiseIndexKey.self] = newValue }
+    }
+    var filmLabColumnEntranceTicket: FilmLabColumnEntrance.Ticket? {
+        get { self[FilmLabColumnEntranceKey.self] }
+        set { self[FilmLabColumnEntranceKey.self] = newValue }
+    }
+}
+
+/// Histogram/layers carry their switch card at the conditional call site. Stock's cached drawing switches as one
+/// outer layer; the library rise carries its viewport (including film/paper/decode) as one, with grain separate.
+private struct FilmLabColumnSectionCard: ViewModifier {
+    let section: FilmLabColumnEntrance.Section
+    func body(content: Content) -> some View {
+        let active = section == .film || section == .paper || section == .decode || section == .grain || section == .viewport
+        content.modifier(FilmLabColumnRise(active: active))
+    }
+}
+
+struct FilmLabColumnRise: ViewModifier {
+    var active = true
+    @Environment(\.filmLabColumnEntranceTicket) private var ticket
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.filmLabColumnRiseIndex) private var index
+    @Environment(\.filmLabColumnRising) private var rising
+    @State private var gone: CGFloat = 1
+    @State private var y: CGFloat = 0
+    func body(content: Content) -> some View {
+        let calm = FilmLabSpring.reduced(reduce)
+        let ownsRise = active && !rising
+        let amount: CGFloat = ownsRise && ticket != nil && !FilmLabModeMotion.still ? gone : 0
+        let scale = FilmLabColumnEntrance.slow * FilmLabModeMotion.slow
+        let row = index.map(Double.init) ?? min(max(Double(y / 80), 0), 5)
+        let delay = calm ? 0 : row * 0.045 * scale
+        let animation: Animation? = FilmLabModeMotion.still ? nil : calm
+            ? .easeOut(duration: 0.15 * scale)
+            : .spring(response: 0.38 * scale, dampingFraction: 0.80).delay(delay)
+        // Keep the same content tree while the enclosing block discovers its cards.
+        // Suppression changes drawing and the ready trigger, never content identity.
+        content
+            // An explicit section order needs no Y sample. Keep the measurement modifier installed either way:
+            // a later index must not replace the subtree, including the export preview's onDisappear owner.
+            .onGeometryChange(for: CGFloat?.self) { index == nil ? $0.frame(in: .named("FilmLab.column")).minY : nil } action: {
+                if let y = $0 { self.y = y }
+            }
+            .environment(\.filmLabColumnRising, rising || active)
+            .modifier(FilmLabColumnRiseEffect(gone: amount, calm: calm))
+            .animation(animation, value: gone)
+            .transaction { $0.disablesAnimations = false }
+            .onChange(of: ticket?.ready == true && ownsRise, initial: true) { _, ready in
+                guard ready else { return }
+                ticket?.log("card y=\(y) rise=\(calm ? 0 : 14) delayMS=\(delay * 1000)")
+                gone = 0
+            }
+    }
+}
+
+private struct FilmLabColumnRiseEffect: ViewModifier, Animatable {
+    var gone: CGFloat
+    let calm: Bool
+    var animatableData: CGFloat {
+        get { gone }
+        set { gone = newValue }
+    }
+    func body(content: Content) -> some View {
+        content.opacity(min(max(1 - gone, 0), 1))
+            .visualEffect { [y = calm ? 0 : 14 * gone] effect, _ in effect.offset(y: y) }
+            .transaction { $0.animation = nil }
     }
 }

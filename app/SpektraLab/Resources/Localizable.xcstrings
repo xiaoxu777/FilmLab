@@ -1,6 +1,424 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "FilmLab cannot update in its current location." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現在の場所では FilmLab をアップデートできません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 现在的位置不能直接更新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 現在的位置不能直接更新。"
+          }
+        }
+      }
+    },
+    "Open Download Page" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ダウンロードページを開く"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开下载页"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打開下載頁"
+          }
+        }
+      }
+    },
+    "FilmLab %@ is ready" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab %@ にアップデートできます"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab %@ 可以更新了"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab %@ 可以更新了"
+          }
+        }
+      }
+    },
+    "You have %@." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現在のバージョンは %@ です。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现在用的是 %@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現在用的是 %@。"
+          }
+        }
+      }
+    },
+    "Update and Reopen" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートして再起動"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新并重新打开"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新並重新打開"
+          }
+        }
+      }
+    },
+    "Downloading…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ダウンロード中…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下載…"
+          }
+        }
+      }
+    },
+    "Checking the download…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ダウンロードしたファイルを確認中…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查下载的文件…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在檢查下載的檔案…"
+          }
+        }
+      }
+    },
+    "Updating. FilmLab will reopen by itself." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデート中です。FilmLab は自動で再起動します。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新，FilmLab 会自动重新打开。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新，FilmLab 會自動重新打開。"
+          }
+        }
+      }
+    },
+    "FilmLab is up to date." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新バージョンです。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已经是最新版本。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已經是最新版本。"
+          }
+        }
+      }
+    },
+    "Could not reach the update page. Try again later." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートを確認できませんでした。後でもう一度お試しください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有连上网络，稍后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沒有連上網路，稍後再試。"
+          }
+        }
+      }
+    },
+    "This version cannot update itself yet." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このバージョンはまだ自動アップデートできません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个版本还不能自动更新。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個版本還不能自動更新。"
+          }
+        }
+      }
+    },
+    "The update address is not safe." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートのアドレスが安全ではありません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新地址不安全。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新地址不安全。"
+          }
+        }
+      }
+    },
+    "The update could not be downloaded. FilmLab was not changed." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートをダウンロードできませんでした。FilmLab は変更されていません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新没有下载下来，FilmLab 没有改动。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新沒有下載下來，FilmLab 沒有改動。"
+          }
+        }
+      }
+    },
+    "The downloaded file did not pass the check and was thrown away. FilmLab was not changed." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ダウンロードしたファイルが確認に通らなかったため破棄しました。FilmLab は変更されていません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载的文件没有通过检查，已丢弃。FilmLab 没有改动。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下載的檔案沒有通過檢查，已丟棄。FilmLab 沒有改動。"
+          }
+        }
+      }
+    },
+    "The update was not installed. FilmLab was not changed." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートをインストールできませんでした。FilmLab は変更されていません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新没有装上，FilmLab 没有改动。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新沒有裝上，FilmLab 沒有改動。"
+          }
+        }
+      }
+    },
+    "FilmLab cannot be changed where it is. Drag it into Applications first." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今の場所では FilmLab を変更できません。先に「アプリケーション」に移動してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 现在的位置不能改动。请先把它拖进「应用程序」。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 現在的位置不能改動。請先把它拖進「應用程式」。"
+          }
+        }
+      }
+    },
+    "Update to %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ にアップデート"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新到 %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新到 %@"
+          }
+        }
+      }
+    },
+    "Check for Updates…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップデートを確認…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检查更新…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "檢查更新…"
+          }
+        }
+      }
+    },
+    "Not a RAW file: can't adjust" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不是 RAW，不能调"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不是 RAW，不能調"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAWではないため調整できません"
+          }
+        }
+      }
+    },
     "Lens {enlarger help}": {
       "localizations": {
         "zh-Hans": {
@@ -6404,6 +6822,13 @@
         }
       }
     },
+    "Applied to %@ photos" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "%@枚に適用しました" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已应用到 %@ 张" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已套用到 %@ 張" } }
+      }
+    },
     "Apply" : {
       "localizations" : {
         "zh-Hans" : {
@@ -10364,6 +10789,13 @@
         }
       }
     },
+    "Copy, Paste and Undo" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "コピー・ペースト・取り消し" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "拷贝、粘贴与撤销" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "拷貝、貼上與復原" } }
+      }
+    },
     "Copying" : {
       "localizations" : {
         "ja" : {
@@ -12050,6 +12482,13 @@
             "value" : "正在沖洗 1 張照片"
           }
         }
+      }
+    },
+    "Developing and Grading" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "現像とカラー調整" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "冲洗与调色" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "沖洗與調色" } }
       }
     },
     "Developing at %@" : {
@@ -14106,6 +14545,7 @@
     },
     "Export {the mode}" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "書き出し" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -17690,6 +18130,13 @@
         }
       }
     },
+    "Hide the preview (⌥⌘P)" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プレビューを隠す（⌥⌘P）" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "收起预览（⌥⌘P）" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "收起預覽（⌥⌘P）" } }
+      }
+    },
     "Hide the preview (⌥⌘V)" : {
       "localizations" : {
         "zh-Hans" : {
@@ -19604,6 +20051,7 @@
     },
     "Kept" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "採用" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -23955,6 +24403,13 @@
         }
       }
     },
+    "No shortcuts found" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "見つかりませんでした" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "没有找到" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "沒有找到" } }
+      }
+    },
     "No subject was found in this photograph." : {
       "localizations" : {
         "ja" : {
@@ -25927,6 +26382,13 @@
         }
       }
     },
+    "Other versions stay. Photos with every version selected go to the library trash. This step cannot be undone." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ほかのバージョンは残ります。全バージョンを選んだ写真はライブラリのゴミ箱に移ります。この操作は取り消せません。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "其它版本会保留。全选版本的照片会进入图库回收站。这一步无法撤销。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "其它版本會保留。全選版本的照片會進入圖庫回收站。這一步無法復原。" } }
+      }
+    },
     "Other {copy panel heading}" : {
       "localizations" : {
         "zh-Hans" : {
@@ -26291,6 +26753,7 @@
     },
     "Paste Settings…" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "設定をペースト…" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -26465,9 +26928,9 @@
     },
     "Pasting settings onto %@ photos" : {
       "localizations" : {
-        "ja" : { "stringUnit" : { "state" : "translated", "value" : "%@枚の写真に設定を適用中" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在粘贴到 %@ 张照片" } },
-        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "正在貼上至 %@ 張照片" } }
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "%@枚の写真に設定を適用しています" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在将设置应用到 %@ 张照片" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "正在將設定套用到 %@ 張照片" } }
       }
     },
     "Pasting settings onto %@ pictures…" : {
@@ -26481,7 +26944,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在把设置粘贴到 %@ 张照片…"
+            "value" : "正在将设置应用到 %@ 张照片…"
           }
         },
         "zh-Hant" : {
@@ -26626,6 +27089,7 @@
     },
     "Personalize" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "パーソナライズ" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -27110,6 +27574,13 @@
             "value" : "PNG…"
           }
         }
+      }
+    },
+    "Please return to the library before removing this version." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ライブラリに戻ってから、このバージョンを削除してください。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请先回到图库，再移除这个版本。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "請先回到圖庫，再移除這個版本。" } }
       }
     },
     "Point" : {
@@ -29271,6 +29742,7 @@
     },
     "Rejected" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "不採用" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -29375,6 +29847,7 @@
     },
     "Remove Flag" : {
       "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "フラグを解除" } },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -29653,6 +30126,13 @@
         }
       }
     },
+    "Remove these versions?" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "これらのバージョンを削除しますか？" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除这些版本？" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "移除這些版本？" } }
+      }
+    },
     "Remove this frame?" : {
       "localizations" : {
         "ja" : {
@@ -29695,6 +30175,13 @@
             "value" : "移除這組半格？"
           }
         }
+      }
+    },
+    "Remove this version?" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "このバージョンを削除しますか？" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除这个版本？" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "移除這個版本？" } }
       }
     },
     "Rename" : {
@@ -30239,6 +30726,13 @@
             "value" : "SDR"
           }
         }
+      }
+    },
+    "Show the preview (⌥⌘P)" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プレビューを表示（⌥⌘P）" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示预览（⌥⌘P）" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "顯示預覽（⌥⌘P）" } }
       }
     },
     "Show the preview (⌥⌘V)" : {
@@ -30817,6 +31311,13 @@
         }
       }
     },
+    "Search shortcuts" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ショートカットを検索" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索快捷键" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "搜尋快捷鍵" } }
+      }
+    },
     "Select All" : {
       "localizations" : {
         "ja" : {
@@ -30881,6 +31382,13 @@
             "value" : "取消全選"
           }
         }
+      }
+    },
+    "Selection and Flags" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "選択とフラグ" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "选片与标记" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "選片與標記" } }
       }
     },
     "Send Backward" : {
@@ -31070,7 +31578,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "设置已粘贴到 %@ 张照片。"
+            "value" : "设置已应用到 %@ 张照片。"
           }
         },
         "zh-Hant" : {
@@ -31092,7 +31600,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "设置已粘贴到 1 张照片。"
+            "value" : "设置已应用到 1 张照片。"
           }
         },
         "zh-Hant" : {
@@ -33337,6 +33845,13 @@
             "value" : "標準"
           }
         }
+      }
+    },
+    "Start Export" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "書き出しを開始" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "开始导出" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "開始匯出" } }
       }
     },
     "Start a new roll" : {
@@ -35893,6 +36408,13 @@
         }
       }
     },
+    "The photo and other versions stay. This step cannot be undone." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "写真とほかのバージョンは残ります。この操作は取り消せません。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "照片和其它版本会保留。这一步无法撤销。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "照片和其它版本會保留。這一步無法復原。" } }
+      }
+    },
     "The photograph by itself changes with it." : {
       "localizations" : {
         "ja" : {
@@ -36385,6 +36907,13 @@
             "value" : "無法讀取更新伺服器的回應。"
           }
         }
+      }
+    },
+    "The versions changed. Please select them again." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "バージョンが変わりました。もう一度選択してください。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "版本已变化，请重新选择。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "版本已變更，請重新選擇。" } }
       }
     },
     "The watermark could not be saved." : {
@@ -37743,6 +38272,13 @@
             "value" : "這個變體正在輸出。輸出完成後再刪除。"
           }
         }
+      }
+    },
+    "This version is being exported. Remove it after export finishes." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "このバージョンは書き出し中です。完了後に削除してください。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "这个版本正在导出，请完成后再移除。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "這個版本正在匯出，請完成後再移除。" } }
       }
     },
     "This watermark’s PNG is no longer in Settings › Watermarks: nothing is drawn for it." : {
@@ -39923,6 +40459,94 @@
         }
       }
     },
+    "%@ exported, %@ failed" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 枚を書き出し、%@ 枚が失敗"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已导出 %@ 张，%@ 张失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已匯出 %@ 張，%@ 張失敗"
+          }
+        }
+      }
+    },
+    "About %@ seconds" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約%@秒"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约 %@ 秒"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約 %@ 秒"
+          }
+        }
+      }
+    },
+    "About %@ minutes" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約%@分"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约 %@ 分钟"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約 %@ 分鐘"
+          }
+        }
+      }
+    },
+    "About %@ hours" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約%@時間"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约 %@ 小时"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "約 %@ 小時"
+          }
+        }
+      }
+    },
     "About %@ seconds left" : {
       "localizations" : {
         "ja" : {
@@ -41357,6 +41981,13 @@
             "value" : "寬幅"
           }
         }
+      }
+    },
+    "Window" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ウインドウ" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "窗口" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "視窗" } }
       }
     },
     "With %@ {the export carries}" : {

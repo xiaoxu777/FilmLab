@@ -46,6 +46,8 @@ struct MaskPage: View {
                 foot
                 FoldRule()
             }
+            .filmLabFoldAnimation(value: [state.maskOpen, state.adjustOpen])
+            .filmLabFoldAnimation(value: AdjustLayout.shared.open)
             .frame(maxWidth: .infinity, alignment: .top)
             .padding(.bottom, 12)
         }
@@ -373,6 +375,7 @@ struct MaskPage: View {
                 .filmLabAdjustmentCard(nested: true)
             }
         }
+        .filmLabFoldAnimation(value: layout.open)
         .onDisappear { session.endedLayer() }
     }
 

@@ -921,12 +921,15 @@ final class CatalogSourcesStore: MacLibraryData {
         return s
     }
 
-    func open(_ picked: URL) async throws -> MacSource {
+    func open(_ picked: URL, name: String? = nil) async throws -> MacSource {
+        let title = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = title.flatMap { $0.isEmpty ? nil : $0 }
         let url = MacLibraryDocuments.sourceURL(picked)
         let path = url.standardizedFileURL.path
         if let known = sources.first(where: { $0.path.map(Self.key) == Self.key(path) }) {
+            if let projectName { update(known.id) { $0.name = projectName }; save() }
             await select(source: known.id)
-            return known
+            return sources.first { $0.id == known.id } ?? known
         }
         let fm = FileManager.default
         var s: MacSource
@@ -947,15 +950,16 @@ final class CatalogSourcesStore: MacLibraryData {
                 s = MacSource(id: UUID(), kind: .captureOneCatalog, name: name, path: folder.path, addedAt: Date())
                 s.format = probe.format
             } else {
-                s = try await ownLibrary(.captureOneSession, folder: folder, name: name)
+                s = try await ownLibrary(.captureOneSession, folder: folder, name: projectName ?? name)
             }
         } else {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
                 throw MacLibraryError.notSupported("Not a library or a folder: \(url.lastPathComponent)")
             }
-            s = try await ownLibrary(.folder, folder: url, name: url.lastPathComponent)
+            s = try await ownLibrary(.folder, folder: url, name: projectName)
         }
+        if let projectName { s.name = projectName }
         sources.append(s)
         save()
         await select(source: s.id)
@@ -963,7 +967,8 @@ final class CatalogSourcesStore: MacLibraryData {
     }
 
     /// A Capture One session or a Finder folder: a catalog of the app's own that references the folder.
-    private func ownLibrary(_ kind: MacSource.Kind, folder: URL, name: String) async throws -> MacSource {
+    private func ownLibrary(_ kind: MacSource.Kind, folder: URL, name: String? = nil) async throws -> MacSource {
+        let name = name ?? folder.lastPathComponent
         let id = UUID()
         let lib = Self.ownLibraries.appending(path: id.uuidString + ".spkcatalog")
         try FileManager.default.createDirectory(at: Self.ownLibraries, withIntermediateDirectories: true)
@@ -1539,6 +1544,97 @@ final class CatalogSourcesStore: MacLibraryData {
         return MadeVariant(cell: MacImage.ID(source: s.id, image: id.image, variant: made.variant), frame: frame, variant: made.variant)
     }
 
+    /// A complete image, independent of the grid's filters, including its trash bit and variant origins.
+    /// image.get's detail type does not carry the trash bit; images.list does.
+    func versionRemovalImage(_ id: MacImage.ID) async throws -> LibraryImage {
+        let s = try source(id.source)
+        var query = LibraryQuery()
+        query.images = [id.image]; query.includeTrashed = true; query.full = true; query.checkFiles = false
+        let page = try await client.images(try await handle(s), query, offset: 0, limit: 1)
+        guard let image = page.images.first(where: { $0.uuid == id.image }) else {
+            throw LibraryError(.notFound, L("The versions changed. Please select them again."))
+        }
+        return image
+    }
+
+    /// The removal shared by the UI and its check. Read every image before changing any: filters can hide siblings,
+    /// and a selection can contain both individual versions and complete photographs, across sources.
+    func removeLibraryCells(_ asked: [MacImage], confirmedVersions: Bool, confirmedFrames: Bool) async throws {
+        guard !asked.isEmpty else { return }
+        guard let model else { throw MacLibraryError.noSource }
+        refreshFrameIndex()
+        var deleting: [MacImage.ID] = [], staying: [MacImage] = []
+        var trashing: [([MacImage.ID], Set<UUID>)] = []
+        var leavingFrames: Set<UUID> = []
+        for group in Dictionary(grouping: asked, by: { $0.id.source.uuidString + "/" + $0.id.image }).values {
+            guard let first = group.first else { continue }
+            let s = try source(first.id.source)
+            let detail = try await versionRemovalImage(first.id)
+            let wanted = Set(group.compactMap(\.variant))
+            guard wanted.isSubset(of: Set(detail.variants.map(\.uuid))),
+                  max(1, detail.variants.count) == first.variantCount else {
+                throw LibraryError(.invalidParams, L("The versions changed. Please select them again."))
+            }
+            let all = detail.variants.enumerated().map {
+                row(detail, variant: $0.element, number: $0.offset + 1, source: s, many: detail.variants.count > 1)
+            }
+            let chosen = wanted.isEmpty ? group : all.filter { $0.variant.map(wanted.contains) == true }
+            let frames = Set(chosen.compactMap { frameID(of: $0) })
+            if model.exporter.isExporting, model.exporter.batch?.items.contains(where: { frames.contains($0.id) }) == true {
+                throw LibraryError(.invalidParams, L("This version is being exported. Remove it after export finishes."))
+            }
+            leavingFrames.formUnion(frames)
+            if !s.isCaptureOnes(first), chosen.count < max(1, detail.variants.count) {
+                guard confirmedVersions else {
+                    throw LibraryError(.invalidParams, L("The versions changed. Please select them again."))
+                }
+                if let reason = MacVariantActions.refusal(.delete, chosen, model: model) {
+                    throw LibraryError(.invalidParams, reason)
+                }
+                deleting += chosen.map(\.id)
+                staying += all.filter { $0.variant.map(wanted.contains) != true }
+            } else {
+                guard frames.isEmpty || confirmedFrames else {
+                    throw LibraryError(.invalidParams, L("The versions changed. Please select them again."))
+                }
+                trashing.append((chosen.map(\.id), frames))
+            }
+        }
+        // Leave a frame before deleting it. A surviving version without a frame gets its own UUID join here.
+        if let open = MacShellBar.shared.develop, leavingFrames.contains(open.frameID),
+           MacShellPath.develop(model.router.path) != nil {
+            let oldFrame = open.frameID
+            if let next = staying.first {
+                guard let frame = try await frames(for: [next.id], focus: next.id).frames[next.id] else {
+                    throw MacLibraryError.unreadable(next.fileName)
+                }
+                open.open(frame)
+                for _ in 0..<50 where MacShellBar.shared.develop?.frameID == oldFrame {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                guard MacShellBar.shared.develop?.frameID != oldFrame else {
+                    throw LibraryError(.invalidParams, L("Please return to the library before removing this version."))
+                }
+            } else { model.router.toLibrary() }
+        }
+        for id in deleting { try await deleteVariant(id) }
+        for (ids, frames) in trashing {
+            if model.exporter.isExporting, model.exporter.batch?.items.contains(where: { frames.contains($0.id) }) == true {
+                throw LibraryError(.invalidParams, L("This version is being exported. Remove it after export finishes."))
+            }
+            try await setTrashed(true, for: ids)
+            model.remove(frames)
+        }
+        try await model.library.checkpoint()
+        refreshDevelopInfo()
+        let browser = MacLibraryBrowser.shared
+        let next = staying.compactMap { old in
+            images.first { $0.id.source == old.id.source && $0.id.image == old.id.image && $0.variant == old.variant }
+        }.first ?? images.first { !$0.isTrashed }
+        browser.selection = Set(next.map { [$0.id] } ?? [])
+        browser.focus = next?.id; browser.anchor = next?.id; browser.scrollTarget = next?.id
+    }
+
     /// **Delete Variant** (PRD-G §3): the helper's `variant.delete`, then the variant's frame with everything the app
     /// kept of it — its queued work, develops, previews, full renders, edit history and the RAW proxy no other frame
     /// names (`AppServices.remove`). Never the file, never the image (its other variants, its albums). The image is read
@@ -1558,18 +1654,38 @@ final class CatalogSourcesStore: MacLibraryData {
         refreshFrameIndex()
         let frame = row.develop?.frameID ?? frameID(of: row)
         if let frame, model.library.frame(frame)?.isComposite == true { throw MacLibraryError.notForVariants }
+        if let frame, model.exporter.isExporting, model.exporter.batch?.items.contains(where: { $0.id == frame }) == true {
+            throw LibraryError(.invalidParams, L("This version is being exported. Remove it after export finishes."))
+        }
         let h = try await handle(s)
+        let image = try await versionRemovalImage(id)
+        guard let current = image.variants.first(where: { $0.uuid == variant }) else {
+            throw LibraryError(.notFound, L("The versions changed. Please select them again."))
+        }
+        guard image.variants.count > 1 else { throw MacLibraryError.lastVariant }
+        if current.origin == "capture_one" {
+            throw MacLibraryError.readOnly
+        }
+        let inPiece = frame.map { id in model.library.frames.contains { $0.composedOf.contains(id) } } ?? false
+        let shared = frame.flatMap { model.library.frame($0)?.variant } == nil && frame != nil
+            ? await fileListedElsewhere(row.url, except: s.id) : false
+        // A kept path-only frame belongs to the old primary (possibly in another catalog or a piece).
+        // Give an unedited successor its own UUID join before deletion; failure leaves the old version intact.
+        if image.variants.first?.uuid == variant, let next = image.variants.first(where: { $0.uuid != variant })?.uuid,
+           let pathFrame = frameIndex[keyed(row.url.path)], pathFrame != frame || inPiece || shared {
+            try await frameForNewPrimary(next, row: row, source: s, model: model)
+        }
+        FilmLabFlags.shared.attach(self)
+        try FilmLabFlags.shared.preserveVersionKeys(source: s.id, image: id.image, primary: image.variants.first?.uuid)
         do { _ = try await client.deleteVariant(h, variant: variant) } catch { throw Self.variantError(error) }
         if let frame {
-            let inPiece = model.library.frames.contains { $0.composedOf.contains(frame) }
             if inPiece {
                 Log.note(.library, "mac library: variant deleted, its frame kept for the piece made of it")
-            } else if model.library.frame(frame)?.variant == nil, await fileListedElsewhere(row.url, except: s.id) {
+            } else if shared {
                 // The primary's frame is the file's own (no variant: joined by the path alone, part 1's decision 1),
                 // so another library that references the file shows it as its row's edit, develops and history.
                 // Deleting this library's variant must not take that library's edit: only the helper's row goes.
                 Log.note(.library, "mac library: variant deleted, the file's frame kept for another library that lists the file")
-                await frameForNewPrimary(of: id.image, row: row, source: s, handle: h, model: model)
             } else {
                 model.remove([frame])
             }
@@ -1582,10 +1698,9 @@ final class CatalogSourcesStore: MacLibraryData {
     /// The file's frame was kept for another library, so this image's next variant — its primary now — would join it by
     /// the path (`frameID(path:variant:primary:)`) and show that library's edit as its own. Where it has no frame of its
     /// own (one of Capture One's never opened), it is given one now, stamped with its variant, with the edit a fresh open
-    /// gets — before the delete returns, so no cell ever joins the other library's frame. A file that cannot be read gets
-    /// none (said in the log).
-    private func frameForNewPrimary(of image: String, row: MacImage, source s: MacSource, handle h: String, model: AppServices) async {
-        guard let next = try? await client.image(h, image).variants.first?.uuid else { return }
+    /// gets — before the helper deletes anything, so no cell ever joins the other library's frame. An unreadable
+    /// successor aborts deletion rather than publishing the wrong join.
+    private func frameForNewPrimary(_ next: String, row: MacImage, source s: MacSource, model: AppServices) async throws {
         frameIndexCount = -1
         refreshFrameIndex()
         guard frameIndex[Self.variantKey(keyed(row.url.path), next)] == nil else { return }
@@ -1597,6 +1712,7 @@ final class CatalogSourcesStore: MacLibraryData {
             Log.note(.library, "mac library: the image's new primary given a frame of its own")
         } else {
             Log.warn(.library, "mac library: the image's new primary could not be given a frame of its own", ["file": row.fileName])
+            throw MacLibraryError.unreadable(row.fileName)
         }
     }
 

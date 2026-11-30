@@ -1,29 +1,17 @@
-//  UpdateAnnounce.swift — the launch's Check for Updates, and what the window says when it finds one (2.2.1).
+//  UpdateAnnounce.swift — the launch's update check, and what the window says when it finds one.
+//
+//  FilmLab (round 6): SpektraLab's own notice (`UpdateCheck`, a JSON manifest and a browser link) never ran here,
+//  FilmLab has its own updater instead (`Sources/Mac/Update/FilmLabUpdater.swift`): a Sparkle-format appcast, an
+//  Ed25519-checked download, the swap and the reopen. This modifier, already on the root view, hosts it.
 
 import SwiftUI
 
-/// The launch's own check, and what the window says when it finds a newer release: once, with Download
-/// (the manifest's link, opened in the browser), the release's notes where there are some, and Later.
 struct UpdateAnnounce: ViewModifier {
-    @Environment(AppServices.self) private var model
-    @Environment(\.openURL) private var openURL
-    private var check: UpdateCheck { .shared }
-
     func body(content: Content) -> some View {
+        #if targetEnvironment(macCatalyst)
+        content.modifier(FilmLabUpdateHost())
+        #else
         content
-            .task { check.checkAtLaunch(enabled: model.settings.checksForUpdates) }
-            .alert(L("A New Version Is Available"),
-                   isPresented: Binding(get: { check.announced != nil }, set: { if !$0 { check.announced = nil } })) {
-                Button(L("Download")) {
-                    if let r = check.announced { openURL(r.url) }
-                    check.announced = nil
-                }
-                if let notes = check.announced?.notes {
-                    Button(L("Release Notes")) { openURL(notes); check.announced = nil }
-                }
-                Button(L("Later"), role: .cancel) { check.announced = nil }
-            } message: {
-                Text(L("SpektraLab \(check.announced?.version ?? "") is available. You have \(UpdateCheck.runningVersion)."))
-            }
+        #endif
     }
 }

@@ -1,10 +1,8 @@
 //  MacVariantActions.swift — New Variant, Clone Variant and Delete Variant (PRD-G §3, part 2): what a person does,
 //  over the store's calls (`CatalogSourcesStore.newVariant(of:clone:)`, `deleteVariant(_:)`, part 1).
 //
-//  One place for the three acts, as `MacLibraryActions` is for Remove and Pair: the grid's and Develop browser's
-//  context menu (`MacVariantItems`), the menu bar's Image menu (`MacImageMenu`) and F2 / F3 (`MacShortcut.newVariant`,
-//  `.cloneVariant`, Capture One's own keys on the Mac) all ask `refusal` and call `perform`, so an item is greyed
-//  for the same reason everywhere and does the same thing however it is reached.
+//  Kept for debug checks and existing library data. FilmLab no longer offers variant commands in
+//  its interface; removing those entry points does not change these store operations.
 //
 //  - **What it acts on** (`targets`): the chosen cells, one per image — the focused cell where the image's focused
 //    variant is among them, else its first chosen one (PRD-G §3: "one new variant each, of the focused variant of each
@@ -265,73 +263,6 @@ final class MacVariantActions {
     }
 }
 
-/// The three items in a picture's menu (the grid's and Develop browser's): New Variant, Clone Variant, then Delete
-/// Variant where the image has more than one (PRD-G §3). Refused, they are greyed and the reason is said under them.
-struct MacVariantItems: View {
-    let chosen: [MacImage]
-    struct Availability {
-        var make: String?, offerDelete: Bool, delete: String?
-        @MainActor static func read(_ chosen: [MacImage], model: AppServices) -> Self {
-            let offer = chosen.contains { $0.variantCount > 1 }
-            return Self(make: MacVariantActions.refusal(.new, chosen, model: model), offerDelete: offer,
-                        delete: offer ? MacVariantActions.refusal(.delete, chosen, model: model) : nil)
-        }
-    }
-    /// Grid context menus share these selection-wide decisions instead of scanning in every cell.
-    var availability: Availability? = nil
-    @Environment(AppServices.self) private var model
-
-    var body: some View {
-        let acts = MacVariantActions.shared
-        let ready = availability ?? Availability.read(chosen, model: model)
-        let make = ready.make, offerDelete = ready.offerDelete, delete = ready.delete
-        Button { acts.perform(.new, chosen, model: model) } label: {
-            Label(MacVariantActions.Act.new.title, systemImage: MacVariantActions.Act.new.symbol)
-        }
-        .disabled(make != nil)
-        .accessibilityIdentifier("library.menu.newVariant")
-        Button { acts.perform(.clone, chosen, model: model) } label: {
-            Label(MacVariantActions.Act.clone.title, systemImage: MacVariantActions.Act.clone.symbol)
-        }
-        .disabled(make != nil)
-        .accessibilityIdentifier("library.menu.cloneVariant")
-        if let make { Text(make) }
-        if offerDelete {
-            Button(role: .destructive) { acts.perform(.delete, chosen, model: model) } label: {
-                Label(MacVariantActions.Act.delete.title, systemImage: MacVariantActions.Act.delete.symbol)
-            }
-            .disabled(delete != nil)
-            .accessibilityIdentifier("library.menu.deleteVariant")
-            if let delete, delete != make { Text(delete) }
-        }
-    }
-}
-
-/// The menu bar's Image menu (Capture One's): the same three, on the open frame in 冲洗/编辑, else on the chosen
-/// pictures. The keys are the registry's (F2, F3: `MacShortcut`), listed under Keyboard Shortcuts with the others.
-struct MacImageMenu: Commands {
-    let model: AppServices
-
-    var body: some Commands {
-        CommandMenu(L("Image")) {
-            let cells = MacVariantActions.menuCells(model)
-            let acts = MacVariantActions.shared
-            let make = MacVariantActions.refusal(.new, cells, model: model)
-            let delete = MacVariantActions.refusal(.delete, cells, model: model)
-            Button(MacVariantActions.Act.new.title) { acts.perform(.new, MacVariantActions.menuCells(model), model: model) }
-                .disabled(make != nil)
-            Button(MacVariantActions.Act.clone.title) { acts.perform(.clone, MacVariantActions.menuCells(model), model: model) }
-                .disabled(make != nil)
-            // The reason under the greyed items (PRD-G §7.5), but not "choose a picture": a greyed menu says that.
-            if let make, !cells.isEmpty { Text(make) }
-            Divider()
-            Button(MacVariantActions.Act.delete.title) { acts.perform(.delete, MacVariantActions.menuCells(model), model: model) }
-                .disabled(delete != nil)
-            if let delete, !cells.isEmpty, delete != make { Text(delete) }
-        }
-    }
-}
-
 /// Delete Variant's question, drawn with the library's own (`macLibraryDialogs`).
 struct MacVariantDialogs: ViewModifier {
     @Environment(AppServices.self) private var model
@@ -347,5 +278,178 @@ struct MacVariantDialogs: ViewModifier {
             } message: {
                 Text(acts.deleteMessage)
             }
+    }
+}
+
+/// An explicitly requested check launch, using only copies in the supplied scratch folder.
+/// Kept with the removal model so Release checks use the same paths as the interface, without debug UI checks.
+@MainActor enum FilmLabVersionTest {
+    private static var started = false
+    private struct Snapshot: Codable, Equatable {
+        var image: String, variant: String
+        var frame: UUID?
+        var edit: FrameEdit?
+        var preview: DevelopedPicture?
+        var picture: PictureRef?
+        var rating: Int
+        var label: MacColorLabel?
+        var flag: FilmLabFlag?
+        var exported: Date?
+        var history: Int
+    }
+    private struct Manifest: Codable { var survivors: [Snapshot]; var deleted: [String] }
+    private static func require(_ value: Bool, _ text: String) throws {
+        if !value { throw NSError(domain: "FilmLabVersionTest", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }
+    }
+    static func startIfAsked(_ model: AppServices) {
+        guard !started, Bundle.main.bundleIdentifier?.contains(".check.") == true,
+              let path = FilmLabCheckArgs.versionTestFolder, path.hasPrefix("/"), path != "/",
+              let log = FilmLabCheckArgs.versionTestLog, log.hasPrefix("/") else { return }
+        started = true
+        Task {
+            var lines: [String] = [], status: Int32 = 0
+            do {
+                try FileManager.default.createDirectory(at: URL(fileURLWithPath: log).deletingLastPathComponent(), withIntermediateDirectories: true)
+                try await Task.sleep(for: .seconds(3))
+                let folder = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+                try await run(model, folder: folder, lines: &lines)
+                lines.append("PASS version removal check")
+            } catch { status = 1; lines.append("FAIL \(error.localizedDescription)") }
+            do { try (lines.joined(separator: "\n") + "\n").write(toFile: log, atomically: true, encoding: .utf8) }
+            catch { status = 1; FileHandle.standardError.write(Data("FAIL version test log: \(error)\n".utf8)) }
+            await model.history.drained()
+            model.library.flush()
+            await model.macLibrary.host.shutdown()
+            exit(status)
+        }
+    }
+    private static func snapshot(_ row: MacImage, model: AppServices) async throws -> Snapshot {
+        let frame = (row.develop?.frameID).flatMap { model.library.frame($0) }
+        let steps: Int
+        if let id = frame?.id {
+            let listing = try await model.history.ask("version removal check") { try await $0.listing(id) }
+            steps = listing?.steps.count ?? 0
+        } else { steps = 0 }
+        guard let variant = row.variant else { throw MacLibraryError.notForVariants }
+        return Snapshot(image: row.id.image, variant: variant, frame: frame?.id, edit: frame?.edit,
+                        preview: frame?.developed, picture: frame?.picture, rating: row.rating, label: row.colorLabel,
+                        flag: FilmLabFlags.shared.flag(row), exported: frame.flatMap { FilmLabExportLog.shared.exportedAt($0.id) }, history: steps)
+    }
+    private static func assertSurvivors(_ saved: [Snapshot], store: CatalogSourcesStore, model: AppServices) async throws {
+        await store.loadAll()
+        for before in saved {
+            guard let row = store.images.first(where: { $0.id.image == before.image && $0.variant == before.variant }) else {
+                throw NSError(domain: "FilmLabVersionTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "survivor missing: \(before.variant)"])
+            }
+            let after = try await snapshot(row, model: model)
+            try require(!row.isTrashed && before == after, "survivor changed: \(before.variant)")
+        }
+    }
+    private static func remove(_ rows: [MacImage], model: AppServices, permanent: Bool) async throws {
+        let actions = MacLibraryActions()
+        // An empty frame set proves the permanent-version question does not depend on a FilmLab edit.
+        let frames = permanent ? Set<UUID>() : Set(rows.compactMap { $0.develop?.frameID })
+        actions.removeFromSpektraLab(rows, frames: frames, store: model.macLibrary)
+        try require(!permanent || actions.confirmingRemoval, "version removal skipped confirmation")
+        if actions.confirmingRemoval { actions.remove(model, model.library) }
+        await actions.removalTask?.value
+        if let error = actions.refusal { throw NSError(domain: "FilmLabVersionTest", code: 3, userInfo: [NSLocalizedDescriptionKey: error]) }
+        await model.history.drained()
+    }
+    private static func run(_ model: AppServices, folder: URL, lines: inout [String]) async throws {
+        let fm = FileManager.default, store = model.macLibrary
+        let manifestFile = folder.appendingPathComponent("misc6-version-test.json")
+        await store.start()
+        _ = try await store.open(folder)
+        await store.apply(MacImageQuery())
+        await store.select(collection: store.tree.defaultSelection)
+        await store.loadAll()
+        FilmLabFlags.shared.attach(store)
+        if FilmLabCheckArgs.versionTestReopen {
+            let saved = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestFile))
+            try await assertSurvivors(saved.survivors, store: store, model: model)
+            try require(!store.images.contains { $0.variant.map(saved.deleted.contains) == true }, "deleted version returned")
+            lines.append("PASS survivors, edits, previews, ratings, labels, flags, export state and history after relaunch")
+            return
+        }
+        try require(!fm.fileExists(atPath: manifestFile.path), "manifest exists; use --filmlab-version-test-reopen")
+        guard let template = store.images.first(where: { $0.kind != .pair && fm.fileExists(atPath: $0.url.path) }) else {
+            throw MacLibraryError.unreadable(folder.lastPathComponent)
+        }
+        let original = try Data(contentsOf: template.url)
+        var saved: [Snapshot] = [], deleted: [String] = [], rest: [MacImage] = []
+        for primary in [false, true] {
+            let name = "misc6-version-\(primary ? "primary" : "secondary")"
+            let file = folder.appendingPathComponent(name).appendingPathExtension(template.url.pathExtension)
+            try require(!fm.fileExists(atPath: file.path), "scratch fixture already exists: \(file.lastPathComponent)")
+            try fm.copyItem(at: template.url, to: file)
+            await store.synchronize(store.selectedSourceID)
+            await store.loadAll()
+            guard let first = store.images.first(where: { $0.url == file }) else { throw MacLibraryError.unreadable(file.lastPathComponent) }
+            _ = try await store.frames(for: [first.id], focus: first.id)
+            _ = try await store.newVariant(of: first.id, clone: false)
+            _ = try await store.newVariant(of: first.id, clone: false)
+            var rows = store.images.filter { $0.id.image == first.id.image }
+            try require(rows.count == 3, "three versions not made")
+            for (n, row) in rows.enumerated() {
+                guard let id = row.develop?.frameID else { throw MacLibraryError.unreadable(row.fileName) }
+                var edit = FrameEdit.default; edit.adjustments.exposure = Double(n + 1) / 4
+                _ = model.pasteOntoLibrary(SettingsClip(groups: [.light], settings: edit, sourceName: name, sourceAspect: 1.5), onto: [id])
+                try await store.setRating(n + 1, for: [row.id])
+                try await store.setColorLabel([MacColorLabel.red, .green, .blue][n], for: [row.id])
+                FilmLabFlags.shared.set(n == 0 ? .pick : n == 1 ? .reject : nil, for: [row])
+                model.develop(id)
+            }
+            let deadline = Date().addingTimeInterval(120)
+            while Date() < deadline, rows.contains(where: { row in
+                (row.develop?.frameID).flatMap { model.library.frame($0) }.map { $0.developed == nil || $0.develop.isBusy } ?? true
+            }) { try await Task.sleep(for: .milliseconds(100)) }
+            await model.history.drained()
+            store.refreshDevelopInfo()
+            rows = store.images.filter { $0.id.image == first.id.image }
+            try require(rows.allSatisfy { ($0.develop?.frameID).flatMap { model.library.frame($0)?.developed } != nil }, "previews did not finish")
+            if primary { FilmLabFlags.shared.legacyPrimaryForVersionTest(rows[0]) }
+            let target = rows[primary ? 0 : 1]
+            var survivors: [Snapshot] = []
+            for row in rows where row.id != target.id { survivors.append(try await snapshot(row, model: model)) }
+            // The second removal mixes one primary version with all remaining versions of the first photo.
+            try await remove([target] + (primary ? rest : []), model: model, permanent: true)
+            try await assertSurvivors(survivors, store: store, model: model)
+            try require(store.images.filter { $0.id.image == first.id.image }.count == 2, "photo was trashed or wrong versions removed")
+            deleted.append(target.variant!)
+            lines.append("PASS \(primary ? "primary (legacy flag)" : "secondary") removal keeps two untouched versions")
+            if primary {
+                let two = store.images.filter { $0.id.image == first.id.image }
+                let extra = two[1]
+                guard let last = survivors.first(where: { $0.variant != extra.variant }) else {
+                    throw MacLibraryError.notForVariants
+                }
+                try await remove([extra], model: model, permanent: true)
+                try await assertSurvivors([last], store: store, model: model)
+                let single = store.images.filter { $0.id.image == first.id.image }
+                try require(single.count == 1 && single[0].id.variant == nil, "last cell did not use its single-version id")
+                survivors = [last]; deleted.append(extra.variant!)
+                lines.append("PASS two-to-one keeps frame, edit, preview and UUID flag when the cell id drops its variant")
+                try require(try await store.versionRemovalImage(rest[0].id).trashed, "last versions did not go to library trash")
+                MacLibraryActions.shared.putBack(rest, store: store)
+                let until = Date().addingTimeInterval(15)
+                while Date() < until, try await store.versionRemovalImage(rest[0].id).trashed {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                let detail = try await store.versionRemovalImage(rest[0].id)
+                try require(!detail.trashed, "Put Back did not restore photo")
+                await store.loadAll()
+                let restored = store.images.filter { $0.id.image == rest[0].id.image }
+                try require(restored.count == 2, "Put Back lost versions")
+                for row in restored { saved.append(try await snapshot(row, model: model)) }
+                saved += survivors
+                lines.append("PASS mixed removal trashes only the whole photo; Put Back restores both cells")
+            } else { rest = store.images.filter { $0.id.image == first.id.image } }
+            try require(try Data(contentsOf: file) == original, "original bytes changed")
+        }
+        try require(try Data(contentsOf: template.url) == original, "template bytes changed")
+        try await model.library.checkpoint()
+        try JSONEncoder().encode(Manifest(survivors: saved, deleted: deleted)).write(to: manifestFile, options: .atomic)
+        lines.append("PASS original files unchanged; partial-version removal has no undo or Put Back")
     }
 }

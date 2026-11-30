@@ -5,6 +5,8 @@ import Darwin
 @MainActor
 final class GiftState: ObservableObject {
     static let shared = GiftState()
+    static let destinationPathKey = "giftOutputDirectoryPath"
+    @Published private(set) var destination: URL
     @Published var name = ""
     @Published var phase = "idle"
     @Published var running = false
@@ -17,12 +19,38 @@ final class GiftState: ObservableObject {
     private var donePath: String?
     private var quitAfterCleanup = false
     private var didAutostart = false
+    private let defaults: UserDefaults
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        if let path = defaults.string(forKey: Self.destinationPathKey),
+           FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+            destination = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            destination = desktop
+        }
         let args = CommandLine.arguments
         if let at = args.firstIndex(of: "--name"), args.indices.contains(at + 1) {
             name = args[at + 1]
         }
+    }
+
+    func chooseDestination() {
+        guard !running else { return }
+        let panel = NSOpenPanel()
+        panel.title = "存到哪里？"
+        panel.prompt = "选择"
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = destination
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        destination = url
+        defaults.set(url.path, forKey: Self.destinationPathKey)
     }
 
     var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -54,7 +82,7 @@ final class GiftState: ObservableObject {
         stopping = false; running = true; started = Date(); phase = "wait"
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        task.arguments = [root + "/tools/filmlab_gift.sh", cleanName]
+        task.arguments = [root + "/tools/filmlab_gift.sh", cleanName, "--out-dir", destination.path]
         task.currentDirectoryURL = URL(fileURLWithPath: root)
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -176,6 +204,17 @@ private struct GiftView: View {
     }
 
     var body: some View {
+        ScrollView { form }
+        // One size for every state; unusually long filenames or errors can scroll rather than clip.
+        .frame(width: 520, height: 540, alignment: .topLeading)
+        .background(Color(red: 0.085, green: 0.09, blue: 0.105))
+        .preferredColorScheme(.dark).tint(accent)
+        .animation(motion, value: state.phase)
+        .animation(motion, value: state.running)
+        .onAppear { nameFocused = true; state.autostart() }
+    }
+
+    private var form: some View {
         VStack(alignment: .leading, spacing: 28) {
             HStack(spacing: 12) {
                 Image(systemName: "gift.fill").foregroundStyle(accent).font(.system(size: 28))
@@ -185,6 +224,10 @@ private struct GiftView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("做好了").font(.system(size: 26, weight: .medium)).foregroundStyle(accent)
                     Text(output.lastPathComponent).font(.system(size: 18)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        Text("存到").foregroundStyle(.secondary)
+                        folderDetails(output.deletingLastPathComponent())
+                    }
                     primary("在访达中显示", action: state.reveal)
                     Button("再做一个", action: state.reset).buttonStyle(.plain).font(.system(size: 17))
                 }.transition(transition)
@@ -216,7 +259,13 @@ private struct GiftView: View {
                 }.transition(transition)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("朋友的名字").font(.system(size: 17, weight: .medium)).foregroundStyle(.secondary)
+                    Text("1 · 存到").font(.system(size: 17, weight: .medium)).foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        folderDetails(state.destination)
+                        Button("选择…", action: state.chooseDestination)
+                            .controlSize(.large).fixedSize()
+                    }.padding(.bottom, 12)
+                    Text("2 · 朋友的名字").font(.system(size: 17, weight: .medium)).foregroundStyle(.secondary)
                     TextField("名字", text: $state.name)
                         .textFieldStyle(.plain).font(.system(size: 24)).padding(16)
                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
@@ -227,13 +276,32 @@ private struct GiftView: View {
                 }.transition(transition)
             }
         }
-        // One size for every state, so the window never jumps and the four steps are never cut off.
-        .padding(36).frame(width: 480, height: 440, alignment: .topLeading)
-        .background(Color(red: 0.085, green: 0.09, blue: 0.105))
-        .preferredColorScheme(.dark).tint(accent)
-        .animation(motion, value: state.phase)
-        .animation(motion, value: state.running)
-        .onAppear { nameFocused = true; state.autostart() }
+        .padding(36).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func folderName(_ folder: URL) -> String {
+        let files = FileManager.default
+        let canonical = folder.standardizedFileURL.resolvingSymlinksInPath().path
+        if canonical == files.homeDirectoryForCurrentUser.standardizedFileURL.resolvingSymlinksInPath().path { return "个人" }
+        let standard: [(FileManager.SearchPathDirectory, String)] = [
+            (.desktopDirectory, "桌面"), (.downloadsDirectory, "下载"), (.documentDirectory, "文稿")
+        ]
+        for (directory, name) in standard {
+            if let url = files.urls(for: directory, in: .userDomainMask).first,
+               canonical == url.standardizedFileURL.resolvingSymlinksInPath().path { return name }
+        }
+        return folder.lastPathComponent
+    }
+
+    private func folderDetails(_ folder: URL) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(folderName(folder)).font(.system(size: 17, weight: .medium))
+            Text((folder.path as NSString).abbreviatingWithTildeInPath)
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+        }
+        .lineLimit(1).truncationMode(.middle)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .help(folder.path)
     }
 
     private func primary(_ title: String, action: @escaping () -> Void) -> some View {

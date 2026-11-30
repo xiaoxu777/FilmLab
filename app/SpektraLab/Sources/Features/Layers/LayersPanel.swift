@@ -161,6 +161,7 @@ struct LayersPanel: View {
                 }
             }
         }
+        .filmLabFoldAnimation(value: folded)
         // The shared card's vertical margins total the same 6 pt as the former bottom margin.
         .filmLabAdjustmentCard()
         .accessibilityElement(children: .contain)

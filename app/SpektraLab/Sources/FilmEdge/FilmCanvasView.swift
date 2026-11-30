@@ -23,8 +23,8 @@ import CoreImage
 import SwiftUI
 import UIKit
 
-struct FilmCanvasView: View, Animatable {
-    enum Style { case guide, developed }
+struct FilmCanvasView: View, Animatable, Equatable {
+    enum Style: Equatable { case guide, developed }
 
     let geometry: FilmGeometry
     var style: Style = .developed
@@ -49,6 +49,26 @@ struct FilmCanvasView: View, Animatable {
     var nudge = CGSize.zero
 
     struct Placement: Equatable { var k: CGFloat; var origin: CGPoint }
+
+    // An opt-in boundary for miniature callers. Keep the loaded image as SwiftUI state:
+    // equality skips only unchanged parent inputs, never a decode/state/environment update.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        (a.style == .developed && b.style == .developed
+            ? Self.developedGeometryIdentity(a.geometry) == Self.developedGeometryIdentity(b.geometry)
+            : a.geometry == b.geometry) && a.style == b.style && a.picture == b.picture
+            && a.sourceSize == b.sourceSize && a.framing == b.framing && a.pointSize == b.pointSize
+            && a.handles == b.handles && a.ink == b.ink && a.placement == b.placement
+            && a.gateFill == b.gateFill && a.nudge == b.nudge
+    }
+
+    /// The developed painter never reads scan finish in Filed, or hole colour without holes.
+    /// Compare those requests by visible inputs; keep every measured/generated geometry field.
+    nonisolated static func developedGeometryIdentity(_ geometry: FilmGeometry) -> FilmGeometry {
+        var g = geometry
+        if g.request.mode != .strip { g.request.scan = .clean }
+        if !g.holed { g.request.holes = .white }
+        return g
+    }
 
     @Environment(\.displayScale) private var scale
     @Environment(\.isSnapshot) private var isSnapshot

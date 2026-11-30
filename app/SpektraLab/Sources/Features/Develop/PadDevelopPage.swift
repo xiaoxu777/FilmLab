@@ -15,6 +15,7 @@
 //  the menu bar's Edit menu, told what they mean here (`DevelopMenuCommands.swift`).
 
 import SwiftUI
+import QuartzCore
 
 extension DevelopWorkspace {
     /// The column is in; always while a crop stands in it.
@@ -89,7 +90,7 @@ extension DevelopWorkspace {
                     }
                 }
                 .background(Theme.background)
-                .filmLabFlightColumn(enabled: FilmLabColumnEntrance.off || filmLabMode != .develop)
+                .filmLabFlightColumn(enabled: FilmLabColumnEntrance.off)
                 .padPart(.controls)
             }
             if let cropping {
@@ -182,7 +183,7 @@ extension DevelopWorkspace {
         DevelopCanvas(frame: frame, edit: session.shownEdit, showsOriginal: original,
                       comparing: comparing, split: $split, initialZoom: opening.zoom,
                       developed: session.developed, progress: status.progress, piece: pieceMarks,
-                      allowsOriginalHold: true)
+                      allowsOriginalHold: true, edgedEdit: session.edit)
             // under an inline crop the crop is the picture; the canvas stays (a crop
             // left keeps its zoom), unseen and untouched.
             // 摆放 puts the canvas back to its fit: a fraction of the picture on screen is then a fraction
@@ -460,7 +461,8 @@ extension DevelopWorkspace {
             Group {
                 if !export, !(FeatureFlags.simpleWindow && piece.isSingle) {
                     LayersPanel(session: session, frame: frame).frame(height: layersHeight, alignment: .top)
-                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: layersHeight).filmLabColumnSection(.layers).filmLabModePart("layers")
+                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: layersHeight)
+                        .filmLabColumnSection(.layers).filmLabModePart("layers")
                 }
             }
             .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
@@ -590,7 +592,8 @@ extension DevelopWorkspace {
         if exportColumnShown, personalizing {
             // 片边, 日期后背 and 水印, each a switch with its choices as pictures (`FilmLabPersonalizeColumn`).
             FilmLabPersonalizeColumn(session: session, frame: frame, ids: exportIDs, piece: personalizePiece)
-                .filmLabModePart("personalize")
+                .modifier(FilmLabBlockMountProbe(tag: "personalize"))
+                .filmLabModeBlock("personalize").filmLabColumnSection(.fallback)
         } else if exportColumnShown {
             // The export's choices scroll; its button stays at the column's foot (`FilmLabExportFooter`).
             VStack(spacing: 0) {
@@ -598,9 +601,10 @@ extension DevelopWorkspace {
                     panel.frame(maxWidth: .infinity, alignment: .top)
                 }
                 .scrollIndicators(.hidden)
-                FilmLabExportFooter(frameIDs: exportIDs)
+                FilmLabExportFooter(frameIDs: exportIDs).filmLabColumnCard()
             }
-            .filmLabModePart()
+            .modifier(FilmLabBlockMountProbe(tag: "export"))
+            .filmLabModeBlock("export").filmLabColumnSection(.fallback)
         } else if let mark = watermarkPage {
             WatermarkPage(session: session, placement: mark)
         } else if let layer = maskPage {
@@ -631,11 +635,11 @@ extension DevelopWorkspace {
                 }
             }
             .scrollIndicators(.hidden)
-            .filmLabModePart()
+            .filmLabModeBlock()
         } else {
             // Edit is Adjust — no EngineRouter
             // (its Latitude card, Enlarger and Effects) and no Crop in the column (DevelopInspectorParts.swift).
-            columnAdjust.filmLabModePart()
+            columnAdjust.filmLabModeBlock("grade")
         }
     }
 
@@ -782,6 +786,22 @@ extension DevelopWorkspace {
         guard let i = rows.firstIndex(where: { $0.develop?.frameID == frame.id }) else { return nil }
         let j = i + step
         return rows.indices.contains(j) ? rows[j] : nil
+    }
+}
+
+/// Check-only lifecycle lines are outside the press sampling window, so launch-time remounts are counted too.
+/// Attach inside all card/section wrappers: any wrapper replacing its content emits a disappear/appear pair here.
+private struct FilmLabBlockMountProbe: ViewModifier {
+    let tag: String
+    @State private var owner = UUID()
+    func body(content: Content) -> some View {
+        content
+            .onAppear { log("onAppear") }
+            .onDisappear { log("onDisappear") }
+    }
+    private func log(_ event: String) {
+        guard FilmLabColumnProbe.enabled else { return }
+        FilmLabColumnProbe.entrance("block-mount tag=\(tag) event=\(event) owner=\(owner)", press: CACurrentMediaTime())
     }
 }
 

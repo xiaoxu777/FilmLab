@@ -225,7 +225,7 @@ struct MainWindowLayout: View {
         .overlay(alignment: .top) {
             OwnReads { FilmLabDropNote() }.interfaceScaled(.macPoints).allowsHitTesting(false)
         }
-        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabModeProbe.startIfAsked(model: model); FilmLabModeProbe.startProIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model) }
+        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabCheckArgs.showMisc(); FilmLabModeProbe.startIfAsked(model: model); FilmLabModeProbe.startProIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model) }
         // What a paste just did, over the picture while 冲洗/二级调色/导出 is in front (the library says it in its sidebar).
         .overlay(alignment: .bottom) {
             if develop != nil {
@@ -334,7 +334,7 @@ struct MainWindowLayout: View {
         let browser = MacLibraryBrowser.shared, actions = MacLibraryActions.shared
         return !browser.typing && !browser.modal && router.cover == nil && router.sheets.isEmpty
             && MacShellPath.split(router.path).stacked.isEmpty && MacShellBar.shared.develop?.inCrop != true
-            && !actions.confirmingRemoval && actions.refusal == nil && !MacVariantActions.shared.confirmingDelete
+            && !actions.confirmingRemoval && !actions.removalBusy && actions.refusal == nil && !MacVariantActions.shared.confirmingDelete
             && !FilmLabHome.shared.shown && !FilmLabHome.shared.welcome && FilmLabImport.shared.run == nil
     }
 
@@ -391,11 +391,19 @@ struct MainWindowLayout: View {
                  (.modePersonalize, .personalize), (.modeExport, .export)],
                 id: \.0.rawValue) { key, mode in
             MacShortcutButton(key, enabled: free && WorkspaceMode.shown.contains(mode) && (mode == .library || !rows.isEmpty || dev != nil)) {
-                browser.fullGrid = false
-                if let dev {
-                    if mode == .library { FilmLabMotionFlight.toLibrary(model: model) } else if !dev.inCrop { dev.chooseSurface(mode) }
-                } else if mode != .library {
-                    MacLibraryGo.choose(mode, rows: rows, model: model)
+                // The pill moves on the key, as on a click. 图库 prepares its flight before any browser mutation;
+                // editing modes follow a display opportunity (`FilmLabModeRequest`).
+                FilmLabModeRequest.shared.ask(mode, reduce: FilmLabModeMotion.calm) {
+                    if mode == .library {
+                        FilmLabMotionFlight.toLibrary(model: model)
+                    } else {
+                        browser.fullGrid = false
+                        if let dev {
+                            if !dev.inCrop { dev.chooseSurface(mode) }
+                        } else {
+                            MacLibraryGo.choose(mode, rows: rows, model: model)
+                        }
+                    }
                 }
             }
         }
@@ -409,19 +417,6 @@ struct MainWindowLayout: View {
                     catch { actions.refusal = error.localizedDescription }
                 }
             }
-        }
-        // F2 New Variant, F3 Clone Variant (Capture One's keys on the Mac; PRD-G §3): the Image menu's acts, on the open
-        // frame in 冲洗/编辑, else on the chosen pictures (`MacVariantActions.menuCells`). Refused, the key does nothing
-        // and the Image menu says why.
-        let cells = MacVariantActions.menuCells(model)
-        let variantsFree = free && MacVariantActions.refusal(.new, cells, model: model) == nil
-        MacShortcutButton(.newVariant, enabled: variantsFree) {
-            if MacAppKitEdit.isKeyRepeat { return }
-            MacVariantActions.shared.perform(.new, MacVariantActions.menuCells(model), model: model)
-        }
-        MacShortcutButton(.cloneVariant, enabled: variantsFree) {
-            if MacAppKitEdit.isKeyRepeat { return }
-            MacVariantActions.shared.perform(.clone, MacVariantActions.menuCells(model), model: model)
         }
         MacShortcutButton(.fullScreen, enabled: free) {
             guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow,

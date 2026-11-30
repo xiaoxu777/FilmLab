@@ -17,14 +17,30 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct FilmLabMarkSection: View {
+struct FilmLabMarkSection: View, Equatable {
     let session: OpenFrameSession
     let frame: LibraryFrame
     let width: CGFloat
+    let edit: FrameEdit
+    let shownEdit: FrameEdit
+    let shownMarks: [WatermarkPlacement]
+    let pickedMark: WatermarkPlacement?
+    let typingInput: Bool
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        guard a.session === b.session, a.frame == b.frame, a.width == b.width,
+              a.edit.watermarks == b.edit.watermarks, a.shownMarks == b.shownMarks,
+              a.pickedMark == b.pickedMark, a.typingInput == b.typingInput else { return false }
+        // Only a visible placement pad depends on the film's canvas. Closed watermark
+        // controls/tiles do not read or invalidate for an unrelated film-edge press.
+        guard a.edit.watermarks.contains(where: { $0.on }), !a.shownMarks.isEmpty else { return true }
+        return FilmLabPersonalizeFilmInputs(a.shownEdit, previewOnly: true) == FilmLabPersonalizeFilmInputs(b.shownEdit, previewOnly: true)
+            && a.shownEdit.dateBack == b.shownEdit.dateBack && a.shownEdit.printCrop == b.shownEdit.printCrop
+    }
 
     @Environment(AppServices.self) private var model
     /// The text field is open: no mark is placed yet, or the placed one is being retyped.
-    @State private var typing = false
+    @Binding var typing: Bool
     @State private var text = ""
     @State private var textStyle: FilmLabTextStyle = .print
     @State private var textFace = FilmLabHandwriting.faces[0].id
@@ -42,15 +58,17 @@ struct FilmLabMarkSection: View {
     @FocusState private var textFocused: Bool
 
     private var store: WatermarkStore { model.watermarks }
-    private var marks: [WatermarkPlacement] { session.shownMarks }
+    private var marks: [WatermarkPlacement] { shownMarks }
     private var pro: Bool { !FeatureFlags.simpleWindow }
     /// The placement the controls edit: the picked one, else the topmost.
-    private var current: WatermarkPlacement? { session.pickedMark ?? marks.last }
+    private var displayedCurrent: WatermarkPlacement? { pickedMark ?? marks.last }
+    private var current: WatermarkPlacement? { session.pickedMark ?? session.shownMarks.last }
+    private var displayedAnyOn: Bool { edit.watermarks.contains { $0.on } }
     private var anyOn: Bool { session.edit.watermarks.contains { $0.on } }
 
     var body: some View {
         FilmLabPersonalizeSection(title: L("Watermark"), symbol: "signature", value: summary,
-                                  isOn: Binding(get: { anyOn || typing }, set: { setOn($0) }), id: "watermark") {
+                                  isOn: Binding(get: { displayedAnyOn || typing }, set: { setOn($0) }), id: "watermark") {
             VStack(alignment: .leading, spacing: 12) {
                 tiles
                 uploadButton
@@ -63,8 +81,8 @@ struct FilmLabMarkSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if typing { textRow; textChoices }
-                if let p = current, anyOn {
-                    if pro, marks.count > 1 || WatermarkGeometry.canAdd(to: session.edit.watermarks) { markChips(p) }
+                if let p = displayedCurrent, displayedAnyOn {
+                    if pro, marks.count > 1 || WatermarkGeometry.canAdd(to: edit.watermarks) { markChips(p) }
                     placeRow(p).id("watermark-controls")
                     HStack {
                         Text(L("Drop shadow")).font(Theme.Font.ui(13, .medium))
@@ -124,7 +142,7 @@ struct FilmLabMarkSection: View {
                 textFace = first.id
             }
         }
-        .onChange(of: current?.mark) { _, mark in
+        .onChange(of: displayedCurrent?.mark) { _, mark in
             if typing, let mark, FilmLabTextMark.recipe(of: mark) != nil { editText(mark, focus: false) }
         }
         .onDisappear { cancelText() }
@@ -133,9 +151,9 @@ struct FilmLabMarkSection: View {
 
     /// "© Eric · 右下" under the name: the mark's name, and how many where there are more.
     private var summary: String? {
-        guard let p = current else { return nil }
+        guard let p = displayedCurrent else { return nil }
         let name = store.mark(p.mark)?.name ?? L("Missing")
-        let on = session.edit.watermarks.filter(\.on).count
+        let on = edit.watermarks.filter(\.on).count
         return on > 1 ? name + Fmt.dot + L("\(on) watermarks") : name
     }
 
@@ -175,7 +193,7 @@ struct FilmLabMarkSection: View {
     private var tiles: some View {
         let gap: CGFloat = 8
         let side = floor((width - 32 - gap * 2) / 3)
-        let chosen = anyOn ? current?.mark : nil
+        let chosen = displayedAnyOn ? displayedCurrent?.mark : nil
         return ChipFlow(spacing: gap, lineSpacing: gap) {
             tile(width: side, on: typing, label: L("Text", as: "a watermark of typed words"), id: "text") {
                 Text(verbatim: "Aa").font(.system(size: 22, weight: .semibold, design: .serif)).foregroundStyle(Theme.text)
@@ -288,8 +306,9 @@ struct FilmLabMarkSection: View {
                                     textFace = first.id
                                 }
                                 commitText()
-                            }), title: { $0.label }, height: 36, track: Theme.card, size: 14)
+                            }), title: { $0.label }, height: 36, track: Theme.card, size: 14, personalizeWalk: "textstyle")
                 .accessibilityIdentifier("filmlab.personalize.mark.text.style")
+                .id("filmlab.personalize.walk.textstyle")
             Button { textFocused = false; pickingFont = true } label: {
                 HStack(spacing: 12) {
                     Text(L("Font")).font(Theme.Font.ui(14, .medium))
@@ -461,7 +480,7 @@ struct FilmLabMarkSection: View {
                 .accessibilityLabel(L("Watermark \(i + 1)"))
                 .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
             }
-            if WatermarkGeometry.canAdd(to: session.edit.watermarks), let mark = store.mark(p.mark) ?? store.marks.first {
+            if WatermarkGeometry.canAdd(to: edit.watermarks), let mark = store.mark(p.mark) ?? store.marks.first {
                 Button { add(mark) } label: {
                     Image(systemName: "plus").font(Theme.Font.ui(11, .semibold)).foregroundStyle(Theme.secondaryText)
                         .frame(width: 28, height: 24)
@@ -494,8 +513,8 @@ struct FilmLabMarkSection: View {
     /// under a film edge a 成片 mark's canvas is the whole film, and the pad's places are the picture's, not the
     /// rebate's (a mark is still dragged onto the edge by hand). Made from the edit, so it is there before the
     /// canvas's own stage is.
-    private func ground(_ p: WatermarkPlacement) -> (canvas: CGSize, box: CGRect) {
-        let e = session.shownEdit
+    private func ground(_ p: WatermarkPlacement, using snapshot: FrameEdit? = nil) -> (canvas: CGSize, box: CGRect) {
+        let e = snapshot ?? session.shownEdit
         let finished = DevelopedFrameView.finishedSize(frame: frame, edit: e, model: model, developed: session.developed)
         guard let c = model.watermarkCanvases(frame, edit: e, finished: finished), c.full.width > 0, c.full.height > 0 else {
             let s = session.markCanvas(p)
@@ -508,7 +527,7 @@ struct FilmLabMarkSection: View {
     }
 
     private func placeRow(_ p: WatermarkPlacement) -> some View {
-        let g = ground(p), canvas = g.canvas, box = g.box, a = aspect(p)
+        let g = ground(p, using: shownEdit), canvas = g.canvas, box = g.box, a = aspect(p)
         let spot = FilmLabMarkPlace.spot(of: p, canvas: canvas, box: box, aspect: a)
         let most = min(0.9, WatermarkGeometry.maxSize(canvas: canvas, aspect: a))
         return HStack(alignment: .center, spacing: 14) {
@@ -730,7 +749,7 @@ enum FilmLabTextMark {
                 FilmLabFonts.png(recipe.text, postScriptName: name)
             }.value
         } else if recipe.style == .print {
-            data = png(recipe.text)          // The original renderer below is deliberately unchanged.
+            data = await Task.detached(priority: .userInitiated) { png(recipe.text) }.value
         } else {
             guard let face = FilmLabHandwriting.faces.first(where: { $0.id == recipe.postScriptName }),
                   FilmLabHandwriting.font(face, text: recipe.text, points: 180) != nil else { return nil }
@@ -749,7 +768,7 @@ enum FilmLabTextMark {
     }
 
     /// `words` in the system's semibold face, white, on a transparent ground, a little air around them.
-    static func png(_ words: String) -> Data? {
+    nonisolated static func png(_ words: String) -> Data? {
         let line = String(words.prefix(80))
         var points: CGFloat = 180
         var drawn = NSAttributedString(string: line)

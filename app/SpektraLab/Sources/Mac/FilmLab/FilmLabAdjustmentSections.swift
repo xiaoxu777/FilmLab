@@ -9,13 +9,39 @@ enum FilmLabSectionMotion {
     }
 }
 
+/// Restore the column's layout animation as well as each body's reveal after ShellContent clears it.
+/// Only disclosure values belong here: a reorder's live pointer offset must remain immediate.
+private struct FilmLabFoldAnimation<Value: Equatable>: ViewModifier {
+    let value: Value
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    func body(content: Content) -> some View {
+        content
+            // Reduced motion leaves geometry immediate; each body still owns its opacity fade.
+            .animation(reduce || FilmLabModeMotion.calmCheck ? nil : FilmLabSectionMotion.animation(false), value: value)
+            .transaction { $0.disablesAnimations = false }
+    }
+}
+
+extension View {
+    func filmLabFoldAnimation<Value: Equatable>(value: Value) -> some View {
+        modifier(FilmLabFoldAnimation(value: value))
+    }
+}
+
 /// Measure the content at its natural height, then reveal that height from the header down.
-/// One transition scalar drives layout and opacity: no GeometryReader -> State feedback each frame.
+/// This layout stays in the stack while closing. A removal transition's outgoing drawing no longer
+/// reserves a place there, even when its modifier is animating a layout inside that drawing.
 private struct FilmLabRevealLayout: Layout {
     var progress: CGFloat
+    var fadeOnly: Bool
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let size = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
-        return CGSize(width: proposal.width ?? size.width, height: size.height * max(0, min(1, progress)))
+        return CGSize(width: proposal.width ?? size.width,
+                      height: size.height * (fadeOnly ? 1 : max(0, min(1, progress))))
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, anchor: .topLeading,
@@ -23,35 +49,63 @@ private struct FilmLabRevealLayout: Layout {
     }
 }
 
-private struct FilmLabReveal: AnimatableModifier {
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-    func body(content: Content) -> some View {
-        FilmLabRevealLayout(progress: progress) { content }
-            .clipped().opacity(Double(progress))
-    }
-}
-
 struct FilmLabFoldBody<Content: View>: View {
     let open: Bool
     @ViewBuilder var content: () -> Content
     @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var mounted: Bool
+    @State private var progress: CGFloat
+    @State private var visit = 0
+
+    init(open: Bool, @ViewBuilder content: @escaping () -> Content) {
+        self.open = open; self.content = content
+        _mounted = State(initialValue: open)
+        _progress = State(initialValue: open ? 1 : 0)
+    }
+
+    private var fadeOnly: Bool { reduce || FilmLabModeMotion.calmCheck }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if open {
+        FilmLabRevealLayout(progress: progress, fadeOnly: fadeOnly) {
+            if mounted {
                 VStack(spacing: 0, content: content)
-                    .transition(reduce || FilmLabModeMotion.calmCheck ? .opacity
-                        : .modifier(active: FilmLabReveal(progress: 0), identity: FilmLabReveal(progress: 1)))
+                    // Keep controls at their natural height; only the outer layout and clip fold.
+                    .transaction { $0.animation = nil }
+                    .geometryGroup()
+                    .transition(.identity)
             }
         }
+        .clipped()
+        .opacity(Double(max(0, min(1, progress))))
         .allowsHitTesting(open)
         .accessibilityHidden(!open)
-        .animation(FilmLabSectionMotion.animation(reduce), value: open)
+        .animation(FilmLabSectionMotion.animation(reduce), value: progress)
         // The kept stock panel disables inherited animations. Restore only this value-scoped disclosure.
         .transaction { $0.disablesAnimations = false }
+        .onChange(of: open) { _, next in reveal(next) }
+        .onChange(of: fadeOnly) { _, _ in reveal(open) }
+    }
+
+    private func reveal(_ next: Bool) {
+        visit += 1
+        let closingVisit = visit
+        // Mount before animating, without an insertion transition. The retained layout already has
+        // progress zero, so it can measure the new content at full height without exposing it.
+        if next {
+            var immediate = Transaction(animation: nil)
+            immediate.disablesAnimations = true
+            withTransaction(immediate) { mounted = true }
+        }
+        withAnimation(FilmLabSectionMotion.animation(reduce), completionCriteria: .removed) {
+            progress = next ? 1 : 0
+        } completion: {
+            // A close reversed halfway must never unmount the reopened controls. Use the animation's
+            // actual completion, not a timer, and invalidate old completions on every new target.
+            guard !next, visit == closingVisit, progress == 0 else { return }
+            var immediate = Transaction(animation: nil)
+            immediate.disablesAnimations = true
+            withTransaction(immediate) { mounted = false }
+        }
     }
 }
 
@@ -119,6 +173,8 @@ private struct FilmLabAdjustmentCard: ViewModifier {
             }
             // A background, never a clip: controls retain their hit areas and shadows.
             .padding(.leading, nested ? 12 : 4).padding(.trailing, 4).padding(.vertical, 3)
+            // switch6's per-card entrance when the column changes mode; inert otherwise.
+            .filmLabColumnCard()
     }
 }
 

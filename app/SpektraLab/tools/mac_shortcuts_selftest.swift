@@ -3,7 +3,20 @@ import UIKit
 
 // Compile the production registry with minimal page/focus stand-ins; this exercises ownership,
 // modifier identity and dispatch guards, independently of the live responder-chain gate.
-func L(_ text: String) -> String { text }
+func L(_ text: String, as sense: String = "") -> String { text }
+// Exercise the registry and catalogue directly; no page or display-frame loop is mounted.
+@MainActor enum AfterFrame { static func run(after: Int, _ action: @escaping () -> Void) {} }
+enum FilmLabFlag {
+    case pick, reject
+    var title: String { self == .pick ? L("Kept") : L("Rejected") }
+}
+enum MacWords { static func rating(_ value: Int) -> String { "Rating \(value)" } }
+@MainActor enum FilmLabCheckArgs { static let menuDump: String? = nil }
+@MainActor enum FilmLabUpdateMenu { static func insert(into builder: UIMenuBuilder) {} }
+enum Log {
+    enum Category { case library }
+    static func warn(_ category: Category, _ text: String, _ fields: [String: String]) {}
+}
 @MainActor enum MacKeyFocus {
     static var editingField: UIView? { nil }
     static var commitEditing: (() -> Void)?
@@ -66,17 +79,52 @@ func L(_ text: String) -> String { text }
         registry.perform(command("+", .command)); registry.perform(command("=", .command))
         expect(Array(hits.suffix(2)) == ["zoom", "zoom"], "canonical shortcut and keyboard-layout alias dispatch the same action")
         expect(Set(MacShortcut.column.bindings).isDisjoint(with: MacShortcut.browser.bindings), "approved Browser and column bindings do not collide")
-        // PRD-G: Capture One's F2 New Variant and F3 Clone Variant, and no other binding of the app's on either key.
-        let variantKeys = Set(MacShortcut.newVariant.bindings + MacShortcut.cloneVariant.bindings)
-        let others = MacShortcut.allCases.filter { $0 != .newVariant && $0 != .cloneVariant }.flatMap(\.bindings)
-        expect(MacShortcut.newVariant.bindings == [MacKeySpec(input: UIKeyCommand.f2)] && MacShortcut.cloneVariant.bindings == [MacKeySpec(input: UIKeyCommand.f3)]
-               && variantKeys.isDisjoint(with: others), "F2 is New Variant, F3 Clone Variant, and nothing else has either")
-        let variant = UUID()
-        registry.register(variant, entry: .init(specs: MacShortcut.newVariant.bindings, title: "New Variant", enabled: true, action: { hits.append("new variant") }))
-        registry.perform(command(UIKeyCommand.f2))
-        expect(hits.last == "new variant" && registry.keyCommands.contains { $0.input == UIKeyCommand.f2 && $0.modifierFlags.isEmpty },
-               "F2 with no modifier reaches New Variant, and is a key command of the window's")
-        registry.unregister(variant)
+        let appBindings = MacShortcut.allCases.flatMap(\.bindings)
+        expect(!MacShortcut.allCases.contains { ["newVariant", "cloneVariant"].contains($0.rawValue) }
+               && !appBindings.contains { [UIKeyCommand.f2, UIKeyCommand.f3].contains($0.input) },
+               "variant commands and F2/F3 are absent from the shortcut catalogue")
+        expect(MacShortcut.lightTable.bindings.isEmpty, "Go owns Light Table's ⇧⌘L; the registry has no duplicate binding")
+        expect(MacShortcut.allCases.filter { $0.bindings.contains(MacKeySpec(input: "p")) } == [.tableLoupe],
+               "plain P is not a Light Table mode key; its loupe keeps its shipped binding")
+        let catalogue = MacShortcutCatalogue.Group.allCases.map { ($0, MacShortcutCatalogue.rows($0)) }
+        func group(_ title: String, _ specs: [MacKeySpec]) -> MacShortcutCatalogue.Group {
+            MacShortcutCatalogue.location(title: title, specs: specs, catalogue: catalogue)?.0 ?? .windows
+        }
+        expect(MacShortcutCatalogue.Group.allCases.map(\.rawValue) == ["modes", "selection", "viewing", "developing", "clipboard", "exporting", "windows"],
+               "shortcut groups keep catalogue order, not alphabetical order")
+        let table = MacShortcutCatalogue.rows(.modes).first { $0.id == "table" }
+        expect(table?.keys == ["⇧⌘L"] && table?.proOnly == true, "Light Table's Go-menu key remains visible in settings")
+        let previewKey = MacKeySpec(input: "p", flags: [.command, .alternate])
+        expect(!appBindings.contains(previewKey) && group(L("Preview"), [previewKey]) == .viewing,
+               "library preview uses free ⌥⌘P; Paste All retains ⌥⌘V")
+        let clashingCatalogue = catalogue.map { group, rows in
+            (group, rows.map { row in
+                row.id == "preview" ? MacShortcutCatalogue.Row(id: row.id, title: row.title, specs: [], keys: ["⌥⌘V"]) : row
+            })
+        }
+        expect(MacShortcutCatalogue.location(title: L("Preview"), specs: MacShortcut.pasteAll.bindings, catalogue: clashingCatalogue)?.0 == .viewing,
+               "preview title wins over Paste All's identical ⌥⌘V specs")
+        expect(group(MacShortcut.pasteAll.title, MacShortcut.pasteAll.bindings) == .clipboard,
+               "Paste All keeps its clipboard group despite the older preview key clash")
+        for key in [MacShortcut.libraryTab, .filtersTab, .infoTab] {
+            expect(group(key.title, key.bindings) == .windows, "\(key) is a window tab, not a similarly titled mode")
+        }
+        for key in [MacShortcut.modeLibrary, .modeDevelop, .modeGrading, .modePersonalize, .modeExport] {
+            expect(group(key.title, key.bindings) == .modes, "\(key) keeps its mode group")
+        }
+        expect(group(FilmLabFlag.pick.title + " (P / Z)", [.init(input: "p"), .init(input: "z")]) == .selection,
+               "the pick title's alias and matching keys locate its selection row")
+        expect(group(L("Select None"), [.init(input: UIKeyCommand.inputEscape)]) == .selection
+               && group(MacShortcut.selectNone.title, MacShortcut.selectNone.bindings) == .selection,
+               "Escape and ⇧⌘A share the Select None row")
+        expect(group(L("Cancel"), [.init(input: UIKeyCommand.inputEscape)]) == .windows,
+               "dialog Cancel does not borrow the mask tool's bare Escape group")
+        expect(group("Dialog confirm", [.init(input: "\r"), .init(input: "\u{3}")]) == .windows,
+               "bare Return aliases fall back to Window when their title has no row")
+        expect(group(MaskKey.putDown.title, MaskKey.putDown.specs) == .developing,
+               "the mask tool's own Escape title still matches its developing row")
+        expect(group("Unlisted crop title", MacShortcut.crop.bindings) == .developing,
+               "non-dialog commands retain the exact-specs fallback")
         let identities = registry.keyCommands.compactMap { $0.propertyList as? String }
         expect(identities.count == registry.keyCommands.count && Set(identities).count == identities.count,
                "menu commands sharing a selector have unique non-nil identities")
@@ -92,14 +140,16 @@ func L(_ text: String) -> String { text }
         registry.unregister(page)
         // ⌘C and ⌘V are Copy and Paste Settings (2026-11-05), and Edit's Copy and Paste own those keys: the
         // registry answers them by the standard selectors, so a field being edited keeps its own.
-        let copy = UUID(), choosing = UUID(), paste = UUID()
+        let copy = UUID(), choosing = UUID(), paste = UUID(), pasteChoosing = UUID()
         registry.register(copy, entry: .init(specs: MacShortcut.copy.bindings, title: "Copy", enabled: true, action: { hits.append("copy") }))
         registry.register(choosing, entry: .init(specs: MacShortcut.copyChoosing.bindings, title: "Copy…", enabled: true, action: { hits.append("sheet") }))
         registry.register(paste, entry: .init(specs: MacShortcut.paste.bindings, title: "Paste", enabled: true, action: { hits.append("paste") }))
+        registry.register(pasteChoosing, entry: .init(specs: MacShortcut.pasteChoosing.bindings, title: "Paste…", enabled: true, action: { hits.append("paste-sheet") }))
         expect(MacShortcut.copy.bindings == [MacKeySpec(input: "c", flags: .command)]
                && MacShortcut.copyChoosing.bindings == [MacKeySpec(input: "c", flags: [.command, .shift])]
-               && MacShortcut.paste.bindings == [MacKeySpec(input: "v", flags: .command), MacKeySpec(input: "v", flags: [.command, .shift])],
-               "⌘C copies, ⇧⌘C asks on the sheet, ⌘V and ⇧⌘V paste")
+               && MacShortcut.paste.bindings == [MacKeySpec(input: "v", flags: .command)]
+               && MacShortcut.pasteChoosing.bindings == [MacKeySpec(input: "v", flags: [.command, .shift])],
+               "⌘C copies and ⌘V pastes; ⇧⌘C and ⇧⌘V open their choice panels")
         let copyKey = registry.keyCommands.first { $0.input == "c" && $0.modifierFlags == .command }
         let pasteKey = registry.keyCommands.first { $0.input == "v" && $0.modifierFlags == .command }
         let aliasKey = registry.keyCommands.first { $0.input == "v" && $0.modifierFlags == [.command, .shift] }
@@ -111,7 +161,7 @@ func L(_ text: String) -> String { text }
         registry.performStandard(#selector(UIResponder.copy(_:)))
         registry.performStandard(#selector(UIResponder.paste(_:)))
         registry.perform(command("c", [.command, .shift])); registry.perform(command("v", [.command, .shift]))
-        expect(Array(hits.suffix(4)) == ["copy", "paste", "sheet", "paste"], "Edit's Copy and Paste reach the settings; the shifted keys too")
+        expect(Array(hits.suffix(4)) == ["copy", "paste", "sheet", "paste-sheet"], "Edit's Copy and Paste reach the settings; shifted keys open the panels")
         let before = hits.count
         MacLibraryBrowser.shared.typing = true
         expect(!registry.canPerformStandard(#selector(UIResponder.copy(_:))) && !registry.canPerformStandard(#selector(UIResponder.paste(_:))),

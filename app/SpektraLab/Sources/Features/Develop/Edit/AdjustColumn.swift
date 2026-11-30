@@ -89,6 +89,7 @@ struct AdjustColumn: View {
     /// What follows the tools, scrolling with them: 二级调色's effects on the Mac (`DevelopWorkspace.gradingHasEffects`).
     var tail: AnyView? = nil
     private var layout: AdjustLayout { .shared }
+    @AppStorage("filmlab.grade.filmFormat.collapsed") private var filmFormatFolded = true
     @Environment(\.accessibilityReduceMotion) private var reduce
 
     /// The section being dragged, and how far its layout place has moved under the pointer so far (the heights
@@ -114,6 +115,9 @@ struct AdjustColumn: View {
                     if let tail { tail }
                     Rectangle().fill(Theme.rule).frame(height: 0.5)
                 }
+                .filmLabFoldAnimation(value: layout.open)
+                // The effects tail shares this stack with the tools; animate its sibling positions too.
+                .filmLabFoldAnimation(value: [filmFormatFolded, DevelopPanelPrefs.shared.effectsCollapsed])
                 .frame(maxWidth: .infinity, alignment: .top)
                 .padding(.bottom, 12)
             }

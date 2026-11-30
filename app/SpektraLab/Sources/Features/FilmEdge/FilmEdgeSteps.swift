@@ -375,7 +375,8 @@ struct EdgeStepPanel: View {
                 if showsColour {
                     SegmentedSwitch(options: FilmEdgeHoles.allCases,
                                     selection: Binding(get: { edge.holes }, set: { set(\.holes, $0) }),
-                                    title: \.label, segmentWidth: 92, track: Theme.card)
+                                    title: \.label, segmentWidth: 92, track: Theme.card, personalizeWalk: "holes")
+                    .id("filmlab.personalize.walk.holes")
                         .accessibilityIdentifier("film-edge.holes")
                         .leading(16).top(42)
                 }
@@ -389,7 +390,8 @@ struct EdgeStepPanel: View {
                 DrawnText(has ? edge.holes.label : L("None"), 13, .medium, Theme.secondaryText).trailingInset(16).baseline(26)
                 SegmentedSwitch(options: FilmEdgeHoles.allCases,
                                 selection: Binding(get: { edge.holes }, set: { set(\.holes, $0) }),
-                                title: \.label, segmentWidth: 92, track: Theme.card)
+                                title: \.label, segmentWidth: 92, track: Theme.card, personalizeWalk: "holes")
+                    .id("filmlab.personalize.walk.holes")
                     .rowEnabled(has)
                     .accessibilityHint(has ? "" : holesNote(has))
                     .leading(16).top(42)
@@ -659,6 +661,10 @@ struct DateStepPanel: View {
     /// the three, and no title or switch of its own, which are the column's section header's.
     /// `control` is not read there.
     var flat = false
+    /// 个性化 renders a value snapshot, but delayed ruler/probe actions must read today's value.
+    /// Read this binding only inside control getters/actions, so the picture subtree observes no session edit.
+    var liveDraft: Binding<FrameEdit>? = nil
+    private var liveBack: DateBackSettings { (liveDraft?.wrappedValue ?? draft).dateBack }
 
     @Environment(AppServices.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -735,6 +741,7 @@ struct DateStepPanel: View {
                                    sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height),
                                    framing: film.framing, pointSize: max(size.width, size.height),
                                    ink: EdgeLook.of(draft.params.filmStock).ink(on: edge.format))
+                        .equatable()
                 }
             }
         } else {
@@ -760,12 +767,22 @@ struct DateStepPanel: View {
             .id("date-position")
     }
 
+    private func setDateValue<T>(_ path: WritableKeyPath<DateBackSettings, T>, _ value: T) {
+        if let liveDraft {
+            var edit = liveDraft.wrappedValue
+            edit.dateBack[keyPath: path] = value
+            liveDraft.wrappedValue = edit
+        } else {
+            draft.dateBack[keyPath: path] = value
+        }
+        changed()
+    }
+
     private var cornerBinding: Binding<DateBackCorner> {
-        Binding(get: { back.corner }, set: { c in
+        Binding(get: { liveBack.corner }, set: { c in
             // Also guard the write: a disappearing row may still have a gesture in flight.
-            guard hasCorner, c != back.corner else { return }
-            draft.dateBack.corner = c
-            changed()
+            guard hasCorner, c != liveBack.corner else { return }
+            setDateValue(\.corner, c)
         })
     }
 
@@ -779,10 +796,9 @@ struct DateStepPanel: View {
 
     private var sizeRuler: some View {
         DateBackRuler(frame: frame, control: .size,
-                 value: Binding(get: { back.size }, set: { v in
-                     guard v != back.size else { return }
-                     draft.dateBack.size = v
-                     changed()
+                 value: Binding(get: { liveBack.size }, set: { v in
+                     guard v != liveBack.size else { return }
+                     setDateValue(\.size, v)
                  }),
                  range: DateBackSettings.sizeRange, editing: editing)
             .padding(.horizontal, Theme.Metric.margin)
@@ -793,10 +809,9 @@ struct DateStepPanel: View {
     private var brightnessRuler: some View {
         // 1× is the date's own 3.5 EV, as every edit before it; the data line shares the lamp.
         DateBackRuler(frame: frame, control: .brightness,
-                 value: Binding(get: { back.brightness }, set: { v in
-                     guard v != back.brightness else { return }
-                     draft.dateBack.brightness = v
-                     changed()
+                 value: Binding(get: { liveBack.brightness }, set: { v in
+                     guard v != liveBack.brightness else { return }
+                     setDateValue(\.brightness, v)
                  }),
                  range: FilmEdgeSettings.brightnessRange, editing: editing)
             .padding(.horizontal, Theme.Metric.margin)

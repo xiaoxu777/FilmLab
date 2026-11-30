@@ -238,12 +238,12 @@ struct DevelopWorkspace: View {
                     // (the presets), then the file and where it goes (`ExportModeSection`); the button is the column's
                     // pinned foot (`FilmLabExportFooter`). 片边, 日期后背, the film's 尺寸 and the watermark are 个性化's
                     // (`FilmLabPersonalizeColumn`, `personalizePiece`).
-                    ExportModeSection(frameIDs: exportIDs, part: .presets)
+                    ExportModeSection(frameIDs: exportIDs, part: .presets).filmLabColumnCard()
                     // Remove anti-halation layer, then Grain and Halation with the other effects under their own
                     // folding header (`wideFormatTail`, `wideEffects`): on the Mac they are 二级调色's
                     // (`gradingHasEffects`).
-                    if !FeatureFlags.simpleWindow, !Self.gradingHasEffects { wideFormatTail.rowEnabled(session.edit.appliesFilm) }
-                    ExportModeSection(frameIDs: exportIDs, part: .details)
+                    if !FeatureFlags.simpleWindow, !Self.gradingHasEffects { wideFormatTail.rowEnabled(session.edit.appliesFilm).filmLabColumnCard() }
+                    ExportModeSection(frameIDs: exportIDs, part: .details).filmLabColumnCard()
                 }
                 .padding(.bottom, 12)
             }

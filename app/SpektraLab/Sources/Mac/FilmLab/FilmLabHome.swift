@@ -32,19 +32,156 @@ final class FilmLabHome {
     var shown = !CommandLine.arguments.contains("--no-home")
     /// The welcome tour is over the window: the first launch, or asked for again (Help, the home page), or a check's
     /// launch (`--filmlab-welcome PAGE`, `WelcomeCheck`).
-    var welcome = WelcomeCheck.on || !UserDefaults.standard.bool(forKey: FilmLabHome.welcomedKey)
-
-    func finishWelcome() {
-        // A check's tour leaves the settings as it found them.
-        if !WelcomeCheck.on { UserDefaults.standard.set(true, forKey: Self.welcomedKey) }
-        withAnimation(.easeInOut(duration: 0.45)) { welcome = false }
+    var welcome = WelcomeCheck.on || !UserDefaults.standard.bool(forKey: FilmLabHome.welcomedKey) {
+        didSet {
+            if welcome && !oldValue {
+                holdEntrance()
+                FilmLabOpening.shared.replay()
+            }
+        }
     }
 
-    func showHome() { withAnimation(.easeInOut(duration: 0.3)) { shown = true } }
+    /// A run belongs to a visible visit, not to a view's lifetime (the greeting keeps the root mounted).
+    private(set) var entrance = 0
+    private(set) var entrancePlayed = false
+    private(set) var entranceLong = true
+    @ObservationIgnored private var hasEntered = false
+    @ObservationIgnored private var leavingWelcome = false
+    @ObservationIgnored private var entranceTask: Task<Void, Never>?
+    @ObservationIgnored private var returnCheckStarted = false
+    @ObservationIgnored private var returnCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var replayCheckStarted = false
+    @ObservationIgnored private var replayCheckTask: Task<Void, Never>?
+
+    /// The footer is last in reading order and reports the animation's actual removed completion,
+    /// including its stagger/spring. The check survives the one-second unmount of the home view.
+    func entranceFinished(run: Int, hasSelectedProject: @escaping @MainActor () -> Bool) {
+        guard entrance == run, entrancePlayed, shown, !welcome else { return }
+        FilmLabOpening.shared.log("home entrance finished; long=\(entranceLong); run=\(run)")
+        armReplayCheck()
+        guard !returnCheckStarted,
+              let seconds = FilmLabCheckArgs.value("--filmlab-home-return-after").flatMap(Double.init),
+              seconds.isFinite, seconds >= 0 else { return }
+        returnCheckStarted = true
+        FilmLabOpening.shared.log("home return check armed; \(seconds)s after first completed entrance")
+        returnCheckTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self else { return }
+            guard self.shown, !self.welcome, hasSelectedProject() else {
+                FilmLabOpening.shared.log("home return check skipped; shown=\(self.shown), welcome=\(self.welcome), selectedProject=\(hasSelectedProject())")
+                return
+            }
+            FilmLabOpening.shared.log("home return check hideHome(); selected project present")
+            self.hideHome()
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !self.shown, !self.welcome, hasSelectedProject() else {
+                FilmLabOpening.shared.log("home return check showHome skipped; home/tour/selected project changed")
+                return
+            }
+            FilmLabOpening.shared.log("home return check showHome(); short entrance nominal <=0.35s, slow=\(HomeEntranceMotion.slow)")
+            self.showHome()
+        }
+    }
+
+    private func armReplayCheck() {
+        guard !replayCheckStarted,
+              let seconds = FilmLabCheckArgs.value("--filmlab-home-replay-after").flatMap(Double.init),
+              seconds.isFinite, seconds >= 0 else { return }
+        replayCheckStarted = true
+        FilmLabOpening.shared.log("home replay check armed; \(seconds)s after first settled entrance")
+        replayCheckTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            // At S=0 the first entrance can finish before the launch lease's last backdrop turn.
+            while FilmLabOpening.shared.active {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            }
+            guard let self, self.shown, !self.welcome else { return }
+            FilmLabOpening.shared.log("home replay check fired")
+            self.welcome = true
+        }
+    }
+
+    func finishWelcome() {
+        guard welcome else { return }
+        // A check's tour leaves the settings as it found them.
+        if !WelcomeCheck.on && !FilmLabOpening.shared.replaying { UserDefaults.standard.set(true, forKey: Self.welcomedKey) }
+        leavingWelcome = true
+        let waiting = entrance
+        withAnimation(.easeInOut(duration: 0.45), completionCriteria: .removed) {
+            welcome = false
+        } completion: { [self] in
+            guard entrance == waiting else { return }
+            leavingWelcome = false
+            playEntrance()
+        }
+    }
+
+    /// The immersive opening owns dismissal. Prepare behind its invisible surface, then start the
+    /// long entrance on the exact turn that the restored normal window starts fading into view.
+    func openingWelcome(reveal: Bool) {
+        if !reveal {
+            if !WelcomeCheck.on && !FilmLabOpening.shared.replaying { UserDefaults.standard.set(true, forKey: Self.welcomedKey) }
+            holdEntrance()
+            leavingWelcome = true
+            withAnimation(nil) { welcome = false }
+        } else {
+            leavingWelcome = false
+            entranceTask?.cancel()
+            entranceTask = nil
+            guard shown, !welcome, !entrancePlayed else { return }
+            entranceLong = true
+            entrance += 1
+            entrancePlayed = true
+            hasEntered = true
+        }
+    }
+
+    func showHome() {
+        guard !shown else { return }
+        holdEntrance()
+        // Mount at the start position. The modules own the motion, including Reduce Motion's plain fades.
+        withAnimation(nil) { shown = true }
+        // Also covers a return that interrupts the old page's removal before SwiftUI calls onAppear again.
+        homeAppeared()
+    }
     /// The home page goes, and 新建项目's sheet with it: a project opened leaves nothing of the page behind.
     func hideHome() {
+        entranceTask?.cancel()
+        entranceTask = nil
+        entrance += 1
+        leavingWelcome = false
         if FilmLabNewProject.shared.shown { FilmLabNewProject.shared.close() }
         withAnimation(.easeInOut(duration: 0.3)) { shown = false }
+    }
+
+    func homeAppeared() {
+        guard !leavingWelcome else { return }
+        playEntrance()
+    }
+
+    private func holdEntrance() {
+        entranceTask?.cancel()
+        entranceTask = nil
+        entrance += 1
+        leavingWelcome = false
+        entranceLong = !hasEntered
+        withAnimation(nil) { entrancePlayed = false }
+    }
+
+    private func playEntrance() {
+        guard shown, !welcome, !entrancePlayed, entranceTask == nil else { return }
+        entranceLong = !hasEntered
+        entrance += 1
+        let run = entrance
+        entranceTask = Task { @MainActor in
+            // Commit an invisible first frame before changing the flag, even on an ordinary launch.
+            do { try await Task.sleep(for: .seconds(HomeEntranceMotion.startDelay * HomeEntranceMotion.slow)) }
+            catch { return }
+            guard entrance == run, shown, !welcome else { return }
+            entrancePlayed = true
+            hasEntered = true
+            entranceTask = nil
+        }
     }
 
     /// 普通版 or 专业版. Turning 专业版 off while 编辑 is in front goes to 冲洗 (编辑 is 专业版's).
@@ -119,11 +256,82 @@ struct FilmLabHomeButton: View {
 
 // MARK: - the home page
 
+@MainActor private enum HomeEntranceMotion {
+    static let slow: Double = {
+        guard let n = FilmLabCheckArgs.value("--filmlab-home-slow").flatMap(Double.init), n.isFinite, n > 0 else { return 1 }
+        return n
+    }()
+    static let startDelay = 0.016
+    static let launchDuration = 0.55
+    static let returnDuration = 0.3
+    static let fadeDuration = 0.25
+    static let insertionDuration = 0.18
+    static let launchStep = 0.05
+    static let returnStep = 0.018
+    // Include the initial frame and stagger in the 0.9 s / 0.35 s nominal envelopes.
+    // The return uses a finite ease-out, so a spring's settling tail cannot overrun its 0.35 s budget.
+    static let launchDelayBudget = 0.334
+    static let returnDelayBudget = 0.034
+    static let lastProjectIndex = 10
+
+    static func delay(index: Int, lastIndex: Int, long: Bool) -> Double {
+        // Keep reading order, but compress the step when the spring plus the stagger would overrun the visit.
+        let step = min(long ? launchStep : returnStep,
+                       (long ? launchDelayBudget : returnDelayBudget) / Double(max(lastIndex, 1)))
+        return Double(min(index, lastIndex)) * step * slow
+    }
+}
+
+private struct HomeEntrance: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    let index: Int
+    let lastIndex: Int
+    let played: Bool
+    let long: Bool
+    var finished: (() -> Void)? = nil
+    @State private var mounted = false
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        let calm = reduce || UIAccessibility.isReduceMotionEnabled || FilmLabSpring.calmCheck
+        let duration = (long ? HomeEntranceMotion.launchDuration : HomeEntranceMotion.returnDuration) * HomeEntranceMotion.slow
+        let motion: Animation = calm ? .easeOut(duration: HomeEntranceMotion.fadeDuration * HomeEntranceMotion.slow)
+            : long ? .spring(duration: duration, bounce: 0.22) : .easeOut(duration: duration)
+        content
+            .opacity(visible ? 1 : 0)
+            .offset(y: visible || calm ? 0 : MacMetric.pt(long ? 12 : 6))
+            // A lazy card born after this flag changed is already at rest; no per-card onAppear timer.
+            .onChange(of: played, initial: true) { _, played in
+                if !mounted {
+                    mounted = true
+                    if played {
+                        visible = true
+                        finished?()
+                        return
+                    }
+                }
+                guard played else {
+                    var reset = Transaction(animation: nil)
+                    reset.disablesAnimations = true
+                    withTransaction(reset) { visible = false }
+                    return
+                }
+                withAnimation(motion.delay(HomeEntranceMotion.delay(index: index, lastIndex: lastIndex, long: long)),
+                              completionCriteria: .removed) { visible = true } completion: { finished?() }
+            }
+    }
+}
+
+private extension View {
+    func homeEntrance(index: Int, lastIndex: Int, played: Bool, long: Bool, finished: (() -> Void)? = nil) -> some View {
+        modifier(HomeEntrance(index: index, lastIndex: lastIndex, played: played, long: long, finished: finished))
+    }
+}
+
 struct FilmLabHomeView: View {
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
     @State private var refused: String?
-    @State private var appeared = false
 
     private var home: FilmLabHome { .shared }
 
@@ -131,6 +339,8 @@ struct FilmLabHomeView: View {
         let store = MacLibraryUI.store(model)
         let projects = store.sources.filter { $0.kind != .appLibrary }
             .sorted { ($0.openedAt ?? $0.addedAt) > ($1.openedAt ?? $1.addedAt) }
+        let footerIndex = projects.isEmpty ? 2 : min(4 + projects.count, HomeEntranceMotion.lastProjectIndex + 1)
+        let entranceRun = home.entrance
         ZStack {
             // Design A: the plain graphite ground, no moving glow (2026-11-24).
             Theme.background.ignoresSafeArea()
@@ -138,9 +348,11 @@ struct FilmLabHomeView: View {
                 header(store, hasProjects: !projects.isEmpty)
                     .padding(.horizontal, MacMetric.pt(40))
                     .padding(.top, MacMetric.pt(26))
+                    .homeEntrance(index: 0, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                 if projects.isEmpty {
                     emptyState(store)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .homeEntrance(index: 1, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                 } else {
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: MacMetric.pt(24)) {
@@ -149,18 +361,19 @@ struct FilmLabHomeView: View {
                                 if let last = projects.first {
                                     HomeContinueCard(source: last, open: { open(last, store) })
                                         .layoutPriority(1)
+                                        .homeEntrance(index: 1, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                                 }
                                 newRollCard(store)
                                     .frame(minWidth: MacMetric.pt(260), maxWidth: MacMetric.pt(380))
+                                    .homeEntrance(index: 2, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                             }
                             .fixedSize(horizontal: false, vertical: true)
-                            .opacity(appeared ? 1 : 0)
-                            .animation(.easeOut(duration: 0.35), value: appeared)
                             HStack(alignment: .firstTextBaseline, spacing: MacMetric.pt(8)) {
                                 Text(L("All projects")).font(MacMetric.font(15, .bold)).foregroundStyle(Theme.text)
                                 Text("\(projects.count)").font(MacMetric.font(12)).monospacedDigit().foregroundStyle(Theme.dim)
                                 Spacer(minLength: 0)
                             }
+                            .homeEntrance(index: 3, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: MacMetric.pt(200), maximum: MacMetric.pt(300)),
                                                          spacing: MacMetric.pt(16))],
                                       alignment: .leading, spacing: MacMetric.pt(20)) {
@@ -172,10 +385,11 @@ struct FilmLabHomeView: View {
                                         // Its frame, in the window's points: a drag over it is told by where it is (`FilmLabDrop`).
                                         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { FilmLabDrop.shared.cards[source.id] = $0 }
                                         .onDisappear { FilmLabDrop.shared.cards[source.id] = nil }
-                                        .opacity(appeared ? 1 : 0)
-                                        .offset(y: appeared ? 0 : 14)
-                                        .animation(.spring(duration: 0.5, bounce: 0.2).delay(0.03 * Double(min(i, 12))),
-                                                   value: appeared)
+                                        .homeEntrance(index: min(4 + i, HomeEntranceMotion.lastProjectIndex), lastIndex: footerIndex,
+                                                      played: home.entrancePlayed, long: home.entranceLong)
+                                        // A new identity inserted by an import fades without resetting the visit. Lazy mounting of
+                                        // an existing ForEach identity on scroll does not insert a new project.
+                                        .transition(.opacity.animation(.easeOut(duration: HomeEntranceMotion.insertionDuration * HomeEntranceMotion.slow)))
                                 }
                             }
                         }
@@ -187,6 +401,9 @@ struct FilmLabHomeView: View {
                 footer(store)
                     .padding(.horizontal, MacMetric.pt(40))
                     .padding(.bottom, MacMetric.pt(22))
+                    .homeEntrance(index: footerIndex, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong) {
+                        home.entranceFinished(run: entranceRun, hasSelectedProject: { store.selectedSource != nil })
+                    }
             }
             // Under 新建项目's sheet the page is neither pressed nor read: a press meant for the sheet (its ×, by
             // VoiceOver or Accessibility Keyboard) never lands on a card under it.
@@ -200,7 +417,7 @@ struct FilmLabHomeView: View {
             }
         }
         .onAppear {
-            appeared = true
+            home.homeAppeared()
             // A check's launch, for `--capture-window`: the sheet with a folder in it, or the first card lit as a drag lights it.
             if let path = FilmLabCheckArgs.value("--filmlab-newproject") {
                 FilmLabNewProject.shared.open(with: [URL(fileURLWithPath: path, isDirectory: true)])
@@ -226,20 +443,16 @@ struct FilmLabHomeView: View {
                     .font(MacMetric.font(12)).foregroundStyle(Theme.dim).lineLimit(1)
             }
             Spacer(minLength: MacMetric.pt(16))
-            if store.selectedSource != nil {
-                Button { home.hideHome() } label: {
-                    HStack(spacing: MacMetric.pt(6)) {
-                        Text(L("Back to Library")).font(MacMetric.font(12.5, .medium))
-                        Text("esc").font(MacMetric.font(10.5)).foregroundStyle(Theme.dim)
-                    }
-                    .foregroundStyle(Theme.text)
-                    .padding(.horizontal, MacMetric.pt(12)).frame(height: MacMetric.pt(30))
-                    .background(RoundedRectangle(cornerRadius: MacMetric.pt(8), style: .continuous).fill(Theme.card))
-                    .contentShape(Rectangle())
-                }
+        }
+        .background {
+            if store.selectedSource != nil, !home.welcome {
+                Button(action: { home.hideHome() }) { Color.clear }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.escape, modifiers: [])
-                .accessibilityIdentifier("filmlab.home.back")
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }
@@ -339,11 +552,6 @@ struct FilmLabHomeView: View {
     }
 
     private func footer(_ store: any MacLibraryData) -> some View {
-        let description = Text(ProMode.shared.on ? L("Pro: adds curves, glow, local edits and more.")
-                                                : L("Simple: film, brightness and warmth, grain, export."))
-            .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
-            .lineLimit(2)
-            .contentTransition(.opacity)
         let tour = Button { withAnimation(.easeInOut(duration: 0.4)) { home.welcome = true } } label: {
             Label(L("Show the Welcome Tour"), systemImage: "play.circle")
                 .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
@@ -359,7 +567,6 @@ struct FilmLabHomeView: View {
         }
         return HStack(spacing: MacMetric.pt(14)) {
             ProModeSwitch(large: true)
-            description
             tour
             Spacer(minLength: MacMetric.pt(12))
             refusal

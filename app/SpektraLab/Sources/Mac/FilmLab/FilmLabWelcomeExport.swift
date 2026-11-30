@@ -41,8 +41,15 @@ struct ExportArt: View {
     private var still: Bool { reduceMotion || FilmLabExportFlight.calmCheck }
 
     private static let size = CGSize(width: 440, height: 176)
-    private static let cycle = 3.2
+    private static let hold = 1.5
+    private static let cycle = 3.2 + hold
     private static let count = 4
+    /// Check-only slow motion: a positive finite multiplier, shared in meaning with LibraryArt's flag.
+    private static let slow: Double = {
+        guard let n = FilmLabCheckArgs.value("--filmlab-welcome-slow").flatMap(Double.init),
+              n.isFinite, n > 0 else { return 1 }
+        return n
+    }()
 
     // Where things are, in the field.
     private static let photoSize = CGSize(width: 84, height: 58)
@@ -72,7 +79,10 @@ struct ExportArt: View {
         // A quarter larger than its field, as the storage page's drawing is.
         let k = MacMetric.pt(125) / 100
         TimelineView(.animation(paused: still)) { tl in
-            let s = still ? Self.clearAt - 0.05 : tl.date.timeIntervalSince(start).truncatingRemainder(dividingBy: Self.cycle)
+            let elapsed = (max(tl.date.timeIntervalSince(start), 0) / Self.slow).truncatingRemainder(dividingBy: Self.cycle)
+            // Freeze just before the old clear/refill, after the last landing's spring has settled.
+            // Removing this plateau gives the exact old 3.2 s motion, including its reset speed.
+            let s = still ? Self.clearAt : elapsed < Self.clearAt ? elapsed : max(Self.clearAt, elapsed - Self.hold)
             scene(max(s, 0))
                 .frame(width: Self.size.width, height: Self.size.height)
                 .scaleEffect(k)
