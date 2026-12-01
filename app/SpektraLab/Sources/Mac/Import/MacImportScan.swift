@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
 struct MacFoundFile: Identifiable, Sendable, Equatable {
     let url: URL
     /// The picked folder it was found under, nil for a picked file.
+    let key: String
     let root: URL?
     /// Its path below that folder ("_prints/x.tif"), or its name for a picked file: what a copy keeps.
     let relative: String
@@ -56,9 +57,9 @@ enum MacImportScan {
 
     enum Event: Sendable {
         /// Pictures listed (no header yet).
-        case found([MacFoundFile])
+        case found([MacFoundFile], [String: MacImage])
         /// Headers read, by path; nil: ImageIO could not open the file after all.
-        case headers([String: LibraryDescription?])
+        case headers([String: LibraryDescription?], [String: MacImage])
         /// The listing is done; the headers go on.
         case listed(Tally)
         /// Everything is done.
@@ -72,9 +73,9 @@ enum MacImportScan {
     static let skippedFolderNames: Set<String> = ["CaptureOne"]
 
     /// The types ImageIO reads on this Mac, asked once.
-    static let imageIOTypes: [UTType] = {
-        ((CGImageSourceCopyTypeIdentifiers() as? [String]) ?? []).compactMap { UTType($0) }
-    }()
+    private static let imageIOIdentifiers = Set((CGImageSourceCopyTypeIdentifiers() as? [String]) ?? [])
+    static let imageIOTypes = imageIOIdentifiers.compactMap { UTType($0) }
+    private static let jpegExtensions: Set<String> = ["jpg", "jpeg"]
 
     enum Kind: Equatable { case picture(MacImage.FileKind), sidecar, movie, unreadable, other }
 
@@ -82,6 +83,11 @@ enum MacImportScan {
     static func classify(_ url: URL, type: UTType?) -> Kind {
         let name = url.lastPathComponent.lowercased()
         if sidecarExtensions.contains(url.pathExtension.lowercased()) || name.hasSuffix(".spektra.json") { return .sidecar }
+        // JPEG needs no Launch Services request per loose URL. ImageIO still
+        // validates each header, including a file merely named .jpg.
+        if type == nil, jpegExtensions.contains(url.pathExtension.lowercased()), imageIOIdentifiers.contains("public.jpeg") {
+            return .picture(.raster)
+        }
         guard let type = type ?? UTType(filenameExtension: url.pathExtension) else { return .other }
         if type.conforms(to: .movie) || type.conforms(to: .audiovisualContent) { return .movie }
         let raw = type.conforms(to: .rawImage)
@@ -108,15 +114,7 @@ enum MacImportScan {
             let task = Task.detached(priority: .userInitiated) {
                 var tally = Tally()
                 var listed: [MacFoundFile] = []
-                var batch: [MacFoundFile] = []
                 var seen = Set<String>()
-                var lastSent = ContinuousClock.now
-                func flush(_ force: Bool = false) {
-                    guard !batch.isEmpty, force || batch.count >= 200 || ContinuousClock.now - lastSent > .milliseconds(150) else { return }
-                    continuation.yield(.found(batch))
-                    batch = []
-                    lastSent = ContinuousClock.now
-                }
                 func take(_ url: URL, root: URL?, type: UTType?, size: Int?) {
                     let key = CatalogSourcesStore.key(url.path)
                     guard seen.insert(key).inserted else { return }
@@ -129,11 +127,9 @@ enum MacImportScan {
                         } else {
                             relative = url.lastPathComponent
                         }
-                        let f = MacFoundFile(url: url, root: root, relative: relative, size: size, kind: kind,
+                        let f = MacFoundFile(url: url, key: key, root: root, relative: relative, size: size, kind: kind,
                                              format: url.pathExtension.uppercased())
                         listed.append(f)
-                        batch.append(f)
-                        flush()
                     case .sidecar: tally.sidecars += 1
                     case .movie: tally.movies += 1
                     case .unreadable: tally.unreadable += 1
@@ -141,12 +137,17 @@ enum MacImportScan {
                     }
                 }
 
-                let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isPackageKey, .contentTypeKey, .fileSizeKey]
+                let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isPackageKey, .fileSizeKey]
+                let properties = Set(keys)
+                func contentType(_ url: URL) -> UTType? {
+                    guard !jpegExtensions.contains(url.pathExtension.lowercased()) else { return nil }
+                    return try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
+                }
                 for pick in picked {
                     if Task.isCancelled { break }
-                    let v = try? pick.resourceValues(forKeys: Set(keys))
+                    let v = try? pick.resourceValues(forKeys: properties)
                     guard v?.isDirectory == true, v?.isPackage != true else {
-                        if v?.isRegularFile == true { take(pick, root: nil, type: v?.contentType, size: v?.fileSize) }
+                        if v?.isRegularFile == true { take(pick, root: nil, type: contentType(pick), size: v?.fileSize) }
                         continue
                     }
                     tally.folders += 1
@@ -154,7 +155,7 @@ enum MacImportScan {
                     if !subfolders { options.insert(.skipsSubdirectoryDescendants) }
                     walk(pick, keys: keys, options: options) { url, walk in
                         if Task.isCancelled { return false }
-                        guard let r = try? url.resourceValues(forKeys: Set(keys)) else { return true }
+                        guard let r = try? url.resourceValues(forKeys: properties) else { return true }
                         if r.isDirectory == true {
                             if r.isPackage == true { return true }
                             if skippedFolderNames.contains(url.lastPathComponent) {
@@ -165,39 +166,48 @@ enum MacImportScan {
                             }
                             return true
                         }
-                        if r.isRegularFile == true { take(url, root: pick, type: r.contentType, size: r.fileSize) }
+                        if r.isRegularFile == true { take(url, root: pick, type: contentType(url), size: r.fileSize) }
                         return true
                     }
                 }
-                flush(true)
+                listed.sort { $0.relative.localizedStandardCompare($1.relative) == .orderedAscending }
+                continuation.yield(.found(listed, Dictionary(uniqueKeysWithValues: listed.map { ($0.id, MacImportSession.row($0)) })))
                 tally.pictures = listed.count
                 continuation.yield(.listed(tally))
 
                 // The headers, four at a time (a USB disk gives more to a few readers than to one).
                 var headers: [String: LibraryDescription?] = [:]
-                lastSent = ContinuousClock.now
-                await withTaskGroup(of: (String, LibraryDescription?).self) { group in
+                var rows: [String: MacImage] = [:]
+                var lastSent = ContinuousClock.now
+                await withTaskGroup(of: (String, LibraryDescription?, MacImage?).self) { group in
                     var next = 0
                     func add() {
                         guard next < listed.count else { return }
-                        let url = listed[next].url
+                        let file = listed[next]
                         next += 1
-                        group.addTask { (url.path, Task.isCancelled ? nil : MacHeaders.readIfReadable(url)) }
+                        group.addTask {
+                            var found = file
+                            found.header = Task.isCancelled ? nil : MacHeaders.readIfReadable(found.url)
+                            let row = found.header == nil ? nil : MacImportSession.row(found)
+                            return (found.id, found.header, row)
+                        }
                     }
                     for _ in 0..<4 { add() }
-                    while let (path, header) = await group.next() {
+                    while let (path, header, row) = await group.next() {
                         if Task.isCancelled { group.cancelAll(); break }
                         headers[path] = .some(header)
+                        rows[path] = row
                         if header == nil { tally.unreadable += 1; tally.pictures -= 1 }
-                        if headers.count >= 64 || ContinuousClock.now - lastSent > .milliseconds(200) {
-                            continuation.yield(.headers(headers))
+                        if ContinuousClock.now - lastSent >= .milliseconds(250) {
+                            continuation.yield(.headers(headers, rows))
                             headers = [:]
+                            rows = [:]
                             lastSent = ContinuousClock.now
                         }
                         add()
                     }
                 }
-                if !headers.isEmpty { continuation.yield(.headers(headers)) }
+                if !headers.isEmpty { continuation.yield(.headers(headers, rows)) }
                 if !Task.isCancelled { continuation.yield(.done(tally)) }
                 continuation.finish()
             }

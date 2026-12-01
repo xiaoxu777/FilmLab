@@ -1,6 +1,354 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Photo storage" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真の置き場所"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片放哪"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片放哪"
+          }
+        }
+      }
+    },
+    "Copy to library" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ライブラリにコピー"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷贝进图库"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拷貝進圖庫"
+          }
+        }
+      }
+    },
+    "Keep in place" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元の場所のまま"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "留在原处"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "留在原處"
+          }
+        }
+      }
+    },
+    "Individual photos must be copied." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "個別の写真はコピーのみ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "单张照片只能拷贝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "單張照片只能拷貝"
+          }
+        }
+      }
+    },
+    "Copy originals to the library and unplug the drive." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原版をコピー。ドライブを外しても使えます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原片拷到图库，拔掉硬盘也能用。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原片拷到圖庫，拔掉硬碟也能用。"
+          }
+        }
+      }
+    },
+    "No extra space. Connect the drive to develop or export." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "容量を使いません。現像と書き出しにはドライブが必要です。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不占空间；硬盘没接上时不能冲洗和导出。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不佔空間；硬碟沒接上時不能沖洗和匯出。"
+          }
+        }
+      }
+    },
+    "Counting photos…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "集計中…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在统计…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在統計…"
+          }
+        }
+      }
+    },
+    "Photo count unavailable" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真を数えられません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法统计照片"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法統計照片"
+          }
+        }
+      }
+    },
+    "%@ photos · %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 枚 · %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 张 · %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 張 · %@"
+          }
+        }
+      }
+    },
+    "Drop a card or folder" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カードかフォルダをドロップ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖入存储卡或文件夹"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖入記憶卡或資料夾"
+          }
+        }
+      }
+    },
+    "Photos stored in %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真の保存先 %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片存放在 %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片存放在 %@"
+          }
+        }
+      }
+    },
+    "Wait for the import to finish before deleting the project." : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "読み込みが終わってからプロジェクトを削除してください。" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在导入照片，请等导入完成后再删除项目。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "正在匯入照片，請等匯入完成後再刪除專案。" } }
+      }
+    },
+    "The library is busy. Try again in a moment." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ライブラリを処理中です。少し待ってからもう一度お試しください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图库正忙，稍后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圖庫正忙，稍後再試。"
+          }
+        }
+      }
+    },
+    "The project will be deleted. Files moving to Trash: %@. Other files stay in the folder." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "项目会删除，%@ 个文件会移到废纸篓，其余文件留在文件夹里。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "專案會刪除，%@ 個檔案會移到垃圾桶，其餘檔案留在資料夾裡。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトを削除し、%@ 件のファイルをゴミ箱に移します。他のファイルはフォルダに残ります。" } }
+      }
+    },
+    "Delete Project…" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除项目…" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "刪除專案…" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトを削除…" } }
+      }
+    },
+    "Delete Project" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除项目" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "刪除專案" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトを削除" } }
+      }
+    },
+    "Delete “%@”?" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除「%@」？" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "刪除「%@」？" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "「%@」を削除しますか？" } }
+      }
+    },
+    "The project and %@ copied photos will move to Trash." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "项目和拷贝进来的 %@ 张照片会移到废纸篓。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "專案和拷貝進來的 %@ 張照片會移到垃圾桶。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトとコピーした写真 %@ 枚をゴミ箱に移します。" } }
+      }
+    },
+    "The project and 1 copied photo will move to Trash." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "项目和拷贝进来的 1 张照片会移到废纸篓。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "專案和拷貝進來的 1 張照片會移到垃圾桶。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトとコピーした写真 1 枚をゴミ箱に移します。" } }
+      }
+    },
+    "The project, %@ copied photos and %@ sidecar files will move to Trash." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "项目、拷贝进来的 %@ 张照片和 %@ 个附属文件会移到废纸篓。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "專案、拷貝進來的 %@ 張照片和 %@ 個附屬檔案會移到垃圾桶。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトとコピーした写真 %@ 枚、サイドカーファイル %@ 件をゴミ箱に移します。" } }
+      }
+    },
+    "Only the project will be deleted. The originals stay where they are." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只删除项目，原片留在原处。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "只刪除專案，原片留在原處。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトのみ削除します。元の写真はそのまま残ります。" } }
+      }
+    },
+    "Couldn’t delete the project" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未能删除项目" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "無法刪除專案" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトを削除できませんでした" } }
+      }
+    },
+    "Files moved to Trash: %@." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已移到废纸篓的文件数：%@。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已移到垃圾桶的檔案數：%@。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ゴミ箱に移動したファイル数：%@ 件。" } }
+      }
+    },
+    "The project changed. Review it again." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "项目有变动，请重新确认。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "專案有變動，請重新確認。" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "プロジェクトが変更されました。もう一度確認してください。" } }
+      }
+    },
     "FilmLab cannot update in its current location." : {
       "localizations" : {
         "ja" : {
@@ -1608,6 +1956,72 @@
         }
       }
     },
+    "%@ connected photos will disconnect" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接続中の%@枚が切断されます"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已连上的 %@ 张会断开"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已連上的 %@ 張會斷開"
+          }
+        }
+      }
+    },
+    "%@ disconnected, not exported" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@枚は未接続のため書き出していません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 张未连接，没有导出"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 張未連接，沒有匯出"
+          }
+        }
+      }
+    },
+    "%@ disconnected, skipped during export" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@枚は未接続のため書き出しません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 张未连接，不会导出"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 張未連接，不會匯出"
+          }
+        }
+      }
+    },
     "%@ ends at %.2f: " : {
       "localizations" : {
         "ja" : {
@@ -2180,6 +2594,28 @@
         }
       }
     },
+    "%@ not found" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@枚が見つかりません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 张没找到"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 張沒找到"
+          }
+        }
+      }
+    },
     "%@ of %@" : {
       "localizations" : {
         "ja" : {
@@ -2416,6 +2852,28 @@
         }
       }
     },
+    "%@ originals not found" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元の写真が%@枚見つかりません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有 %@ 张找不到原片"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有 %@ 張找不到原片"
+          }
+        }
+      }
+    },
     "%@ other files left out" : {
       "localizations" : {
         "ja" : {
@@ -2434,6 +2892,50 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "另有 %@ 個檔案未匯入"
+          }
+        }
+      }
+    },
+    "%@ still missing. Put them back in this folder, then Find Again." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "まだ%@枚見つかりません。元の場所に戻して「再検索」を押してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还有 %@ 张没找到。放回原来的位置，再点「重新查找」。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還有 %@ 張沒找到。放回原來的位置，再點「重新尋找」。"
+          }
+        }
+      }
+    },
+    "%@ other photos will also be added" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかの%@枚の写真も追加されます"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还有 %@ 张别的照片，会一起加进来"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還有 %@ 張別的照片，會一起加入"
           }
         }
       }
@@ -2472,6 +2974,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 張照片"
+          }
+        }
+      }
+    },
+    "%@ photos already have edits here. Keeping those edits." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@枚は新しい場所にある編集を使います"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 张在新位置已有别的编辑，沿用那份"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 張在新位置已有別的編輯，沿用那份"
           }
         }
       }
@@ -6406,6 +6930,28 @@
         }
       }
     },
+    "All photos are connected" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべての写真が接続されています"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有照片都已连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有照片都已連接"
+          }
+        }
+      }
+    },
     "All Pictures" : {
       "localizations" : {
         "zh-Hans" : {
@@ -8983,6 +9529,28 @@
         }
       }
     },
+    "Checked %@ photos" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@枚を確認済み"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已查看 %@ 张"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已查看 %@ 張"
+          }
+        }
+      }
+    },
     "Checked for Import" : {
       "localizations" : {
         "ja" : {
@@ -9281,6 +9849,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "請先選擇一張照片。"
+          }
+        }
+      }
+    },
+    "Choose New Location…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しい場所を選択…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择新位置…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選擇新位置…"
           }
         }
       }
@@ -10209,6 +10799,28 @@
         }
       }
     },
+    "Connect" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接続"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連接"
+          }
+        }
+      }
+    },
     "Connect it, or Reconnect if it moved. Its frames' previews still edit." : {
       "localizations" : {
         "ja" : {
@@ -11082,6 +11694,28 @@
         }
       }
     },
+    "Could not connect to this folder." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このフォルダに接続できませんでした"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没能连接这个文件夹"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沒能連接這個資料夾"
+          }
+        }
+      }
+    },
     "Could not develop" : {
       "localizations" : {
         "ja" : {
@@ -11606,6 +12240,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要片邊。"
+          }
+        }
+      }
+    },
+    "Data source disconnected" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データソースが未接続です"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "数据源未连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "資料來源未連接"
           }
         }
       }
@@ -16642,6 +17298,28 @@
         }
       }
     },
+    "Found %@ / %@ photos" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ / %@枚が見つかりました"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找到 %@ / %@ 张"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找到 %@ / %@ 張"
+          }
+        }
+      }
+    },
     "Found %@ Adobe lens profiles on this Mac" : {
       "localizations" : {
         "ja" : {
@@ -18957,6 +19635,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "匯入"
+          }
+        }
+      }
+    },
+    "Importing %@ / %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "読み込み中 %@ / %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在导入 %@ / %@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在匯入 %@ / %@"
           }
         }
       }
@@ -25608,6 +26308,28 @@
         }
       }
     },
+    "Only %@ / %@ photos found in this folder" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このフォルダで見つかったのは%@ / %@枚です"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个文件夹里只找到 %@ / %@ 张"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個資料夾裡只找到 %@ / %@ 張"
+          }
+        }
+      }
+    },
     "Only a PNG with a transparent background." : {
       "localizations" : {
         "ja" : {
@@ -26334,6 +27056,50 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "為按全尺寸沖洗而拷貝到這裡的原始檔；先清除最舊的。"
+          }
+        }
+      }
+    },
+    "Originals unavailable · folder “%@” moved" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元の写真が見つかりません · フォルダ「%@」が元の場所にありません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到原片 · 「%@」文件夹不在原处"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到原片 ·「%@」資料夾不在原處"
+          }
+        }
+      }
+    },
+    "Originals unavailable · “%@” disconnected" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元の写真が見つかりません ·「%@」は未接続です"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到原片 · 「%@」未连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到原片 ·「%@」未連接"
           }
         }
       }
@@ -27210,6 +27976,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "照片資料夾"
+          }
+        }
+      }
+    },
+    "Photo original disconnected" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "元の写真は未接続です"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原片未连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原片未連接"
           }
         }
       }
@@ -29526,6 +30314,50 @@
         }
       }
     },
+    "Reconnect Photos" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真を再接続"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新连接照片"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新連接照片"
+          }
+        }
+      }
+    },
+    "Reconnect Photos…" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真を再接続…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新连接照片…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新連接照片…"
+          }
+        }
+      }
+    },
     "Reconnected" : {
       "localizations" : {
         "ja" : {
@@ -29544,6 +30376,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已重新連接"
+          }
+        }
+      }
+    },
+    "Reconnected “%@”" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」を再接続しました"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已重新连接「%@」"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已重新連接「%@」"
           }
         }
       }
@@ -31316,6 +32170,13 @@
         "ja" : { "stringUnit" : { "state" : "translated", "value" : "ショートカットを検索" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索快捷键" } },
         "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "搜尋快捷鍵" } }
+      }
+    },
+    "Searching… Checked %@ photos" : {
+      "localizations" : {
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "検索中… %@枚を確認済み" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在查找… 已看 %@ 张" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "正在查找… 已看 %@ 張" } }
       }
     },
     "Select All" : {
@@ -33958,6 +34819,28 @@
         }
       }
     },
+    "Still cannot find “%@”" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」がまだ見つかりません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还是找不到「%@」"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還是找不到「%@」"
+          }
+        }
+      }
+    },
     "Stop" : {
       "localizations" : {
         "ja" : {
@@ -35226,6 +36109,28 @@
         }
       }
     },
+    "The catalog changed. Choose the folder again." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ライブラリが変わりました。フォルダをもう一度選んでください"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图库有变化，请重新选择文件夹"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圖庫有變化，請重新選擇資料夾"
+          }
+        }
+      }
+    },
     "The colour film and paper profiles are from spektrafilm by Andrea Volpato, under CC BY-SA 4.0." : {
       "localizations" : {
         "ja" : {
@@ -36413,6 +37318,28 @@
         "ja" : { "stringUnit" : { "state" : "translated", "value" : "写真とほかのバージョンは残ります。この操作は取り消せません。" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "照片和其它版本会保留。这一步无法撤销。" } },
         "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "照片和其它版本會保留。這一步無法復原。" } }
+      }
+    },
+    "The photo IDs changed. Check the catalog and try again." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真のIDが変わりました。ライブラリを確認してやり直してください"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片编号有变化，请检查图库后重试"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片編號有變化，請檢查圖庫後再試"
+          }
+        }
       }
     },
     "The photograph by itself changes with it." : {
@@ -40415,6 +41342,28 @@
         }
       }
     },
+    "Stop Export" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "書き出しを停止"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止导出"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止匯出"
+          }
+        }
+      }
+    },
     "Collapse" : {
       "localizations" : {
         "ja" : {
@@ -44394,6 +45343,380 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "＋ 新增"
+          }
+        }
+      }
+    },
+    "Limit" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上限"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上限"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上限"
+          }
+        }
+      }
+    },
+    "Up to %@ GB" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大 %@ GB"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多 %@ GB"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多 %@ GB"
+          }
+        }
+      }
+    },
+    "Original files stay here until you delete them." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ここに保存した元の写真は、削除するまで残ります。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存在这里的原件，只有手动删除才会移走。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "存在這裡的原始檔，只會在手動刪除時移走。"
+          }
+        }
+      }
+    },
+    "Temporary copies, least recently used first." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現像用コピー。長く使っていないものから削除。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "冲洗用的临时副本，超限先清最久没用的。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沖洗用的暫存副本，超過上限時先清除最久沒用的。"
+          }
+        }
+      }
+    },
+    "Only swatches go, least recently used first." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "超過時は見本だけを、長く使っていない順に削除。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "超限只清胶片和相纸的预览卡，先清最久没看的。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "超過上限只清底片和相紙預覽卡，最久沒看的先清。"
+          }
+        }
+      }
+    },
+    "FilmLab previews. Delete the selected library's below." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab が作成したプレビューです。選択中のライブラリのプレビューは下で削除できます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 生成的预览，当前选中的库可在下方删除。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 產生的預覽，可在下方刪除所選圖庫的預覽。"
+          }
+        }
+      }
+    },
+    "Cached renders, least recently used first." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現像結果のキャッシュ。長く使っていない順に削除。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可复用的冲洗结果，超限先清最久没用的。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可重用的沖洗結果，超過上限時先清除最久沒用的。"
+          }
+        }
+      }
+    },
+    "Rebuildable files that macOS can clear." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "再作成できるファイル。macOS が必要に応じて削除。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可重新生成的文件，macOS 可按需清理。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可重新產生的檔案，macOS 可視需要清除。"
+          }
+        }
+      }
+    },
+    "Last 256 steps per photo. Clearing keeps edits." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "各写真の直近256手順。削除しても編集結果は保持。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每张保留最近 256 步，清除历史会保留当前效果。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每張保留最近 256 步，清除記錄會保留目前效果。"
+          }
+        }
+      }
+    },
+    "Deleting these previews keeps your edits." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このプレビューを削除しても編集結果は残ります。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除本库的预览会保留照片的编辑效果。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除這個資料庫的預覽會保留照片的編輯效果。"
+          }
+        }
+      }
+    },
+    "Select this library to clear its previews." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択するとプレビューを削除できます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在图库中选中这个库，即可清除它的预览。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在圖庫選取這個資料庫，即可清除它的預覽。"
+          }
+        }
+      }
+    },
+    "Clears unused working copies, RAW proxies and full-size renders." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用中でない作業用コピー、RAW プロキシ、フルサイズの現像結果を削除します。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除未占用的工作副本、RAW 代理和全尺寸冲洗结果。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除未使用的工作副本、RAW 代理檔和全尺寸沖洗結果。"
+          }
+        }
+      }
+    },
+    "Photo credit" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クレジット"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "署名"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "署名"
+          }
+        }
+      }
+    },
+    "Write photo information" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真に書き込む"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写入照片信息"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "寫入照片資訊"
+          }
+        }
+      }
+    },
+    "Photographer" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撮影者"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拍摄人"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拍攝者"
+          }
+        }
+      }
+    },
+    "Copyright" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "著作権"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版权"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版權"
+          }
+        }
+      }
+    },
+    "Leave copyright blank to use the suggested notice." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "著作権が空欄の場合は、候補の表記を書き込みます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版权留空时，写入建议的署名。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版權留白時，寫入建議的署名。"
           }
         }
       }

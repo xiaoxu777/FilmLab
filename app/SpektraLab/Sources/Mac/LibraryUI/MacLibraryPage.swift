@@ -20,6 +20,7 @@ struct MacLibraryPage: View {
     @Environment(AppServices.self) private var model
     @Environment(FrameCatalog.self) private var library
     @Environment(AppRouter.self) private var router
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let confirmRemoval: (Set<LibraryFrame.ID>) -> Void
     let openSettings: (SettingsPage?) -> Void
@@ -29,7 +30,12 @@ struct MacLibraryPage: View {
     /// The centre's width as last laid out (grid, line and preview together), for the preview's grip. In a box nothing
     /// observes: as `@State` every step of a window resize would write it and run this page's body again.
     @State private var centre = Room()
-    private final class Room { var width: CGFloat = 0 }
+    @MainActor private final class Room {
+        var width: CGFloat = 0
+        var lastPrimary: MacImage?
+        let drawing = FilmLabChromeLibraryDrawings()
+        let previewSize = FilmLabChromeHold<CGSize>()
+    }
     /// The library's two questions and the pair just made live in `MacLibraryActions` (2026-10-26), so the
     /// develop page's browser asks them the same way.
     private var actions: MacLibraryActions { MacLibraryActions.shared }
@@ -41,27 +47,75 @@ struct MacLibraryPage: View {
         FilmLabFlags.shared.attach(store)
         // Stable row metadata keeps preview-column refreshes out of the lazy grid; the filter reads live membership flags.
         let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: library)
-        return presentations(window(store, visible.rows, revision: visible.revision), store)
+        return presentations(OwnReads { window(store, visible.rows, revision: visible.revision) }, store)
     }
 
     /// The page's part of the window (`MainWindowLayout`, 2026-10-27): the column and the viewer. The bar,
     /// the browser panel and what they keep (the search, the store's start, the rows' develop column)
     /// are the shell's, mounted once for every mode.
     @ViewBuilder private func window(_ store: any MacLibraryData, _ rows: [MacImage], revision: MacLibraryRowsRevision) -> some View {
-        HStack(spacing: 0) {
-            // The sidebar slides away and back (边栏, ⌘T); the grid beside it is not animated: it takes its new
-            // width at once, under the sidebar as it goes (a grid re-laid out at every frame of a slide would stutter).
-            if browser.sidebarShown {
-                columnPane(store, rows)
-                    .zIndex(1)
-                    .transition(.move(edge: .leading))
+        let primary = browser.primary(rows)
+        let layout = FilmLabLibraryLayout.shared
+        let side = MacMetric.pt(browser.sidebarWidth)
+        let full = browser.fullGrid
+        FilmLabChromeFold(column: browser.sidebarShown, band: !full && layout.previewShown && primary != nil,
+                          willChange: { old, next in
+            guard inFront else { return }
+            let area = FilmLabPhotosArea.shared
+            let foot = (area.libraryFoot?.height ?? 0) / max(1, area.preview?.height ?? 1)
+            // The live preview re-fits with its pane; only a photo that is going away needs its drawing kept.
+            let holdPhoto = old.band && primary == nil
+            let aspect = holdPhoto ? centre.lastPrimary.map { MacRowLayout.aspect(of: $0, library: library, model: model) } : nil
+            centre.drawing.prepare(aspect: aspect, foot: foot * (centre.drawing.preview?.bounds.height ?? 0),
+                                   losingSelection: primary == nil, fadeOnly: FilmLabSpring.reduced(reduceMotion))
+        }) { phase in
+            FilmLabChromeLibraryLayout(sidebarWidth: side, share: layout.previewShare,
+                                       least: MacMetric.pt(FilmLabLibraryLayout.previewLeast),
+                                       gridLeast: MacMetric.pt(FilmLabLibraryLayout.gridLeast), target: phase.target,
+                                       fadeOnly: phase.fadeOnly, column: phase.column, preview: phase.band) {
+                ZStack {
+                    if full {
+                        FloatingBrowser(browser: browser, full: true) {
+                            ShellBrowserGrid(store: store, rows: model.macLibrary.actionRows,
+                                             rowsRevision: model.macLibrary.rowsRevision, inDevelop: false, open: open,
+                                             lightTable: { MacLibraryGo.putOnLightTable($0, model: model) }, makePair: makePair,
+                                             makeDouble: { actions.makeDouble($0, store: store, model: model) },
+                                             confirmRemoval: { actions.ask($0) })
+                                .equatable()
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        centrePane(rows, revision: revision)
+                    }
+                }
+                .overlay {
+                    FilmLabChromeDrawing(drawings: centre.drawing, moving: phase.moving,
+                                         gridRows: full ? model.macLibrary.actionRows : rows)
+                        .allowsHitTesting(false)
+                }
+                .transaction {
+                    $0.animation = nil
+                    if phase.moving { $0.disablesAnimations = true }
+                }
+                ZStack {
+                    if phase.mounted.column { columnPane(store, rows).transition(.identity) }
+                }
+                .opacity(Double(phase.column))
+                .allowsHitTesting(phase.mounted.column).accessibilityHidden(!phase.mounted.column)
+                ZStack {
+                    if phase.mounted.band && !full { previewPane(store, rows, primary, phase, side: side) }
+                }
+                .opacity(Double(phase.band))
+                .allowsHitTesting(phase.mounted.band).accessibilityHidden(!phase.mounted.band)
             }
-            // The grid has the window (`MacLibraryBrowser.fullGrid`): the viewer steps aside for it.
-            if !browser.fullGrid { centrePane(rows, revision: revision) }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { centre.width = $0 }
         }
-        // `ShellContent` clears the transaction's animation above this page, so the slide is asked for here.
-        .animation(.smooth(duration: 0.24), value: browser.sidebarShown)
-        .background(Theme.background.ignoresSafeArea())
+        .clipped()
+        .onAppear { FilmLabChromeFoldProbe.startIfAsked(model) }
+        .onChange(of: primary, initial: true) { _, row in
+            if let row { centre.lastPrimary = row }
+        }
+        .background(Theme.well.ignoresSafeArea())
         .background { if inFront && MacShellPath.split(router.path).stacked.isEmpty { keys(rows) } }
         .overlay(alignment: .bottom) {
             if library.importBanner != nil { importBanner.frame(maxWidth: 560) }
@@ -144,10 +198,7 @@ struct MacLibraryPage: View {
     /// split is a layout over a kept share, so a window resize writes no state here.
     private func centrePane(_ rows: [MacImage], revision: MacLibraryRowsRevision) -> some View {
         let store = MacLibraryUI.store(model)
-        let layout = FilmLabLibraryLayout.shared
-        let previews = layout.previewShown && browser.primary(rows) != nil
-        return FilmLabLibrarySplit(share: layout.previewShare) {
-            MacLibraryGrid(store: store, browser: browser, rows: rows, rowsRevision: revision, open: open,
+        return MacLibraryGrid(store: store, browser: browser, rows: rows, rowsRevision: revision, open: open,
                            lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
                            makePair: makePair,
                            makeDouble: { actions.makeDouble($0, store: store, model: model) },
@@ -157,17 +208,32 @@ struct MacLibraryPage: View {
                 .background(Theme.well)
                 // The grid takes its width at once: its cells are not flown to their new places.
                 .transaction { $0.animation = nil }
-            if previews {
-                FilmLabPreviewGrip(room: { centre.width })
-                    .transition(.opacity)
+                .safeAreaInset(edge: .top, spacing: 0) { FilmLabSourceBanner() }
+    }
+
+    private func previewPane(_ store: any MacLibraryData, _ rows: [MacImage], _ primary: MacImage?,
+                             _ phase: FilmLabChromePhase, side: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            FilmLabPreviewGrip(room: { centre.width - (browser.sidebarShown ? side : 0) })
+            GeometryReader { geo in
+                let held = centre.previewSize.proposal(geo.size, holding: false,
+                                                       valid: geo.size.width > 0 && geo.size.height > 0)
                 FilmLabLibraryPreview(store: store, rows: rows, open: open)
-                    .transition(.opacity)
+                    .frame(width: held.width, height: held.height)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .overlay {
+                        FilmLabChromeDrawing(drawings: centre.drawing, preview: true, moving: phase.moving, row: primary?.id)
+                            .allowsHitTesting(false)
+                    }
+                    .background {
+                        if FilmLabChromeFoldProbe.enabled {
+                            Color.clear.onChange(of: held, initial: true) { _, _ in FilmLabChromeFoldProbe.request("libraryPreview") }
+                        }
+                    }
+                    .onDisappear { centre.previewSize.reset() }
             }
+            .clipped()
         }
-        .animation(.easeOut(duration: 0.18), value: previews)
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { centre.width = $0 }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // The sidebar's slide is not the centre's: it stands where it will be from the first frame.
         .transaction { $0.animation = nil }
     }
 
@@ -187,7 +253,10 @@ struct MacLibraryPage: View {
             await store.loadAll()
             let rows = store.images
             guard let focus = browser.primary(rows) ?? rows.first else { return }
-            do { try await store.openInDevelop(rows.map(\.id), focus: focus.id) } catch { actions.refusal = error.localizedDescription }
+            if filmLabOpenOffline(focus, ids: rows.map(\.id), mode: .develop, model: model) { return }
+            FilmLabMotionFlight.open(focus, mode: .develop, model: model) {
+                do { try await store.openInDevelop(rows.map(\.id), focus: focus.id) } catch { actions.refusal = error.localizedDescription }
+            }
         }
     }
 

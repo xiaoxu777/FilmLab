@@ -147,6 +147,8 @@ struct AdjustColumn: View {
             }
         }
         .filmLabAdjustmentCard()
+        .filmLabFoldCheck("grade", section: t.rawValue, enabled: t == layout.order.first(where: tools),
+                          open: open) { layout.toggle(t) }
         .modifier(FilmLabSectionCheck(id: "adjust." + t.rawValue, open: open, toggle: { layout.toggle(t) }))
         .background(lifted ? Theme.card : Color.clear)
         .shadow(color: .black.opacity(lifted ? 0.25 : 0), radius: 8, y: 2)

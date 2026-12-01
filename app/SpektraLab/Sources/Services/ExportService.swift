@@ -70,6 +70,7 @@ final class ExportService {
 
     struct Batch: Equatable, Sendable {
         let id = UUID()
+        let credit = FilmLabExportCredit.saved()
         var recipe: ExportRecipe
         var items: [Item]
         var index = 0
@@ -391,6 +392,9 @@ final class ExportService {
         guard var frame = library.frame(item.id) else {
             set(i, .notSaved("Nothing to develop it from")); return nil
         }
+        guard !FilmLabSourceExportPlan.unavailable(frame, requireFullSize: true, find: { library.frame($0) }) else {
+            set(i, .notSaved("Photo original disconnected")); return nil
+        }
         let began = Date()
         var fetched: Double?
         // An original that stays in Photos is brought here before its export is planned from it.
@@ -458,7 +462,7 @@ final class ExportService {
             // Every export bakes Edit's Light, Curve and Colour (design/v5 §3.5): the frame's layer as it stands.
             var order = ExportOrder(format: recipe.format, colour: recipe.colour, quality: recipe.quality,
                                     url: folder.appendingPathComponent(String(i + 1), isDirectory: true)
-                                        .appendingPathComponent(item.fileName), metadataFrom: source,
+                                        .appendingPathComponent(item.fileName), metadataFrom: source, credit: batch?.credit,
                                     adjustments: frame.edit.editPassActs ? frame.edit.adjustments : nil,
                                     layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
                                     printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,

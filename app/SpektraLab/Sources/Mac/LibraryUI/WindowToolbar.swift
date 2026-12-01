@@ -219,7 +219,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.export, $0) }
                             .filmLabArrive(7)
                             .filmLabBarProbe("export")
-                        browserToggle.fixedSize()
+                        OwnReads { browserToggle }.fixedSize()
                             .opacity(stripToggle ? 1 : 0)
                             .allowsHitTesting(stripToggle).accessibilityHidden(!stripToggle)
                             .animation(FilmLabSpring.select(reduce: reduce), value: stripToggle)
@@ -260,7 +260,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
     /// The browser, there or not: its icon mirrors the column's (`sidebar.right`, as the old column
     /// toggle had it). ⌘B, with ⌥⌘B retained as an alias; ⌘T folds the column.
     private var browserToggle: some View {
-        Button { withAnimation(FilmLabSpring.slide(reduce: reduce)) { browser.viewerShown.toggle() } } label: {
+        Button { browser.viewerShown.toggle() } label: {
             // FilmLab: the browser is the strip along the bottom (`FilmStripBar`).
             Image(systemName: browser.viewerShown ? "rectangle.bottomthird.inset.filled" : "rectangle")
                 .font(MacMetric.font(14))

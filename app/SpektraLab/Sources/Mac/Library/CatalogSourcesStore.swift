@@ -30,6 +30,8 @@ struct MacLibraryRowsRevision: Equatable, Sendable {
 @MainActor
 @Observable
 final class CatalogSourcesStore: MacLibraryData {
+    let sourceStatus = FilmLabSourceStatus.shared
+
     // MARK: what a view reads
 
     private(set) var sources: [MacSource] = []
@@ -177,6 +179,9 @@ final class CatalogSourcesStore: MacLibraryData {
                   before?.picture != after?.picture || before?.variant != after?.variant ||
                   before?.develop.isBusy != after?.develop.isBusy ||
                   (before?.develop.isBusy != true && after?.develop.isBusy != true && before?.develop != after?.develop) else { return }
+            if case .failed? = after?.develop, before?.develop != after?.develop, let url = after?.picture.fileURL {
+                Task { [weak self] in await self?.sourceStatus.readFailed(url, trigger: "develop") }
+            }
             self?.markDevelopInfo(id, before: before, after: after)
         }
     }
@@ -202,7 +207,7 @@ final class CatalogSourcesStore: MacLibraryData {
                                                                 object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                Task { await self.autoSync() }
+                Task { await self.sourceStatus.active(); await self.autoSync() }
             }
         })
         // A disk mounted or ejected (a cable, Finder's Eject, a server): one look at the selected source.
@@ -218,6 +223,7 @@ final class CatalogSourcesStore: MacLibraryData {
         // The last one opened is reopened (`readRegistry`, 2026-10-24); with none kept, the one opened last.
         let first = selectedSourceID.flatMap { id in sources.first { $0.id == id } }
             ?? sources.max { ($0.openedAt ?? $0.addedAt) < ($1.openedAt ?? $1.addedAt) }
+        await sourceStatus.start(store: self, library: model?.library)
         move.evaluate()
         if let first { await select(source: first.id) }
         // Half-frame pairs: each a row, pointing at its file in the app's own storage (`MacPairRows.swift`).
@@ -259,16 +265,27 @@ final class CatalogSourcesStore: MacLibraryData {
     }
 
     func save() {
-        let r = Registry(sources: sources, selected: selectedSourceID)
-        do {
-            try FileManager.default.createDirectory(at: Self.registryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            enc.dateEncodingStrategy = .iso8601
-            try enc.encode(r).write(to: Self.registryURL, options: .atomic)
-        } catch {
+        do { try writeRegistry(sources) } catch {
             Log.warn(.library, "mac library: sources not kept", ["error": error.localizedDescription])
         }
+    }
+
+    private func writeRegistry(_ list: [MacSource]) throws {
+        let r = Registry(sources: list, selected: selectedSourceID)
+        try FileManager.default.createDirectory(at: Self.registryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(r).write(to: Self.registryURL, options: .atomic)
+    }
+
+    func reconnectFolder(_ id: UUID, path: String) throws {
+        guard let index = sources.firstIndex(where: { $0.id == id }) else { throw MacLibraryError.noSource }
+        guard sources[index].kind == .folder, sources[index].path != path else { return }
+        var next = sources
+        next[index].path = path
+        try writeRegistry(next)
+        sources[index].path = path
     }
 
     private func update(_ id: MacSource.ID, _ change: (inout MacSource) -> Void) {
@@ -305,7 +322,14 @@ final class CatalogSourcesStore: MacLibraryData {
             if changed { save() }
         case .captureOneCatalog:
             guard let path = s.path else { throw MacLibraryError.noSource }
-            guard FileManager.default.fileExists(atPath: path) else { throw MacLibraryError.offline(s.name) }
+            if !(await sourceStatus.maySync(s)) {
+                guard let mirror = s.libraryPath else {
+                    throw sourceStatus.isOffline(s) ? MacLibraryError.offline(s.name) : .unreadable(s.name)
+                }
+                let h = try await c.open(URL(fileURLWithPath: mirror, isDirectory: true))
+                handles[s.id] = (h.library, launch)
+                return h.library
+            }
             // Opens the mirror and syncs it (a skip when Capture One has not written since). While Capture
             // One is writing, the mirror as last read is opened instead, and the source says it is busy.
             let link: LibraryLink
@@ -332,7 +356,10 @@ final class CatalogSourcesStore: MacLibraryData {
             if FileManager.default.fileExists(atPath: lib) {
                 handle = try await c.open(URL(fileURLWithPath: lib)).library
             } else {
-                // Made again (a removed store, a first open on another Mac): the folder is the truth.
+                // Only rebuild a missing helper catalog from a confirmed, readable source.
+                guard await sourceStatus.maySync(s) else {
+                    throw sourceStatus.isOffline(s) ? MacLibraryError.offline(s.name) : .unreadable(s.name)
+                }
                 let made = try await c.create(at: URL(fileURLWithPath: lib), kind: .catalog, name: s.name)
                 handle = made.library
                 _ = try await c.addFolder(handle, URL(fileURLWithPath: path), skip: Self.skips(s.kind))
@@ -353,30 +380,37 @@ final class CatalogSourcesStore: MacLibraryData {
 
     func select(source id: MacSource.ID) async {
         guard let s = sources.first(where: { $0.id == id }), s.kind != .appLibrary else { return }
+        sourceStatus.track(s)
+        let keepRows = selectedSourceID == id && sourceStatus.isOffline(s)
         selectedSourceID = id
         update(id) { $0.openedAt = Date() }
         save()
         generation += 1
         tree = .empty
-        images = []
-        keys = [:]      // the last source's row paths (`keyed`); the frames' come back on the next index
-        total = 0
+        if !keepRows {
+            images = []
+            keys = [:]
+            total = 0
+        }
         facets = .empty
         watchedFolders = []
         selectedCollectionID = nil
         activity.problem = nil
-        await working("Opening \(s.name)…") {
+        let opened = await working("Opening \(s.name)…") {
             do {
                 _ = try await self.handle(s)
-                self.update(id) { $0.status = .ready }
+                self.update(id) { $0.status = self.sourceStatus.isOffline(s) ? .offline : .ready }
+                return true
             } catch {
                 self.failed(s, error)
+                return false
             }
         }
-        guard selectedSource?.status == .ready else { return }
+        guard opened, selectedSourceID == id else { return }
         await refreshTree()
+        guard selectedSourceID == id else { return }
         selectedCollectionID = tree.defaultSelection
-        await reload()
+        await reload(keepingRows: keepRows)
         // A kept folder is looked at once it is on screen, then its new files are described.
         if s.kind != .captureOneCatalog { await synchronize(id) }
     }
@@ -406,12 +440,15 @@ final class CatalogSourcesStore: MacLibraryData {
                     MacWatchedFolder(id: $0.folder, url: URL(fileURLWithPath: $0.path), collectionID: $0.collection,
                                      isOnline: $0.online, imageCount: $0.imageCount, syncedAt: Self.utc($0.syncedAt))
                 }
-                if s.kind == .folder || s.kind == .captureOneSession {
-                    let online = watchedFolders.allSatisfy(\.isOnline)
-                    update(s.id) { $0.status = online ? .ready : .offline }
-                }
             }
+            guard selectedSourceID == s.id else { return }
             update(s.id) { $0.imageCount = list.first { $0.kind == "all_images" }?.imageCount ?? $0.imageCount }
+            if s.acceptsFolders {
+                if let locations = try? await client.locations(h), selectedSourceID == s.id {
+                    let watches = Dictionary(watchedFolders.map { ($0.url.path, $0.imageCount) }, uniquingKeysWith: max)
+                    sourceStatus.track(s, locations: locations, watches: watches)
+                }
+            } else if let current = selectedSource { sourceStatus.track(current) }
         } catch {
             failed(s, error)
         }
@@ -666,9 +703,14 @@ final class CatalogSourcesStore: MacLibraryData {
         q.lenses = Array(query.lenses)
         q.keywords = query.keywords.sorted()
         q.full = true
-        q.checkFiles = true
-        if query.developedOnly { q.images = try await developedImages(h) }
-        return q
+        // Tracked originals use the root snapshot. Listing a roll never stats each photo on a sleeping drive.
+        q.checkFiles = !sourceStatus.isOffline(s)
+        if query.developedOnly {
+            var adopted = Set(try await developedImages(h))
+            for (id, path) in FilmLabReconnectKept.shared.bySource[s.id] ?? [:] where framedPaths.contains(keyed(path)) { adopted.insert(id) }
+            q.images = Array(adopted)
+        }
+        return try await visibleQuery(q, source: s.id, handle: h)
     }
 
     /// The helper's uuids of the pictures in this library SpektraLab has a frame of: its paths looked up.
@@ -702,7 +744,7 @@ final class CatalogSourcesStore: MacLibraryData {
 
     /// One cell: the image's, with the variant's own rating, label and frame. `many`: the image has more than one, and
     /// the cell's id names its variant.
-    private func row(_ i: LibraryImage, variant v: LibraryVariant?, number: Int, source s: MacSource, many: Bool) -> MacImage {
+    func row(_ i: LibraryImage, variant v: LibraryVariant?, number: Int, source s: MacSource, many: Bool) -> MacImage {
         let url = i.url
         return MacImage(
             id: .init(source: s.id, image: i.uuid, variant: many ? v?.uuid : nil), url: url, fileName: i.fileName,
@@ -712,7 +754,7 @@ final class CatalogSourcesStore: MacLibraryData {
             cameraMake: i.camera?.make, cameraModel: i.camera?.model, lens: i.camera?.lens,
             exposure: Self.exposureText(i.exposure),
             pixelSize: i.width.flatMap { w in i.height.map { PixelSize(width: w, height: $0) } },
-            isOffline: i.exists == false, isTrashed: i.trashed, isRemoved: i.originState == "removed",
+            isOffline: sourceStatus.isOffline(url) || i.exists == false, isTrashed: i.trashed, isRemoved: i.originState == "removed",
             fromCaptureOne: i.isCaptureOne, primaryVariant: i.variants.first?.uuid, variantCount: max(1, i.variants.count),
             variant: v?.uuid, variantNumber: number,
             develop: developInfo(path: url.path, variant: v?.uuid, primary: number == 1))
@@ -742,7 +784,9 @@ final class CatalogSourcesStore: MacLibraryData {
 
     // MARK: - the join with the app's library
 
-    private func refreshFrameIndex() {
+    func refreshReconnectIndex() { frameIndexRevision = -1; refreshFrameIndex() }
+
+    func refreshFrameIndex() {
         guard let library = model?.library else { return }
         guard library.structureRevision != frameIndexRevision || library.frames.count != frameIndexCount else { return }
         let frames = library.frames
@@ -759,6 +803,7 @@ final class CatalogSourcesStore: MacLibraryData {
             paths.insert(k)
         }
         frameIndex = index
+        developedCache.removeAll()
         framedPaths = paths
         frameIndexCount = frames.count
         frameIndexRevision = library.structureRevision
@@ -771,7 +816,7 @@ final class CatalogSourcesStore: MacLibraryData {
     /// primary variant only, the file's frame with no variant (every frame of 2.3.x, and a file two libraries share).
     /// Another variant without a frame of its own has none: it never shows, opens or pastes onto the primary's edit.
     /// Call `refreshFrameIndex` first.
-    private func frameID(path: String, variant: String?, primary: Bool) -> LibraryFrame.ID? {
+    func frameID(path: String, variant: String?, primary: Bool) -> LibraryFrame.ID? {
         let k = keyed(path)
         if let variant, let id = frameIndex[Self.variantKey(k, variant)] { return id }
         return primary ? frameIndex[k] : nil
@@ -1032,6 +1077,7 @@ final class CatalogSourcesStore: MacLibraryData {
         if let h = handles[id] { Task { [client] in try? await client.close(h.handle) } }
         handles[id] = nil
         sources.removeAll { $0.id == id }
+        sourceStatus.forget(id)
         if selectedSourceID == id {
             selectedSourceID = nil
             tree = .empty
@@ -1047,8 +1093,17 @@ final class CatalogSourcesStore: MacLibraryData {
 
     func synchronize(_ id: MacSource.ID?) async {
         guard let s = try? source(id), s.kind != .appLibrary else { return }
+        guard FilmLabReconnect.shared.beginSync(s.id) else { return }
+        defer { FilmLabReconnect.shared.endSync(s.id) }
         lastAutoSync[s.id] = Date()
         do {
+            guard await sourceStatus.maySync(s) else {
+                if FilmLabReconnectKept.shared.bySource[s.id]?.isEmpty == false,
+                   try await reconcileKept(source: s.id, handle: handle(s), checkWatch: true), selectedSourceID == s.id {
+                    await reload(keepingRows: true)
+                }
+                return
+            }
             let h = try await handle(s)
             var changed = false
             switch s.kind {
@@ -1062,8 +1117,10 @@ final class CatalogSourcesStore: MacLibraryData {
                 changed = r.changedAnything
                 let all = r.folders + (r.session.map { [$0] } ?? [])
                 activity.lastSync = all.map(Self.say).joined(separator: "; ")
-                let offline = all.contains { $0.offline == true }
+                let offline = sourceStatus.isOffline(s)
                 update(s.id) { $0.syncedAt = Date(); $0.status = offline ? .offline : .ready }
+                let returned = try await reconcileKept(source: s.id, handle: h)
+                changed = changed || returned
                 describeSoon(s)
             }
             if changed, s.id == selectedSourceID {
@@ -1075,10 +1132,46 @@ final class CatalogSourcesStore: MacLibraryData {
         }
     }
 
+    @ObservationIgnored private var returnedRows: Task<Void, Never>?
+    func refreshAfterReconnect(_ source: MacSource) async throws {
+        update(source.id) { $0.status = sourceStatus.isOffline(source) ? .offline : .ready }
+        guard selectedSourceID == source.id else { return }
+        activity.problem = nil
+        await refreshTree()
+        guard selectedSourceID == source.id else { return }
+        if let problem = activity.problem { throw MacLibraryError.notSupported(problem) }
+        await reload(keepingRows: true)
+        if selectedSourceID == source.id, let problem = activity.problem { throw MacLibraryError.notSupported(problem) }
+    }
+
+    func sourceAvailabilityChanged(_ id: UUID, root: FilmLabSourceStatus.Root) {
+        if let s = sources.first(where: { $0.id == id }) {
+            ProjectCovers.shared.forget(s)
+            if s.status == .ready || s.status == .offline { update(id) { $0.status = sourceStatus.isOffline(s) ? .offline : .ready } }
+        }
+        if root.online == true {
+            Task { [weak self] in
+                await self?.sourceStatus.reconciled()
+                guard let model = self?.model, case .develop(let frame)? = MacShellPath.develop(model.router.path),
+                      let url = model.library.frame(frame)?.picture.fileURL else { return }
+                let key = FilmLabSourcePath.key(url.path)
+                if [root.key, root.resolved].compactMap({ $0 }).contains(where: { FilmLabSourcePath.contains(key, in: $0) }),
+                   self?.sourceStatus.isOffline(url) == false { model.openSession(frame)?.sourceChanged() }
+            }
+        }
+        guard selectedSourceID == id, !images.isEmpty else { return }
+        returnedRows?.cancel()
+        returnedRows = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, selectedSourceID == id else { return }
+            await reload(keepingRows: true)
+        }
+    }
+
     /// On activation: the selected source, at most once a minute.
     private func autoSync() async {
         guard let s = selectedSource, s.isHelperBacked else { return }
-        if let last = lastAutoSync[s.id], Date().timeIntervalSince(last) < 60 { refreshDevelopInfo(); return }
+        if let last = lastAutoSync[s.id], Date().timeIntervalSince(last) < 60 { await refreshKept(s); refreshDevelopInfo(); return }
         await synchronize(s.id)
         refreshDevelopInfo()
     }
@@ -1094,6 +1187,7 @@ final class CatalogSourcesStore: MacLibraryData {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
             Log.note(.library, "mac library: a disk came or went", ["source": self.selectedSource?.kind.rawValue ?? "none"])
+            await self.sourceStatus.volumesChanged()
             await self.model?.library.recheckFolders()
             guard let s = self.selectedSource else { return }
             if self.tree.all.isEmpty {
@@ -1330,6 +1424,11 @@ final class CatalogSourcesStore: MacLibraryData {
             // No page opened: the mode row's wish (编辑, say) is not left armed for the next one
             // (`MacDevelopWanted`, the owner, 2026-10-26).
             MacDevelopWanted.surface = nil
+            if error as? MacLibraryError == .disconnectedOriginal {
+                FilmLabModeMotion.wanted = nil
+                sourceStatus.nudge()
+                return
+            }
             throw error
         }
     }
@@ -1381,10 +1480,8 @@ final class CatalogSourcesStore: MacLibraryData {
         for r in rows {
             if let known = r.develop?.frameID ?? frameID(of: r) {
                 frames[r.id] = known
-            } else if FileManager.default.fileExists(atPath: r.url.path) {
+            } else if !sourceStatus.isOffline(r.url) {
                 adopt.append(r)
-            } else if r.id == focus {
-                throw MacLibraryError.offline(r.fileName)
             }
         }
         if !adopt.isEmpty {
@@ -1395,7 +1492,11 @@ final class CatalogSourcesStore: MacLibraryData {
                  path: $0.url.deletingLastPathComponent().lastPathComponent)
             })
             for r in adopt {
-                if let f = made[LibraryFileVariant(url: r.url, variant: r.isPrimaryVariant ? nil : r.variant)] { frames[r.id] = f }
+                if let f = made[LibraryFileVariant(url: r.url, variant: r.isPrimaryVariant ? nil : r.variant)] {
+                    frames[r.id] = f
+                } else {
+                    await sourceStatus.readFailed(r.url, trigger: focus == nil ? "read" : "develop")
+                }
             }
             // Made from a catalog's picture: in a catalog already, so never the move's to offer.
             move.noteInCatalog(Array(made.values))
@@ -1405,7 +1506,11 @@ final class CatalogSourcesStore: MacLibraryData {
         // Their develops are kept with this library from now on, as Capture One keeps a catalog's previews
         // in the catalog (`MacLibraryPreviews.swift`).
         model.housePreviews(Array(frames.values), from: s)
-        if let focus, frames[focus] == nil { throw MacLibraryError.unreadable(rows.first { $0.id == focus }?.fileName ?? "") }
+        if let focus, frames[focus] == nil {
+            let row = rows.first { $0.id == focus }
+            if sourceStatus.isOffline(row?.url) { throw MacLibraryError.disconnectedOriginal }
+            throw MacLibraryError.unreadable(row?.fileName ?? "")
+        }
         return (frames, rows.filter { frames[$0.id] != nil }.map(\.url))
     }
 

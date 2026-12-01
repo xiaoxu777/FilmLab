@@ -67,20 +67,25 @@ struct MacExportPage: View {
 
     var body: some View {
         let loader = MacExportLoader(store: store, images: images, frameIDs: frameIDs, done: done)
+            .filmLabReconnectPresentation()
         if let app = Self.app { loader.appEnvironment(app) } else { loader }
     }
 
     /// The library's chosen pictures as frames, made for those without (read in place); one whose file is
     /// not there is left out of the batch and says why.
     static func resolve(_ images: [MacImage], in store: any MacLibraryData) async throws -> [Picture] {
-        let made = try await store.frames(for: images.map(\.id), focus: nil).frames
+        let plan = FilmLabSourceExportPlan(requested: images)
+        plan.log()
+        let available = images.filter { !FilmLabSourceStatus.shared.isOffline($0.url) }
+        let made = try await store.frames(for: available.map(\.id), focus: nil).frames
+        let unresolved = available.filter { made[$0.id] == nil && $0.develop == nil && !FilmLabSourceStatus.shared.isOffline($0.url) }
+        let missing = await Task.detached(priority: .utility) {
+            Set(unresolved.filter { !FileManager.default.fileExists(atPath: $0.url.path) }.map(\.id))
+        }.value
         return images.enumerated().map { i, image in
-            let frame = made[image.id]
-            // Its disk away, its file gone, or a file the app cannot make a frame of: the line says which.
-            let why: String? = frame != nil ? nil
-                : image.isOffline ? L("Not connected")
-                : !FileManager.default.fileExists(atPath: image.url.path) ? L("Original missing")
-                : L("This picture cannot be opened")
+            let frame = made[image.id] ?? image.develop?.frameID
+            let why: String? = FilmLabSourceStatus.shared.isOffline(image.url) ? L("Not connected") : frame != nil ? nil
+                : missing.contains(image.id) ? L("Original missing") : L("This picture cannot be opened")
             return Picture(id: i, image: image, frameID: frame, why: why)
         }
     }
@@ -117,10 +122,15 @@ private struct MacExportLoader: View {
                 .ignoresSafeArea()
             }
         }
-        .task {
-            guard pictures == nil else { return }
+        .task(id: images.filter { FilmLabSourceStatus.shared.isOffline($0.url) }.map(\.id)) {
             if let store {
-                do { pictures = try await MacExportPage.resolve(images, in: store) } catch {
+                do {
+                    let resolved = try await MacExportPage.resolve(images, in: store)
+                    guard !Task.isCancelled else { return }
+                    pictures = resolved
+                    refusal = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
                     refusal = error.localizedDescription
                     pictures = images.enumerated().map { Picture(id: $0, image: $1, frameID: nil, why: nil) }
                 }
@@ -166,7 +176,12 @@ private struct MacExportScreen: View {
     @State private var estimate: Int64?
 
     private var run: MacExportRun { .shared }
-    private var frames: [LibraryFrame] { pictures.compactMap { $0.frameID.flatMap { library.frame($0) } } }
+    private var sourcePlan: FilmLabSourceExportPlan {
+        FilmLabSourceExportPlan(requested: pictures.map {
+            .init(id: $0.frameID, url: $0.image.url, source: $0.image.id.source)
+        }, library: library)
+    }
+    private var frames: [LibraryFrame] { sourcePlan.connectedIDs.compactMap { library.frame($0) } }
     /// A batch under way, this page's or one it was opened over (Develop's Exporting).
     private var busy: Bool { run.isRunning || exporter.isExporting }
 
@@ -361,7 +376,9 @@ private struct MacExportScreen: View {
                     if run.isRunning { run.stop() } else { exporter.stop() }
                 }
             } else {
-                CapsuleButton(title: buttonTitle(recipe), height: 48, enabled: !frames.isEmpty) { start(recipe) }
+                FilmLabSourceExportControls(sourcePlan, height: 48) {
+                    CapsuleButton(title: buttonTitle(recipe), height: 48, enabled: !frames.isEmpty) { start(recipe) }
+                }
             }
         }
         .padding(.horizontal, Theme.Metric.margin)
@@ -493,7 +510,9 @@ private struct MacExportScreen: View {
     /// Export: the batch, one picture at a time (`MacExportRun`). `chosen` is a folder just picked, before
     /// the page's own state has it.
     private func start(_ recipe: ExportRecipe, folder chosen: URL? = nil) {
-        guard !frames.isEmpty else { return }
+        let plan = sourcePlan
+        plan.log()
+        guard !plan.connectedIDs.isEmpty else { return }
         let folder = chosen ?? self.folder
         // Files with no folder yet (or one that has gone): Finder's panel first, then the batch.
         if recipe.destination == .files, folder.map({ FileManager.default.fileExists(atPath: $0.path) }) != true {
@@ -505,7 +524,7 @@ private struct MacExportScreen: View {
         let leftOut = pictures.compactMap { p -> MacExportRun.LeftOut? in
             p.why.map { .init(name: p.image.fileName, why: $0) }
         }
-        run.start(frames.map(\.id), leftOut: leftOut, recipe: recipe, folder: folder, exporter: exporter)
+        run.start(plan.connectedIDs, leftOut: leftOut, recipe: recipe, folder: folder, exporter: exporter)
     }
 
     // MARK: the preview
@@ -612,7 +631,7 @@ private struct MacExportScreen: View {
     /// frame with a develop page open on it has that page's (`MacShownFrame`); one the engine cannot read
     /// (its disk away) keeps its preview, and the develop is not queued (`AppServices.queueDevelop`).
     private func want(_ p: MacExportPage.Picture) {
-        guard let id = p.frameID, !asked.contains(id), let f = library.frame(id), !f.isComposite,
+        guard !FilmLabSourceStatus.shared.isOffline(p.image.url), let id = p.frameID, !asked.contains(id), let f = library.frame(id), !f.isComposite,
               model.darkroom.makesPictures, model.openSession(id) == nil, !f.develop.isBusy else { return }
         // A develop whose file is missing (`DevelopedPicture.isMissing`) is none.
         guard model.darkroom.needsDevelop(f) else { return }

@@ -748,6 +748,7 @@ struct MacLibraryDialogs: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .filmLabReconnectPresentation(active: !MacLibraryBrowser.shared.exportAsked && !model.router.sheets.contains(where: \.isMacExportPage))
             .alert(actions.refusalTitle ?? L("This picture cannot be opened"),
                    isPresented: Binding(get: { actions.refusal != nil },
                                         set: { if !$0 { actions.refusal = nil; actions.refusalTitle = nil } })) {

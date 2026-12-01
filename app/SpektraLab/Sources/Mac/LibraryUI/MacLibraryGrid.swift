@@ -527,6 +527,7 @@ struct MacGridCell: View {
         let box = CGSize(width: side - inset * 2, height: side - inset * 2 - badges)
         VStack(spacing: 0) {
             picture(in: box)
+                .opacity(FilmLabSourceStatus.shared.isOffline(image.url) ? 0.6 : 1)
                 .frame(width: box.width, height: box.height)
             badgeLine.frame(height: badges)
         }
@@ -544,7 +545,9 @@ struct MacGridCell: View {
 
     /// A picture opened in Develop is drawn as its frame (its develop); any other by its file's embedded preview.
     @ViewBuilder private func picture(in box: CGSize) -> some View {
-        if let id = image.develop?.frameID, let kept = library.frame(id) {
+        if FilmLabSourceStatus.shared.isOffline(image.url), let frame = library.frame(image.develop?.frameID) {
+            FilmLabOfflinePicture(frame: frame)
+        } else if let id = image.develop?.frameID, let kept = library.frame(id) {
                 let frame = MacShownFrame.of(kept, model: model)
                 let a = MacShownFrame.aspect(frame)
                 let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
@@ -609,7 +612,7 @@ struct MacBadgeLine: View {
             }
             HStack(spacing: MacMetric.pt(4)) {
                 MacColorTag(label: image.colorLabel)
-                if image.isOffline {
+                if image.isOffline || FilmLabSourceStatus.shared.isOffline(image.url) {
                     Image(systemName: "externaldrive.badge.xmark").font(MacMetric.font(9)).foregroundStyle(Theme.danger)
                 }
             }
@@ -718,9 +721,13 @@ struct MacFileThumb: View {
     @State private var failed = false
     /// The picture shown first was made, not found in memory: it fades in (`fades`).
     @State private var arrived = false
+    @State private var loadedURL: URL?
 
     var body: some View {
-        let px = PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale) ?? 256
+        let status = FilmLabSourceStatus.shared
+        let offline = status.isOffline(url)
+        let tracked = status.isTracked(url)
+        let px = max(tracked ? 512 : 1, PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale) ?? 256)
         ZStack {
             if let image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
@@ -729,7 +736,10 @@ struct MacFileThumb: View {
                 RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Theme.plot)
                     .frame(width: box.width * 0.9, height: box.width * 0.6)
                     .overlay {
-                        if failed { Image(systemName: "photo.badge.exclamationmark").font(MacMetric.font(16)).foregroundStyle(Theme.faint) }
+                        if offline || failed {
+                            Image(systemName: offline ? "externaldrive" : "photo.badge.exclamationmark")
+                                .font(MacMetric.font(16)).foregroundStyle(Theme.faint)
+                        }
                     }
                     .transition(.opacity)
             }
@@ -737,11 +747,12 @@ struct MacFileThumb: View {
         .frame(width: box.width, height: box.height)
         .filmLabFlightBitmap(image)
         .animation(fades && arrived ? .easeOut(duration: 0.22) : nil, value: image != nil)
-        .task(id: "\(url.path)@\(px)") {
+        .task(id: "\(url.path)@\(px)|\(tracked)|\(offline)") {
             // The frame the camera cropped to (`CameraCrop`: a Leica Q3's digital zoom), as the frame made
             // of this file will open with it in Develop. Cut here and not in `ThumbnailStore`, whose
             // picture of a file is the whole source a frame's crop is drawn over (`CroppedPicture`, the
             // crop page).
+            if loadedURL != url { image = nil; failed = false; arrived = false; loadedURL = url }
             let known = MacCameraCrops.shared.known(url)
             let hit = ThumbnailStore.shared.cached(.file(url), maxPixel: px) ?? ThumbnailStore.shared.cachedAny(.file(url))
             // A picture already in memory is drawn at once — cut where the crop is known, whole until
@@ -750,6 +761,16 @@ struct MacFileThumb: View {
                 image = MacCameraCrops.cut(hit, known)
                 if known != nil { MacThumbAspects.shared.learn(url, image?.size ?? hit.size) }
             }
+            if offline {
+                if hit == nil, image == nil {
+                    let kept = await FilmLabSourceThumbs.shared.read(url)
+                    guard !Task.isCancelled else { return }
+                    image = kept
+                    if let kept { MacThumbAspects.shared.learn(url, kept.size) }
+                }
+                return
+            }
+            failed = false
             // Nil: not read (the header could not be): the picture is shown whole, and asked again next time.
             let reading: CameraCrop.Reading?
             if let known { reading = known } else { reading = await MacCameraCrops.shared.read(url) }
@@ -758,7 +779,13 @@ struct MacFileThumb: View {
             let made = await ThumbnailStore.shared.image(.file(url), maxPixel: px)
             guard !Task.isCancelled else { return }
             if image == nil, made != nil { arrived = true }
-            if let made { image = MacCameraCrops.cut(made, reading) } else if image == nil { failed = true }
+            if let made {
+                image = MacCameraCrops.cut(made, reading)
+                if tracked, let image { Task(priority: .utility) { await FilmLabSourceThumbs.shared.save(image, for: url) } }
+            } else {
+                _ = await status.readFailed(url, trigger: "thumb")
+                if !Task.isCancelled, image == nil { failed = true }
+            }
             if let image { MacThumbAspects.shared.learn(url, image.size) }
         }
     }
@@ -1144,8 +1171,10 @@ struct MacStableLibraryPicture: View {
         let px = PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale)
         ZStack {
             // Already-developed cells never pay for a second RAW/file thumbnail while scrolling.
-            if usesCamera { MacFileThumb(url: image.url, box: box, fades: true) }
-            if let shown {
+            if FilmLabSourceStatus.shared.isOffline(image.url), let frame {
+                FilmLabOfflinePicture(frame: frame, maxPixel: px ?? 512)
+            } else if usesCamera { MacFileThumb(url: image.url, box: box, fades: true) }
+            if !FilmLabSourceStatus.shared.isOffline(image.url), let shown {
                 if plainStrip, let source = Layer2Copies.shared.stripThumbnail(shown, model: model) {
                     FrameThumbnail(source: source, pointSize: max(box.width, box.height))
                 } else {
@@ -1154,9 +1183,10 @@ struct MacStableLibraryPicture: View {
             }
         }
         .frame(width: box.width, height: box.height)
+        .opacity(FilmLabSourceStatus.shared.isOffline(image.url) ? 0.6 : 1)
         // Display-only edits (notably printCrop) must refresh the held frame even with the same pixels.
         .task(id: DisplayKey(row: image.id, picture: ref, pixels: px, plainStrip: plainStrip, edit: frame?.edit)) {
-            guard let frame, frame.shownDevelop != nil, let ref, let px else { return }
+            guard !FilmLabSourceStatus.shared.isOffline(image.url), let frame, frame.shownDevelop != nil, let ref, let px else { return }
             if shown?.developed?.picture == frame.developed?.picture, shown?.edit == frame.edit { return }
             guard await PictureLoading.picture(ref, maxPixel: px) != nil, !Task.isCancelled else { return }
             withAnimation(reduce ? nil : .easeOut(duration: 0.16)) { shown = frame; usesCamera = false }

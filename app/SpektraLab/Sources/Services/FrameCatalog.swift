@@ -241,7 +241,9 @@ final class FrameCatalog {
             }
             // on the Mac such a frame is the Mac
             // library's (`ImportService.adoptLibraryFiles`), and its file says where it is.
-            if recheckLooseFiles() { renewed = true }
+            #if !targetEnvironment(macCatalyst)
+            Task { await recheckLooseFiles() }
+            #endif
             if renewed || held { changed() }
             watchFolders()
         }
@@ -324,7 +326,7 @@ final class FrameCatalog {
     /// Sources list is shown) looks at the frames only of a folder whose answer changed. A check
     /// asked for while one runs runs once more after it.
     func recheckFolders(full: Bool = true) async {
-        if recheckLooseFiles() { changed() }
+        await recheckLooseFiles()
         guard !checking else { if full { checkAgain = true }; return }
         let folders = linkedFolders.filter { $0.bookmark != nil }
         guard !folders.isEmpty else { return }
@@ -501,26 +503,53 @@ final class FrameCatalog {
     /// (the owner, 2026-10-24). Its file is asked instead: there, available; gone from a disk that is
     /// here, missing; on a disk that is not mounted, away. Asked at launch and with every folder check
     /// (activation, *Check Again*, a disk mounting or ejecting). Returns whether a frame changed.
-    @discardableResult
-    func recheckLooseFiles() -> Bool {
-        let fm = FileManager.default
-        var moved = false
-        for i in frames.indices {
-            guard case .linkedFolder(let disk, _) = frames[i].source,
-                  !linkedFolders.contains(where: { $0.holds(frames[i].source) }),
-                  let url = frames[i].picture.fileURL else { continue }
-            if case .inCloud = frames[i].original { continue }
-            let state: OriginalState
-            if fm.fileExists(atPath: url.path) {
-                state = .available
-            } else {
-                let parts = url.standardizedFileURL.pathComponents
-                let volume = parts.count > 2 && parts[1] == "Volumes" ? "/Volumes/" + parts[2] : "/"
-                state = fm.fileExists(atPath: volume) ? .missing : .offline(disk: disk)
-            }
-            if frames[i].original != state { let before = frames[i]; frames[i].original = state; publish(before, frames[i]); moved = true }
+    func recheckLooseFiles() async {
+        let status = FilmLabSourceStatus.shared
+        #if targetEnvironment(macCatalyst)
+        guard status.ready else { return }
+        #endif
+        let loose = frames.compactMap { f -> (UUID, URL, OriginalState, String)? in
+            guard case .linkedFolder(let disk, _) = f.source, f.original != .inCloud,
+                  !linkedFolders.contains(where: { $0.holds(f.source) }),
+                  let url = f.picture.fileURL, !status.isTracked(url) || status.availability(url) == true else { return nil }
+            return (f.id, url, f.original, disk)
         }
-        return moved
+        guard !loose.isEmpty else { return }
+        let changes = await Task.detached(priority: .utility) {
+            loose.compactMap { id, url, previous, disk -> (UUID, URL, OriginalState, OriginalState)? in
+                let fm = FileManager.default
+                var next = OriginalState.available
+                if !fm.fileExists(atPath: url.path) {
+                    let volume = FilmLabSourcePath.volume(url.path)
+                    next = volume.map { fm.fileExists(atPath: "/Volumes/" + $0) } == false ? .offline(disk: disk) : .missing
+                }
+                return next == previous ? nil : (id, url, previous, next)
+            }
+        }.value
+        batch {
+            for (id, url, before, next) in changes {
+                guard let f = frame(id), f.picture.fileURL == url, f.original == before,
+                      !status.isTracked(url) || status.availability(url) == true, !linkedFolders.contains(where: { $0.holds(f.source) }) else { continue }
+                update(id) { $0.original = next }
+            }
+        }
+    }
+
+    /// The root probe owns Mac catalog frames. It never soft-removes a missing row or
+    /// asks the drive about every individual picture when a volume changes.
+    func applySourceAvailability(_ status: FilmLabSourceStatus) {
+        batch {
+            for frame in frames {
+                guard case .linkedFolder(let disk, _) = frame.source, let url = frame.picture.fileURL,
+                      let online = status.availability(url) else { continue }
+                let next: OriginalState = online ? .available : .offline(disk: disk)
+                // A readable folder does not bring back one deleted file: `recheckLooseFiles` asks the file itself.
+                if online, frame.original == .missing { continue }
+                if frame.original != next, frame.original != .inCloud {
+                    update(frame.id) { $0.original = next }
+                }
+            }
+        }
     }
 
     /// Checks again when the app comes back to the front (a disk may have been plugged in, a folder
@@ -581,6 +610,15 @@ final class FrameCatalog {
         var after = value // publish can synchronously call a listener; never reuse its old array offset
         after.develop = before.develop
         if after != before { changed() }
+    }
+
+    /// Path joins take the last frame for a duplicate key. Preserve both frames and persist that precedence.
+    func preferReconnectFrames(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        frames = frames.filter { !ids.contains($0.id) } + frames.filter { ids.contains($0.id) }
+        positions = Dictionary(uniqueKeysWithValues: frames.indices.map { (frames[$0].id, $0) })
+        structureRevision &+= 1
+        changed()
     }
 
     func add(_ new: [LibraryFrame]) {
@@ -663,6 +701,9 @@ final class FrameCatalog {
     /// or its cancel read as `.developed`, would stand for a develop that is not there.
     func apply(_ snapshot: JobSnapshot) {
         let job = snapshot.job
+        if job.kind.isCanvas, case .failed = snapshot.state, let url = frame(job.frameID)?.picture.fileURL {
+            Task { await FilmLabSourceStatus.shared.readFailed(url, trigger: "develop") }
+        }
         guard job.kind == .shot || (job.kind == .importDevelop && job.tier != .full) else { return }
         update(job.frameID) { frame in
             switch snapshot.state {

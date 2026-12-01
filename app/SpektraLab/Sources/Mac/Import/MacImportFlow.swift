@@ -213,6 +213,7 @@ struct MacImportFlow: View {
             MacImportClock.mark("page appeared")
             guard session == nil else { return }
             let s = MacImportSession(store: store)
+            FilmLabImportProbe.shared?.presented(request, session: s)
             session = s
             MacImportDrop.open = s
             #if DEBUG
@@ -264,7 +265,7 @@ private enum MacImportPicker: Hashable {
 
 /// "~/Pictures/Imports", "/Volumes/PhotoCard": where a folder is, whole (never cut short).
 private func placeWords(_ url: URL) -> String {
-    (url.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath
+    (url.path as NSString).abbreviatingWithTildeInPath
 }
 
 private struct MacImportPage: View {
@@ -305,7 +306,7 @@ private struct MacImportPage: View {
         .background { keys }
         .macPageActions(confirmTitle: session.importTitle, confirmEnabled: session.canImport && !choosingSources && !panelShown,
                         cancelEnabled: session.progress == nil && !choosingSources && !panelShown,
-                        confirm: { Task { if await session.run() != nil { done() } } }, cancel: cancel)
+                        confirm: { Task { await confirm() } }, cancel: cancel)
         .onChange(of: naming) { _, on in browser.typing = on }
         .onChange(of: panelShown) { _, up in session.finderUp = up || choosingSources }
         // A drop on the page, or on the window while the page is up: what was dropped joins the picks.
@@ -325,8 +326,15 @@ private struct MacImportPage: View {
                 library.finderPicks = nil
                 let access = FilmLabImport.shared.takePanelPicks()
                 Task {
-                    defer { for url in access { url.stopAccessingSecurityScopedResource() } }
-                    if await session.receivePicks(picks) { done() }
+                    do {
+                        defer { FilmLabPickedURL.release(access) }
+                        if await session.receivePicks(picks) {
+                            FilmLabImportProbe.shared?.fail("Only library documents picked")
+                            done()
+                            return
+                        }
+                    }
+                    await FilmLabImportProbe.shared?.confirmWhenReady(session, confirm: confirm)
                 }
                 return
             }
@@ -346,15 +354,15 @@ private struct MacImportPage: View {
             ask(.sources)
         }
         .task {
-            guard let urls = FilmLabCheckArgs.importURLs("--filmlab-import-add"), !urls.isEmpty else { return }
+            guard FilmLabCheckCopy.isOne, let paths = FilmLabCheckArgs.value("--filmlab-import-add") else { return }
+            let urls = paths.split(separator: "|").map { URL(filePath: String($0), directoryHint: .inferFromPath) }
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
             guard !session.closed, !session.finderUp, session.progress == nil else { return }
             _ = await session.receivePicks(urls, adding: true)
         }
         .task {
-            await FilmLabCheckArgs.importIfAsked(session: session) {
-                if await session.run() != nil { done() }
-            }
+            guard FilmLabImportProbe.shared?.hasList != true else { return }
+            if FilmLabCheckCopy.isOne { await FilmLabCheckArgs.importIfAsked(session: session, confirm: confirm) }
         }
         .fileImporter(isPresented: $panelShown, allowedContentTypes: asking.types,
                       allowsMultipleSelection: asking == .sources) { result in
@@ -373,6 +381,10 @@ private struct MacImportPage: View {
         } onCancellation: {
             cancelled()
         }
+    }
+
+    private func confirm() async {
+        if await session.run() != nil { done() }
     }
 
     private func ask(_ what: MacImportPicker) {
@@ -401,6 +413,7 @@ private struct MacImportPage: View {
     /// work fast"; a sample of the app showed its main thread idle and the panel's ViewBridge up). Taken
     /// down here, its own cancellation (`cancelled`) closes nothing twice: `done` is idempotent.
     private func cancel() {
+        FilmLabImportProbe.shared?.fail("Import cancelled")
         if panelShown { panelShown = false }
         done()
     }
@@ -443,17 +456,13 @@ private struct MacImportPage: View {
             status
                 .frame(maxWidth: .infinity)
                 .frame(minWidth: 1)   // the bar is the page's width even with no status to say
-            if session.progress != nil {
-                Button(L("Stop")) { session.stopAsked = true }
-                    .buttonStyle(MacImportButtonStyle(kind: .plain))
-                    .disabled(session.stopAsked)
-            } else {
+            if session.progress == nil {
                 Button(L("Cancel"), action: cancel)
                     .buttonStyle(MacImportButtonStyle(kind: .plain))
                     .keyboardShortcut(.cancelAction)
             }
             Button(session.importTitle) {
-                Task { if await session.run() != nil { done() } }
+                Task { await confirm() }
             }
             .buttonStyle(MacImportButtonStyle(kind: .primary))
             .disabled(!session.canImport)
@@ -469,13 +478,7 @@ private struct MacImportPage: View {
     /// The run's progress, the scan's, or why the import cannot start.
     @ViewBuilder private var status: some View {
         if let p = session.progress {
-            HStack(spacing: MacMetric.pt(8)) {
-                ProgressView(value: Double(p.done), total: Double(max(p.total, 1)))
-                    .frame(width: MacMetric.pt(140))
-                    .tint(Theme.accent)
-                Text(Self.words(p)).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            FilmLabImportProgressView(progress: p)
         } else if let problem = session.problem {
             Text(L(shown: problem)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
                 .fixedSize(horizontal: false, vertical: true)
@@ -498,15 +501,6 @@ private struct MacImportPage: View {
             Text(L("Space checks the picture shown; Import then takes the checked ones."))
                 .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private static func words(_ p: MacImportSession.Progress) -> String {
-        switch p.phase {
-        case .creating: L("Making the catalog…")
-        case .copying: L("Copying \(p.done.formatted()) of \(p.total.formatted())…")
-        case .adding: L("Importing \(p.done.formatted()) of \(p.total.formatted())…")
-        case .finishing: L("Opening the import…")
         }
     }
 
@@ -612,7 +606,7 @@ private struct MacImportColumn: View {
                 .accessibilityHint(L("Add…"))
                 .accessibilityAddTraits(session.picked.isEmpty ? [] : .isSelected)
                 .accessibilityIdentifier("mac.import.add")
-                ForEach(Array(session.picked.prefix(3)), id: \.standardizedFileURL) { url in
+                ForEach(Array(session.picked.prefix(3)), id: \.self) { url in
                     HStack(spacing: MacMetric.pt(8)) {
                         Text(url.lastPathComponent).font(MacMetric.font(12.5)).foregroundStyle(Theme.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -678,8 +672,8 @@ private struct MacImportColumn: View {
     }
 
     private var placements: some View {
-        let photoFolder = session.photoFolder.standardizedFileURL
-        let toPhotoFolder = session.placement == .copyToFolder && session.copyFolder?.standardizedFileURL == photoFolder
+        let photoFolder = session.photoFolder
+        let toPhotoFolder = session.placement == .copyToFolder && session.copyFolder == photoFolder
         return VStack(spacing: MacMetric.pt(6)) {
             MacImportRadioRow(title: L("Copy to photo location"), detail: placeWords(session.photoFolder),
                               symbol: "doc.on.doc", on: toPhotoFolder) { session.usePhotoFolder() }

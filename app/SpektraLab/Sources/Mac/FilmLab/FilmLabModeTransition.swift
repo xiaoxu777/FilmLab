@@ -103,8 +103,9 @@ final class FilmLabModeRequest: NSObject {
         let token = generation
         link?.invalidate()
         link = nil; self.commit = nil
+        FilmLabMotionFlightProbe.pressed()
         withAnimation(FilmLabModeMotion.pill(reduce: reduce)) { self.mode = mode }
-        if mode == .library {
+        if mode == .library || FilmLabMotionFlight.current?.atLibrary == true {
             // Snapshot the still-visible Develop page in this turn. Do not put the flight behind the request's
             // display-link/flush/async chain; its own flush presents the pill and the prepared layers together.
             commit()
@@ -222,6 +223,7 @@ private struct FilmLabColumnCardMotion<Body: View>: View {
     let role: FilmLabColumnCardRole
     let active: Bool
     @Environment(\.filmLabColumnSwitch) private var change
+    @Environment(\.filmLabPersonalizeParked) private var parked
     @Environment(\.filmLabColumnEntranceTicket) private var entrance
     @State private var y: CGFloat = 0
     @State private var gone: CGFloat = FilmLabModeMotion.switching && !FilmLabModeMotion.still ? 1 : 0
@@ -248,14 +250,17 @@ private struct FilmLabColumnCardMotion<Body: View>: View {
             .modifier(FilmLabModePartEffect(position: own, fade: own, leaving: false, probeTag: active ? probeTag : nil))
             // ShellContent and ModeColumn clear incoming animations. Reapply at the drawing that owns `gone`,
             // as the old arrival did; withAnimation in onAppear alone cannot cross those firewalls.
-            .animation(arriving ? animation() : nil, value: gone)
+            .animation(arriving && parked != true ? animation() : nil, value: gone)
+            .onChange(of: parked) { _, next in
+                if active, let next { gone = next ? 1 : 0 }
+            }
             .onAppear {
                 // Library arrivals have their own rise. A newly opened/photo-switched idle column is simply there.
                 if FilmLabColumnProbe.enabled {
                     FilmLabColumnProbe.entrance("mode-card tag=\(probeTag ?? "untagged") role=\(role) mode=\(change.mode.rawValue) started=\(change.started) switching=\(FilmLabModeMotion.switching) ticket=\(entrance != nil) arriving=\(arriving) gone=\(gone)",
                                                 press: change.started.isFinite ? change.started : CACurrentMediaTime())
                 }
-                gone = 0
+                gone = parked == true ? 1 : 0
             }
             .modifier(FilmLabColumnRise(active: active && !(role == .block && hasCards)))
             // Restore animation only at this drawing boundary; PartEffect clears layout animation again before
@@ -315,11 +320,12 @@ private enum FilmLabModeSlide {
 struct FilmLabKeptStockArrival: ViewModifier {
     let shown: Bool
     let arriving: Bool
+    @Environment(\.filmLabPersonalizeParked) private var parked
     @State private var lastTop: CGFloat?
     private var animation: Animation? {
         guard !FilmLabModeMotion.still else { return nil }
         guard shown else { return FilmLabModeSlide.removalAnimation() }
-        guard arriving else { return nil }
+        guard arriving, parked != true else { return nil }
         return Animation(FilmLabModeClock(position: FilmLabSpring.slide(reduce: false) ?? .linear(duration: 0),
                                          leaving: false, slow: FilmLabModeMotion.slow,
                                          delay: FilmLabModeMotion.calm ? 0 : 0.12 * FilmLabModeMotion.slow,
@@ -336,7 +342,7 @@ struct FilmLabKeptStockArrival: ViewModifier {
                               - geometry.frame(in: .named("FilmLab.column")).minY)
             }
             .modifier(FilmLabModePartEffect(position: shown ? 0 : 1, fade: shown ? 0 : 1,
-                                            leaving: !shown, probeTag: "keptStock"))
+                                            leaving: !shown, probeTag: parked == nil ? "keptStock" : "keptPersonalize"))
             .animation(animation, value: shown)
     }
 }
@@ -573,9 +579,7 @@ final class FilmLabModeProbe: NSObject {
         if !proFlips { FilmLabColumnProbe.startIfAsked() }
         appendLog("\(ISO8601DateFormatter().string(from: Date()))  args \(CommandLine.arguments.dropFirst().joined(separator: " "))\n")
         NSLog("[filmlab-%@] log %@", proFlips ? "pro" : "mode", logURL.path)
-        let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        l.add(to: .main, forMode: .common)
-        link = l
+        link = Self.frameClock { [weak self] now in self?.tick(now) }
         last = CACurrentMediaTime()
         // Warm the link before the first (possibly same-mode) press, rather than charging its startup to that press.
         DispatchQueue.main.asyncAfter(deadline: .now() + max(wait.isFinite ? wait : 0, 0.2)) { [self] in next() }
@@ -616,20 +620,28 @@ final class FilmLabModeProbe: NSObject {
 
     /// A mode, as the bar's switch and ⌘1–⌘5 ask for it (`MainWindowLayout.modeSwitch`).
     static func go(_ mode: WorkspaceMode, model: AppServices) {
+        let inDevelop = MacShellPath.develop(model.router.path) != nil
+        let dev = inDevelop ? MacShellBar.shared.develop : nil
+        let rows = model.macLibrary.actionRows
+        guard dev?.inCrop != true, inDevelop || mode == .library || !rows.isEmpty else { return }
         FilmLabModeRequest.shared.ask(mode, reduce: FilmLabModeMotion.calm) {
-            let browser = MacLibraryBrowser.shared
-            if MacShellPath.develop(model.router.path) != nil, let dev = MacShellBar.shared.develop {
-                if mode == .library { FilmLabMotionFlight.toLibrary(model: model) }
-                else if !dev.inCrop { browser.fullGrid = false; dev.chooseSurface(mode) }
-            } else if mode != .library {
-                browser.fullGrid = false
-                MacLibraryGo.choose(mode, rows: MacLibraryUI.store(model).images, model: model)
-            }
+            MainWindowLayout.chooseMode(mode, rows: rows, dev: dev, inDevelop: inDevelop, model: model)
         }
     }
 
-    @objc private func tick(_ l: CADisplayLink) {
-        let now = CACurrentMediaTime()
+    // One display callback clock for both check drivers. Each owns its own sampling windows.
+    @MainActor private final class ClockTarget: NSObject {
+        let sample: (Double) -> Void
+        init(_ sample: @escaping (Double) -> Void) { self.sample = sample }
+        @objc func fired(_ link: CADisplayLink) { sample(CACurrentMediaTime()) }
+    }
+    static func frameClock(_ sample: @escaping (Double) -> Void) -> CADisplayLink {
+        let link = CADisplayLink(target: ClockTarget(sample), selector: #selector(ClockTarget.fired(_:)))
+        link.add(to: .main, forMode: .common)
+        return link
+    }
+
+    private func tick(_ now: Double) {
         if began > 0, now <= ends {
             gaps.append((at: (now - began) * 1000, gap: (now - max(last, began)) * 1000))
         }

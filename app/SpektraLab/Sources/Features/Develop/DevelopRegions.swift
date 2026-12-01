@@ -1,7 +1,7 @@
 //  DevelopRegions.swift — where the develop page's parts go: the column (PAGES.md §2).
 //
 //  The picture side — its top bar, the picture, a pair's layer picker under the piece, the filmstrip at
-//  the foot — and the column, the two joined by one 1 pt line. With the column put away (⌘B) the picture
+//  the foot — and the column, the two joined by one 1 pt line. With the column put away (⌘T) the picture
 //  side is the window. One layout, so the picture is **the same view** however the window is resized:
 //  its zoom, its compare line, its decode and the original held are kept, and the page's session is never
 //  touched.
@@ -16,8 +16,8 @@ enum DevelopRegion: Int {
     case crop
     /// the grip on the line between the column and the picture side (`DividerGrip`).
     case columnGrip
-    /// the grip on the line over the filmstrip.
-    case stripGrip
+    /// The full-height row of thumbnails below the info line.
+    case thumbnails
 }
 
 private struct DevelopRegionKey: LayoutValueKey {
@@ -31,13 +31,22 @@ extension View {
 struct DevelopRegions: Layout {
     var top: CGFloat
     var layers: CGFloat = 0
-    var filmstrip: CGFloat = BrowserFilmstrip.height
+    var filmstrip: CGFloat
     /// How far the filmstrip sits into the window's bottom safe area, so it is lower on the screen
     /// (the owner, 2026-10-22); the picture ends where the strip starts.
     var filmstripReach: CGFloat = 0
     /// The column's width, as dragged (`PaneDividers`); fitted here to the page's width
     /// (`PaneDividers.columnRange`), so the page's body never reads the window's size (2026-11-22).
     var columnWidth: CGFloat = WindowLayout.columnWidth
+    var thumbnailHeight: CGFloat = 0
+    var columnReveal: CGFloat = 1
+    var stripReveal: CGFloat = 1
+    /// With Reduce Motion the reservation changes at once; outgoing chrome fades over the canvas.
+    var immediate: FilmLabChromeAxes?
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(columnReveal, stripReveal) }
+        set { columnReveal = newValue.first; stripReveal = newValue.second }
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         proposal.replacingUnspecifiedDimensions()
@@ -52,36 +61,30 @@ struct DevelopRegions: Layout {
         }
         place(.crop, b)
         let fitted = columnWidth.clamped(to: PaneDividers.columnRange(in: b.width))
-        let wall = WindowLayout.column(width: b.width, hasColumn: parts[.controls] != nil, columnWidth: fitted)
-        let left = wall.picture
-        // the column
-        // stands at the left, as Capture One's tools and the Mac library's sidebar do, and the picture
-        // side at its right. Nothing in either moves; with the column put away (⌘B) the picture is
-        // the window, as before.
-        let mirrored = wall.columnWidth > 0 && wall.rule != nil
-        let px = mirrored ? b.minX + wall.columnWidth + 1 : b.minX
+        let col = min(1, max(0, columnReveal)), strip = min(1, max(0, stripReveal))
+        let reserved = (fitted + 1) * (immediate.map { $0.column ? 1 : 0 } ?? col)
+        let px = b.minX + reserved, left = max(0, b.width - reserved)
+        let shift = immediate == nil ? reserved - fitted - 1 : 0
+        if FilmLabChromeFoldProbe.enabled { FilmLabChromeFoldProbe.fractions.editing(col, strip) }
         place(.top, CGRect(x: px, y: b.minY, width: left, height: top))
-        var foot = b.maxY
+        let stripSlot = thumbnailHeight * (immediate.map { $0.band ? 1 : 0 } ?? strip)
+        var foot = b.maxY - stripSlot
+        // Only the scroll viewport changes width. The strip head and individual cells have fixed proposals.
+        place(.thumbnails, CGRect(x: px, y: immediate == nil ? foot : b.maxY - thumbnailHeight,
+                                  width: left, height: thumbnailHeight))
         if parts[.filmstrip] != nil {
             foot -= filmstrip - filmstripReach
             place(.filmstrip, CGRect(x: px, y: foot, width: left, height: filmstrip))
         }
-        let reach = DividerGrip.reach
-        place(.stripGrip, parts[.filmstrip] != nil ? CGRect(x: px, y: foot + 0.5 - reach / 2, width: left, height: reach) : .zero)
         if parts[.layers] != nil {
             foot -= layers
             place(.layers, CGRect(x: px, y: foot, width: left, height: layers))
         }
         place(.canvas, CGRect(x: px, y: b.minY + top, width: left, height: foot - b.minY - top))
-        if mirrored {
-            place(.rule, CGRect(x: b.minX + wall.columnWidth, y: b.minY, width: 1, height: b.height))
-            place(.controls, CGRect(x: b.minX, y: b.minY, width: wall.columnWidth, height: b.height))
-        } else {
-            place(.rule, wall.rule.map { CGRect(x: b.minX + $0, y: b.minY, width: 1, height: b.height) } ?? .zero)
-            place(.controls, CGRect(x: b.minX + wall.columnX, y: b.minY, width: wall.columnWidth, height: b.height))
-        }
+        place(.rule, CGRect(x: b.minX + shift + fitted, y: b.minY, width: 1, height: b.height))
+        place(.controls, CGRect(x: b.minX + shift, y: b.minY, width: fitted, height: b.height))
         // The grip across the line, half on each side of it: laid over the whole page, it stands itself on the line
         // (`ColumnWidthGrip`, which reads the page's width so the page does not).
-        place(.columnGrip, wall.rule != nil ? b : .zero)
+        place(.columnGrip, b.offsetBy(dx: shift, dy: 0))
     }
 }

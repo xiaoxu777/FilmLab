@@ -39,7 +39,8 @@ final class FilmLabDrop {
     /// FilmLab takes this drop (else the import page does, as before): the sheet or the home page is up, or the
     /// project open takes photos.
     func routes() -> Bool {
-        guard let store else { return false }
+        if FilmLabProjectDelete.shared.busy { return true } // consume the drop over the modal
+        guard let store, MacImportDrop.open == nil, FilmLabImport.shared.run?.finished != false else { return false }
         if FilmLabNewProject.shared.shown || FilmLabHome.shared.shown { return !FilmLabHome.shared.welcome }
         return store.selectedSource.map(FilmLabImport.takesPhotos) ?? false
     }
@@ -63,23 +64,27 @@ final class FilmLabDrop {
     func perform(_ providers: [NSItemProvider], router: AppRouter) {
         let target = hover
         left()
-        guard let store else { return }
+        guard !FilmLabProjectDelete.shared.busy, let store else { return }
         Task {
             MacLibraryBrowser.shared.dropReading = providers.count
             let picks = await MacImportDrop.read(providers)
             MacLibraryBrowser.shared.dropReading = nil
+            if FilmLabProjectDelete.shared.busy {
+                if picks.copies { await Task.detached { MacImportDrop.discard(picks.urls) }.value }
+                return
+            }
             guard !picks.urls.isEmpty else { return }
             let sheet = FilmLabNewProject.shared
             if sheet.shown {
                 sheet.add(picks.urls, copies: picks.copies)
             } else if FilmLabHome.shared.shown {
                 if let target, let source = store.sources.first(where: { $0.id == target }) {
-                    FilmLabImport.shared.add(picks.urls, to: source, store: store)
+                    FilmLabImport.shared.add(picks.urls, copies: picks.copies, to: source, store: store)
                 } else {
                     sheet.open(with: picks.urls, copies: picks.copies)
                 }
             } else if let source = store.selectedSource {
-                FilmLabImport.shared.add(picks.urls, to: source, store: store)
+                FilmLabImport.shared.add(picks.urls, copies: picks.copies, to: source, store: store)
             }
         }
     }
@@ -101,35 +106,120 @@ final class FilmLabNewProject {
 
     var shown = false
     var name = ""
-    var items: [URL] = []
-    /// Some of `items` are the system's temporary copies (another app's promise): they are always copied.
-    var mustCopy = false
+    private(set) var items: [URL] = []
+    private(set) var folders: Set<URL> = []
+    private var temporary: Set<URL> = []
+    private var pending = 0
+    @ObservationIgnored private var keys: [URL: String] = [:]
+    @ObservationIgnored private var known: Set<String> = []
+    @ObservationIgnored private var grants: [URL] = []
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var preparation: Task<Void, Never>?
+
+    enum Count {
+        case empty, counting, known(FilmLabCopier.Size), unavailable
+    }
+    private(set) var count = Count.empty
+    @ObservationIgnored private var counting: Task<Void, Never>?
+
+    var allowsInPlace: Bool {
+        items.isEmpty || (items.count == 1 && temporary.isEmpty && folders.contains(items[0]))
+    }
+
+    var ready: Bool { pending == 0 && !items.isEmpty }
 
     func open(with urls: [URL] = [], copies: Bool = false) {
-        items = urls
-        mustCopy = copies
-        name = Self.suggestedName(for: urls)
-        withAnimation(.spring(duration: 0.35, bounce: 0.15)) { shown = true }
+        clear()
+        name = Self.dateName()
+        withAnimation(FilmLabSpring.select(reduce: UIAccessibility.isReduceMotionEnabled)) { shown = true }
+        add(urls, copies: copies)
     }
 
     func add(_ urls: [URL], copies: Bool) {
-        let known = Set(items.map(\.standardizedFileURL))
-        items += urls.filter { !known.contains($0.standardizedFileURL) }
-        mustCopy = mustCopy || copies
-        if name.isEmpty || name == Self.suggestedName(for: []) { name = Self.suggestedName(for: items) }
+        guard !urls.isEmpty else { return }
+        FilmLabImportProbe.shared?.mark("project_picks", count: urls.count)
+        let ticket = generation, previous = preparation
+        pending += 1
+        recount()
+        preparation = Task {
+            await previous?.value
+            let (batch, access) = await Task.detached(priority: .userInitiated) {
+                let access = urls.filter { $0.startAccessingSecurityScopedResource() }
+                return (FilmLabPickedURL.read(urls), access)
+            }.value
+            guard generation == ticket else {
+                FilmLabPickedURL.release(access)
+                if copies { Task.detached { MacImportDrop.discard(urls) } }
+                return
+            }
+            grants += access
+            var added: [URL] = []
+            for pick in batch where known.insert(pick.key).inserted {
+                keys[pick.url] = pick.key
+                added.append(pick.url)
+                if pick.directory { folders.insert(pick.url) }
+                if copies { temporary.insert(pick.url) }
+            }
+            items += added
+            if items.count == 1, let folder = folders.first, name.isEmpty || name == Self.dateName() {
+                name = folder.lastPathComponent
+            }
+            pending -= 1
+            if pending == 0 { recount() }
+        }
+    }
+
+    func waitForPicks() async { await preparation?.value }
+
+    func remove(_ url: URL) {
+        if let key = keys.removeValue(forKey: url) { known.remove(key) }
+        folders.remove(url)
+        items.removeAll { $0 == url }
+        if temporary.remove(url) != nil { Task.detached { MacImportDrop.discard([url]) } }
+        recount()
+    }
+
+    private func recount() {
+        counting?.cancel()
+        guard pending == 0 else { count = .counting; return }
+        guard !items.isEmpty else { count = .empty; return }
+        count = .counting
+        counting = Task { [items, folders] in
+            let size = try? await FilmLabCopier.measure(items, folders: folders)
+            guard !Task.isCancelled else { return }
+            count = size.map(Count.known) ?? .unavailable
+        }
+    }
+
+    func takeAccessForImport() -> (grants: [URL], temporary: [URL]) {
+        defer { grants = []; temporary = [] }
+        return (grants, Array(temporary))
+    }
+
+    private func clear() {
+        counting?.cancel()
+        counting = nil
+        count = .empty
+        let unused = Array(temporary)
+        if !unused.isEmpty { Task.detached { MacImportDrop.discard(unused) } }
+        FilmLabPickedURL.release(grants)
+        generation = UUID()
+        preparation = nil
+        grants = []
+        temporary = []
+        keys = [:]
+        known = []
+        items = []
+        folders = []
+        pending = 0
     }
 
     func close() {
         withAnimation(.easeOut(duration: 0.2)) { shown = false }
-        items = []
-        mustCopy = false
+        clear()
     }
 
-    /// The one folder dropped names the project; else today's date, as a roll is named.
-    static func suggestedName(for urls: [URL]) -> String {
-        if urls.count == 1, (try? urls[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            return urls[0].lastPathComponent
-        }
+    private static func dateName() -> String {
         let f = DateFormatter()
         f.locale = Language.shared.current.locale
         f.setLocalizedDateFormatFromTemplate("yMMMd")
@@ -142,6 +232,8 @@ struct FilmLabNewProjectSheet: View {
     let store: any MacLibraryData
     let router: AppRouter
     @FocusState private var naming: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var checkMode: FilmLabImport.Mode?
 
     private var sheet: FilmLabNewProject { .shared }
     private var imports: FilmLabImport { .shared }
@@ -178,43 +270,51 @@ struct FilmLabNewProjectSheet: View {
                 }
                 dropZone
                 storage
-                HStack(spacing: MacMetric.pt(10)) {
-                    Text(summary).font(MacMetric.font(12)).foregroundStyle(Theme.dim).lineLimit(1)
-                    Spacer()
-                    Button { sheet.close() } label: {
-                        Text(L("Cancel")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.text)
-                            .padding(.horizontal, MacMetric.pt(16)).frame(height: MacMetric.pt(32))
-                            .background(Capsule().fill(Theme.card))
+                Rectangle().fill(Theme.rule).frame(height: 1)
+                HStack(spacing: MacMetric.pt(12)) {
+                    Label(summary, systemImage: "photo.stack")
+                        .font(MacMetric.font(13)).foregroundStyle(Theme.secondaryText)
+                        .lineLimit(1).monospacedDigit()
+                    Spacer(minLength: 0)
+                    CapsuleButton(title: L("Cancel"), primary: false, height: MacMetric.pt(36), width: MacMetric.pt(96)) {
+                        sheet.close()
                     }
-                    .buttonStyle(.plain)
-                    Button(action: create) {
-                        Text(L("Create")).font(MacMetric.font(13, .semibold)).foregroundStyle(Theme.onSelection)
-                            .padding(.horizontal, MacMetric.pt(20)).frame(height: MacMetric.pt(32))
-                            .background(Capsule().fill(Theme.accent))
-                    }
-                    .buttonStyle(PressScale())
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(sheet.items.isEmpty)
-                    .opacity(sheet.items.isEmpty ? Theme.disabledOpacity : 1)
-                    .accessibilityIdentifier("filmlab.newproject.create")
+                    CapsuleButton(title: L("Create"), primary: sheet.ready, height: MacMetric.pt(36),
+                                  width: MacMetric.pt(96), enabled: sheet.ready, action: create)
+                        .keyboardShortcut(.defaultAction)
+                        .accessibilityIdentifier("filmlab.newproject.create")
                 }
             }
-            .padding(MacMetric.pt(22))
-            .frame(width: MacMetric.pt(520))
+            .padding(MacMetric.pt(24))
+            .frame(maxWidth: MacMetric.pt(560))
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.popover))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.rule, lineWidth: 1))
             .shadow(color: .black.opacity(0.45), radius: 30, y: 12)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isModal)
-            .transition(.scale(scale: 0.96).combined(with: .opacity))
+            .transition(FilmLabSpring.reduced(reduce) ? .opacity : .scale(scale: 0.98).combined(with: .opacity))
         }
         .onAppear { if sheet.items.isEmpty { naming = true } }
         .task {
-            guard FilmLabCheckArgs.newProjectTitle != nil, !FilmLabCheckArgs.newProjectCreated,
+            guard let delay = FilmLabCheckArgs.value("--filmlab-newproject-toggle").flatMap(Double.init),
+                  delay.isFinite, delay >= 0 else { return }
+            await sheet.waitForPicks()
+            do {
+                try await Task.sleep(for: .seconds(delay))
+                guard sheet.allowsInPlace else { return }
+                checkMode = storageMode == .copy ? .inPlace : .copy
+                defer { checkMode = nil }
+                try await Task.sleep(for: .seconds(delay))
+            } catch { return }
+        }
+        .task {
+            guard FilmLabCheckCopy.isOne, FilmLabCheckArgs.newProjectTitle != nil, !FilmLabCheckArgs.newProjectCreated,
                   let delay = FilmLabCheckArgs.newProjectCreate else { return }
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard sheet.shown, !sheet.items.isEmpty, !FilmLabCheckArgs.newProjectCreated else { return }
+            await sheet.waitForPicks()
+            guard sheet.shown, !Task.isCancelled, !FilmLabCheckArgs.newProjectCreated else { return }
+            guard sheet.ready else { FilmLabImportProbe.shared?.fail("No items to create project"); return }
             FilmLabCheckArgs.newProjectCreated = true
             create()
         }
@@ -229,20 +329,18 @@ struct FilmLabNewProjectSheet: View {
                 Image(systemName: "square.and.arrow.down.on.square").font(.system(size: MacMetric.pt(30), weight: .light))
                     .foregroundStyle(lit ? Theme.accent : Theme.dim)
                 Text(L("Drag photos or folders here")).font(MacMetric.font(14, .semibold)).foregroundStyle(Theme.text)
-                Text(L("From Finder, Bridge or a card. RAW, 3FR, DNG, JPEG, TIFF and HEIC."))
-                    .font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
             } else {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: MacMetric.pt(4)) {
+                    LazyVStack(alignment: .leading, spacing: MacMetric.pt(4)) {
                         ForEach(sheet.items, id: \.self) { url in
                             HStack(spacing: MacMetric.pt(8)) {
-                                Image(systemName: isFolder(url) ? "folder.fill" : "photo").font(MacMetric.font(12))
-                                    .foregroundStyle(isFolder(url) ? Theme.accent : Theme.secondaryText)
+                                Image(systemName: sheet.folders.contains(url) ? "folder.fill" : "photo").font(MacMetric.font(12))
+                                    .foregroundStyle(sheet.folders.contains(url) ? Theme.accent : Theme.secondaryText)
                                     .frame(width: MacMetric.pt(16))
                                 Text(url.lastPathComponent).font(MacMetric.font(12.5)).foregroundStyle(Theme.text)
                                     .lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 0)
-                                Button { sheet.items.removeAll { $0 == url } } label: {
+                                Button { sheet.remove(url) } label: {
                                     Image(systemName: "minus.circle").font(MacMetric.font(12)).foregroundStyle(Theme.dim)
                                 }
                                 .buttonStyle(.plain)
@@ -252,7 +350,7 @@ struct FilmLabNewProjectSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: MacMetric.pt(110))
+                .frame(height: MacMetric.pt(92))
                 Text(L("Drop more here to add them")).font(MacMetric.font(11)).foregroundStyle(Theme.dim)
             }
             Button {
@@ -268,69 +366,61 @@ struct FilmLabNewProjectSheet: View {
             .accessibilityIdentifier("filmlab.newproject.choose")
         }
         .padding(MacMetric.pt(18))
-        .frame(maxWidth: .infinity, minHeight: MacMetric.pt(190))
+        .frame(maxWidth: .infinity, minHeight: MacMetric.pt(164))
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(lit ? Theme.accent.opacity(0.08) : Theme.well.opacity(0.6)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(lit ? Theme.accent : Theme.field, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
         .animation(.easeOut(duration: 0.15), value: lit)
     }
 
-    /// Copy (the default) or leave them where they are, compact; the photo folder under it.
+    private var storageMode: FilmLabImport.Mode {
+        sheet.allowsInPlace ? checkMode ?? imports.mode : .copy
+    }
+
     private var storage: some View {
         VStack(alignment: .leading, spacing: MacMetric.pt(8)) {
-            HStack(spacing: MacMetric.pt(6)) {
-                choice(.copy, L("Copy into my photo folder"))
-                choice(.inPlace, L("Leave them where they are"))
+            HStack(spacing: MacMetric.pt(16)) {
+                Text(L("Photo storage")).font(MacMetric.font(15, .semibold)).foregroundStyle(Theme.text)
                 Spacer(minLength: 0)
+                SegmentedSwitch(options: [.copy, .inPlace], selection: Binding(get: { storageMode }, set: {
+                    if sheet.allowsInPlace { imports.mode = $0 }
+                }), title: { $0 == .copy ? L("Copy to library") : L("Keep in place") },
+                                segmentWidth: MacMetric.pt(134), height: MacMetric.pt(38), size: MacMetric.pt(14),
+                                disabled: sheet.allowsInPlace ? [] : [.inPlace])
+                .fixedSize()
             }
-            Text(storageNote).font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(storageNote).font(MacMetric.font(13)).foregroundStyle(Theme.secondaryText)
+                .lineLimit(1).frame(height: MacMetric.pt(20), alignment: .leading)
+                .contentTransition(.opacity)
+                .animation(FilmLabSpring.fade(reduce: reduce), value: storageNote)
         }
-    }
-
-    private func choice(_ mode: FilmLabImport.Mode, _ title: String) -> some View {
-        let on = imports.mode == mode
-        return Button { imports.mode = mode } label: {
-            HStack(spacing: MacMetric.pt(6)) {
-                Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Theme.accent : Theme.dim)
-                Text(title).foregroundStyle(on ? Theme.text : Theme.secondaryText)
-            }
-            .font(MacMetric.font(12.5, .medium))
-            .padding(.horizontal, MacMetric.pt(10)).frame(height: MacMetric.pt(28))
-            .background(Capsule().fill(on ? Theme.card : .clear))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-
-    private var leavesInPlace: Bool {
-        imports.mode == .inPlace && !sheet.mustCopy && sheet.items.count == 1 && isFolder(sheet.items[0])
     }
 
     private var storageNote: String {
-        if imports.mode == .copy {
-            return L("The photos are copied into \(imports.folderShown)/\(FilmLabImport.folderName(sheet.name)). The originals are only read.")
-        }
-        return leavesInPlace ? L("The folder is opened where it is; nothing is copied.")
-            : L("Single photos are always copied into the project's folder — leaving them in place works for one folder.")
+        if !sheet.allowsInPlace { return L("Individual photos must be copied.") }
+        return storageMode == .copy ? L("Copy originals to the library and unplug the drive.")
+            : L("No extra space. Connect the drive to develop or export.")
     }
 
     private var summary: String {
-        let folders = sheet.items.filter(isFolder).count, files = sheet.items.count - folders
-        if sheet.items.isEmpty { return L("Nothing added yet") }
-        var parts: [String] = []
-        if folders > 0 { parts.append(folders == 1 ? L("1 folder") : L("\(folders) folders")) }
-        if files > 0 { parts.append(files == 1 ? L("1 photo") : L("\(files) photos")) }
-        return parts.joined(separator: " · ")
+        switch sheet.count {
+        case .empty: return L("Nothing added yet")
+        case .counting: return L("Counting photos…")
+        case .unavailable: return L("Photo count unavailable")
+        case .known(let size):
+            let bytes = size.bytes.formatted(.byteCount(style: .decimal, spellsOutZero: false).locale(Language.shared.current.locale))
+            return L("\(size.photos) photos · \(bytes)")
+        }
     }
 
-    private func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-
     private func create() {
-        let items = sheet.items, name = sheet.name, copies = sheet.mustCopy
+        guard sheet.ready else { return }
+        let items = sheet.items, name = sheet.name, inPlace = storageMode == .inPlace, directories = sheet.folders
+        FilmLabImportProbe.shared?.mark("project_create", count: items.count)
+        let access = sheet.takeAccessForImport()
         sheet.close()
-        FilmLabImport.shared.createProject(named: name, items: items, copies: copies, store: store, router: router)
+        FilmLabImport.shared.createProject(named: name, items: items, inPlace: inPlace, directories: directories,
+                                          grants: access.grants, temporary: access.temporary, store: store, router: router)
     }
 }
 

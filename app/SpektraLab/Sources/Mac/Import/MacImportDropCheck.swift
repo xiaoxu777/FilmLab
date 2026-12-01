@@ -422,7 +422,7 @@ enum MacImportDropCheck {
                 let temp = tempCopy(of: loose)
                 MacImportDrop.receive(.init(urls: [temp], copies: true), router: router)
                 r.check(library.droppedPicks == nil, "and is not kept for later")
-                r.check(!fm.fileExists(atPath: temp.path), "its temporary copy is removed")
+                r.check(await waitFor(2) { !fm.fileExists(atPath: temp.path) }, "its temporary copy is removed")
                 _ = await waitFor(3) { !library.importFinding }
                 let off = await gone()
                 r.record("5 drop under the Finder panel", ["gone_ms": off, "covers": covers()])
@@ -492,11 +492,11 @@ enum MacImportDropCheck {
                 r.check(!s.canImport && s.notReady == L("These pictures came from another app: copy them into the catalog or to a folder."),
                         "and Add to Catalog is refused for them, in the catalog's words: \(s.notReady ?? "-")")
                 _ = await s.receivePicks([loose])        // the Finder panel's Choose…: the picks replaced
-                r.check(!fm.fileExists(atPath: temp.path), "copies replaced by a new pick are removed")
+                r.check(await waitFor(2) { !fm.fileExists(atPath: temp.path) }, "copies replaced by a new pick are removed")
                 let temp2 = tempCopy(of: other)
                 _ = await s.receivePicks([temp2], adding: true, copies: true)
                 await cancel(s)
-                r.check(!fm.fileExists(atPath: temp2.deletingLastPathComponent().path), "a closed page removes its copies")
+                r.check(await waitFor(2) { !fm.fileExists(atPath: temp2.deletingLastPathComponent().path) }, "a closed page removes its copies")
             } else {
                 r.check(false, "a drop of temporary copies opens the page")
             }

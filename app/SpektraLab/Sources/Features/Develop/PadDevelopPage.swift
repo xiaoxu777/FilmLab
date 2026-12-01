@@ -11,7 +11,7 @@
 //  canvas is one view (`DevelopRegions`), so the zoom, Compare and the original survive, and nothing
 //  is developed again.
 //
-//  **Keys** (PAGES.md §6): ⌘B the column; ← → the frame; Space held, the original; ⌘Z and ⇧⌘Z are
+//  **Keys** (PAGES.md §6): ⌘T the column, ⌘B the strip; ← → the frame; Space held, the original; ⌘Z and ⇧⌘Z are
 //  the menu bar's Edit menu, told what they mean here (`DevelopMenuCommands.swift`).
 
 import SwiftUI
@@ -36,6 +36,15 @@ extension DevelopWorkspace {
     /// the layout, and only the parts that need a number measure their own: the film panel's room
     /// (`columnPanel`), the column's grip (`ColumnWidthGrip`) and the crop (`CropPlacement`).
     var pageBody: some View {
+        OwnReads {
+            FilmLabChromeFold(column: columnShown, band: ShellFilmStrip.shown && inlineCrop == nil,
+                              keepContents: true) { phase in
+                pageRegions(phase)
+            }
+        }
+    }
+
+    private func pageRegions(_ phase: FilmLabChromePhase) -> some View {
         let cropping = inlineCrop
         // The pair's 44-unit band under the picture is gone on the Mac: its rows are the 图层 panel's, in the
         // column (`LayersPanel`, LAYERS-SPEC §3).
@@ -47,13 +56,14 @@ extension DevelopWorkspace {
         let splits = PaneDividers.shared
         // The filmstrip too, from today's height up ("its current height is also the narrowest").
         // FilmLab: the browser's strip under the info line, in the same slot: under the picture only (`ShellFilmStrip`).
-        let filmStrip = ShellFilmStrip.shown
-        let stripHeight = Self.infoStripHeight + (filmStrip ? FilmStripBar.height : 0)
+        let stripHeight = cropping == nil ? FilmStripBar.height : 0
         // Mac (the owner, 2026-10-27): the bar is the window's (`WindowToolbar`, full width above the
         // page, the actions pinned to its trailing edge), so the picture side keeps no top band of its
         // own — and nothing of it can be clipped by the browser beside it.
         let topBand: CGFloat = 0
-        return DevelopRegions(top: topBand, layers: layers, filmstrip: stripHeight, columnWidth: splits.columnWidth) {
+        return DevelopRegions(top: topBand, layers: layers, filmstrip: Self.infoStripHeight, columnWidth: splits.columnWidth,
+                              thumbnailHeight: stripHeight, columnReveal: phase.column, stripReveal: phase.band,
+                              immediate: phase.fadeOnly ? phase.target : nil) {
             // The one canvas, whatever the window: never rebuilt by a resize. Built in a view of its own
             // (`OwnReads`): the edit, the develop and the status line it is handed change with every layer act and
             // job, and read in the page's body each re-made the whole page — its column too (2.4.0 A2).
@@ -61,6 +71,8 @@ extension DevelopWorkspace {
             // frame's never drawn under the next, `FramePicture`, `HDRImage`), the mask stage and its pointer
             // are a frame's, as they were when the whole page was made again.
             OwnReads { canvas(cropping: cropping, arranging: arranging) }.id(frame.id)
+                .environment(\.filmLabChromeMoving, phase.moving)
+                .transaction { if phase.moving { $0.animation = nil } }
                 // 普通版's 预览效果 in 导出 (`FilmLabExportPurposePreview`): the place's mock-up in the viewer's place; nothing otherwise.
                 .overlay { FilmLabExportPurposePreview(session: session, frame: frame) }
                 // Where an export's card lifts from (`FilmLabExportStage`: stored, not observed — nothing is drawn again).
@@ -72,15 +84,23 @@ extension DevelopWorkspace {
             // same strip the library draws under its viewer (`MacInfoStrip`), with the develop's own
             // line in it, so the column keeps no status row.
             if cropping == nil {
-                VStack(spacing: 0) {
-                    macInfoStrip.frame(height: Self.infoStripHeight)
-                    if filmStrip { ShellFilmStrip().frame(height: FilmStripBar.height) }
+                macInfoStrip.frame(height: Self.infoStripHeight).padPart(.filmstrip)
+                ZStack {
+                    if phase.kept.band {
+                        ShellFilmStrip(reportsFrame: phase.mounted.band)
+                            .transaction { $0.animation = nil }
+                            .geometryGroup()
+                            .transition(.identity)
+                    }
                 }
-                .padPart(.filmstrip)
+                .opacity(Double(phase.band))
+                .allowsHitTesting(phase.mounted.band).accessibilityHidden(!phase.mounted.band)
+                .padPart(.thumbnails)
             }
-            if columnShown {
-                Rectangle().fill(Theme.wall).padPart(.rule)
-                Group {
+            Rectangle().fill(Theme.wall).opacity(Double(phase.column)).allowsHitTesting(false).padPart(.rule)
+            ZStack {
+                // A selected curve point registers Delete with the window while the curve is mounted.
+                if phase.mounted.column || (phase.kept.column && !columnMayOwnDelete) {
                     if cropping != nil {
                         // The column has no header of its own (the mode row is the window's bar's): the
                         // crop's controls stand in its place (`CropScreen(inline:)`, over the page).
@@ -89,10 +109,13 @@ extension DevelopWorkspace {
                         column
                     }
                 }
-                .background(Theme.background)
-                .filmLabFlightColumn(enabled: FilmLabColumnEntrance.off)
-                .padPart(.controls)
             }
+            .background(Theme.background)
+            .filmLabFlightColumn(enabled: phase.mounted.column && FilmLabColumnEntrance.off)
+            .opacity(Double(phase.column))
+            .disabled(!phase.mounted.column)
+            .allowsHitTesting(phase.mounted.column).accessibilityHidden(!phase.mounted.column)
+            .padPart(.controls)
             if let cropping {
                 // The crop lies over the whole page: the column's width it leaves is the window's to fit.
                 GeometryReader { page in
@@ -105,11 +128,12 @@ extension DevelopWorkspace {
                 .id(cropping.target == .source ? "crop.source" : "crop.finished")
                 .padPart(.crop)
             }
-            if columnShown {
-                // the line between the column and the picture side is dragged.
-                ColumnWidthGrip(splits: splits).padPart(.columnGrip)
+            if phase.mounted.column {
+                ColumnWidthGrip(splits: splits).opacity(Double(phase.column)).padPart(.columnGrip)
             }
         }
+        .clipped()
+        .onAppear { FilmLabChromeFoldProbe.startIfAsked(model) }
         // The keys and the menu bar.
         .background { keys }
         // ⌘Z and ⇧⌘Z are the menu bar's: it is told what they mean here (DevelopMenuCommands.swift). Told from a view of
@@ -144,7 +168,7 @@ extension DevelopWorkspace {
         // watermarks, in 个性化 before it (2026-11-25): the two pages of the Format step (`finishing`).
         .onChange(of: finishing, initial: true) { _, now in
             OpenFrameSession.edgeWanted = Self.edgeEverywhere || now
-            session.showsFilmEdge = Self.edgeEverywhere || now
+            FilmLabSwitchTiming.measure("edge.renderRequest") { session.showsFilmEdge = Self.edgeEverywhere || now }
         }
         .onChange(of: frame.id) { _, _ in session.showsFilmEdge = Self.edgeEverywhere || finishing }
         // A watermark's handles are 个性化's: 导出 shows the picture as it leaves, with nothing over it.
@@ -183,7 +207,7 @@ extension DevelopWorkspace {
         DevelopCanvas(frame: frame, edit: session.shownEdit, showsOriginal: original,
                       comparing: comparing, split: $split, initialZoom: opening.zoom,
                       developed: session.developed, progress: status.progress, piece: pieceMarks,
-                      allowsOriginalHold: true, edgedEdit: session.edit)
+                      allowsOriginalHold: true, edgedEdit: session.edit, finishingComposition: finishing)
             // under an inline crop the crop is the picture; the canvas stays (a crop
             // left keeps its zoom), unseen and untouched.
             // 摆放 puts the canvas back to its fit: a fraction of the picture on screen is then a fraction
@@ -317,7 +341,6 @@ extension DevelopWorkspace {
         var export: Bool
         var personalize: Bool
         var inCrop: Bool
-        var columnShown: Bool
         var cropEnabled: Bool
         var canUndo: Bool, canRedo: Bool
         var historyLoading: Bool
@@ -331,7 +354,7 @@ extension DevelopWorkspace {
         MacBarSignature(frame: frame.id, edit: navigation.surface == .edit,
                         export: finishing, personalize: personalizing,
                         inCrop: inlineCrop != nil || LayersStage.shared.arranging(frame.id) != nil,
-                        columnShown: columnShown, cropEnabled: cropAction != nil,
+                        cropEnabled: cropAction != nil,
                         canUndo: session.canUndo, canRedo: session.canRedo,
                         historyLoading: session.historyLoading,
                         resetTitle: resetTitle, resetEnabled: resetTitle != nil && resetChangesAnything,
@@ -343,6 +366,7 @@ extension DevelopWorkspace {
     /// surface's — Develop's crop of the picture before the film, Edit's of the finished one), the
     /// surface, and the actions — undo, redo, ⋯ (Reset on the Mac), Paste, Compare, Export (`exportIDs`).
     func publishShellBar() {
+        if FilmLabChromeFoldProbe.enabled { FilmLabChromeFoldProbe.mark("toolbarPublish") }
         #if DEBUG && SPK_ENGINE
         TransitionMarks.mark("bar")
         #endif
@@ -357,8 +381,8 @@ extension DevelopWorkspace {
         MacShellBar.shared.develop = MacDevelopBar(
             owner: ObjectIdentifier(session), frameID: frame.id,
             surface: s.edit ? .edit : s.personalize ? .personalize : s.export ? .export : .develop,
-            inCrop: s.inCrop, columnShown: s.columnShown,
-            toggleColumn: { withAnimation(motion) { pad?.columnHidden.toggle() } },
+            inCrop: s.inCrop, readColumnShown: { columnShown },
+            toggleColumn: { pad?.columnHidden.toggle() },
             // 裁剪 pressed while 摆放 is open finishes it, as it finishes a crop.
             crop: {
                 if LayersStage.shared.arranging(frame.id) != nil { LayersStage.shared.arranging = nil } else { cropAction?() }
@@ -418,7 +442,7 @@ extension DevelopWorkspace {
     /// Its width and height are the layout's (`DevelopRegions`), never arguments: a window resized moves it and
     /// does not make it again (2026-11-22).
     private var column: some View {
-        OwnReads { columnContent }
+        OwnReads { FilmLabSwitchTiming.measure("column.body") { columnContent } }
     }
 
     private var columnContent: some View {
@@ -435,11 +459,6 @@ extension DevelopWorkspace {
         // FilmLab: Develop has no tabs of its own (the mode row's 冲洗 · 导出 are its steps), so only Edit has a band.
         let band = showsNavigationBand && !picture && maskPage == nil && arranging == nil && navigation.surface != .develop
         let tabs: CGFloat = !band ? 0 : typeSize.isAccessibilitySize ? 60 : 56
-        let layersHeight = LayersPanel.height(piece, session: session)
-        // The column has no header (the mode row is the window's bar's), no action row (the actions are
-        // on the window's bar) and no status line (it is the info strip's, under the picture): the
-        // histogram first, on Develop and on Edit alike (HistogramPanel.swift).
-        let histogram = HistogramPanel.height()
         // FilmLab 导出 (the owner, 2026-11-24): the column is only how the photo leaves the app — no histogram, no 图层.
         // 个性化's too (2026-11-25).
         let export = exportColumnShown && arranging == nil
@@ -450,8 +469,7 @@ extension DevelopWorkspace {
             // again with the next frame's session (2.4.0 A2b).
             Group {
                 if !export {
-                    histogramPanel.frame(height: histogram, alignment: .top)
-                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: histogram)
+                    histogramPanel.fixedSize(horizontal: false, vertical: true)
                         .id(frame.id).filmLabColumnSection(.histogram).filmLabModePart("histogram")
                 }
             }
@@ -460,8 +478,8 @@ extension DevelopWorkspace {
             // it, the way to its pictures.
             Group {
                 if !export, !(FeatureFlags.simpleWindow && piece.isSingle) {
-                    LayersPanel(session: session, frame: frame).frame(height: layersHeight, alignment: .top)
-                        .animation(FilmLabSectionMotion.animation(reduceMotion), value: layersHeight)
+                    LayersPanel(session: session, frame: frame).fixedSize(horizontal: false, vertical: true)
+                        .filmLabSourceControls(frame: frame.picture.fileURL, mode: filmLabMode)
                         .filmLabColumnSection(.layers).filmLabModePart("layers")
                 }
             }
@@ -473,6 +491,7 @@ extension DevelopWorkspace {
                     ArrangeColumn(session: session, frame: frame, pick: arranging).clipped()
                 } else {
                     columnPanel
+                        .filmLabSourceControls(frame: frame.picture.fileURL, mode: filmLabMode)
                 }
             }
             // The panel takes the height the histogram, 图层 and the band leave (the layout's, not a number).
@@ -543,35 +562,51 @@ extension DevelopWorkspace {
     /// its own).
     private var exportColumnShown: Bool { finishing && !Self.edgeEverywhere }
 
+    private var columnMayOwnDelete: Bool {
+        switch filmLabMode {
+        case .edit: AdjustLayout.shared.isOpen(.curve)
+        case .develop: navigation.decodeTool == .curve
+        default: false
+        }
+    }
+
     private var stockPanelShown: Bool {
         !exportColumnShown && watermarkPage == nil && maskPage == nil && !session.layerPick.isPicture
             && navigation.surface == .develop && navigation.step == .filmAndPaper && stockStrip != nil
     }
 
     private var columnPanel: some View {
-        // Neither overlay sizes the column: its parent already offers the remaining height. The kept stock panel
-        // receives that room only while visible, and never a zero-width proposal on leaving a mode.
-        Color.clear
+        let showPersonalize = exportColumnShown && personalizing
+        return Color.clear
             .overlay(alignment: .topLeading) {
                 FilmLabKeptStockPanel(shown: stockPanelShown, mode: filmLabMode, frameID: frame.id) { activity, visit in
                     if let stockStrip { stockColumn(stockStrip, activity: activity, visit: visit) }
                 }
                 .equatable()
+                .id(frame.id)
                 .clipped()
             }
             .overlay(alignment: .topLeading) {
-                Group { if !stockPanelShown { modeColumnPanel.filmLabColumnTag("modeColumnPanel") } }
+                FilmLabWarmColumn(shown: showPersonalize, mode: filmLabMode, frameID: frame.id) {
+                    FilmLabPersonalizeColumn(session: session, frame: frame, ids: exportIDs, piece: personalizePiece)
+                        .modifier(FilmLabBlockMountProbe(tag: "personalize"))
+                        .filmLabModeBlock("personalize").filmLabColumnSection(.fallback)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                Group { if !stockPanelShown && !showPersonalize { modeColumnPanel.filmLabColumnTag("modeColumnPanel") } }
                     .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
             }
     }
 
     private func stockColumn(_ stockStrip: StockStrip, activity: FilmLabStockPanelActivity, visit: Int) -> some View {
-        VStack(spacing: 0) {
+        let decode = decodeSection
+        return VStack(spacing: 0) {
             GeometryReader { room in
                 ScrollViewReader { reader in
                 ScrollView(.vertical) {
                     StockPreviewPanel(session: session, strip: stockStrip, compact: compact, crop: nil,
-                                      decode: decodeSection, status: nil, foldable: true,
+                                      decode: decode, status: nil, foldable: true,
                                       room: room.size.height, width: room.size.width, panelActivity: activity, panelVisit: visit)
                         .frame(maxWidth: .infinity, alignment: .top)
                         .filmLabColumnTag("keptStock.content")
@@ -583,25 +618,21 @@ extension DevelopWorkspace {
                 }
             }
             // Both editions share the piece's grain amount. A VStack reserves its foot; the scroll cannot cover it.
-            FilmLabSimpleGrain(session: session).filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain)
+            FilmLabLiveControls { FilmLabSimpleGrain(session: session) }
+                .filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain)
         }
         .filmLabModeHeavyPart()
     }
 
     @ViewBuilder private var modeColumnPanel: some View {
-        if exportColumnShown, personalizing {
-            // 片边, 日期后背 and 水印, each a switch with its choices as pictures (`FilmLabPersonalizeColumn`).
-            FilmLabPersonalizeColumn(session: session, frame: frame, ids: exportIDs, piece: personalizePiece)
-                .modifier(FilmLabBlockMountProbe(tag: "personalize"))
-                .filmLabModeBlock("personalize").filmLabColumnSection(.fallback)
-        } else if exportColumnShown {
+        if exportColumnShown {
             // The export's choices scroll; its button stays at the column's foot (`FilmLabExportFooter`).
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     panel.frame(maxWidth: .infinity, alignment: .top)
                 }
                 .scrollIndicators(.hidden)
-                FilmLabExportFooter(frameIDs: exportIDs).filmLabColumnCard()
+                FilmLabExportFooter(frameIDs: exportIDs, current: frame.id).filmLabColumnCard()
             }
             .modifier(FilmLabBlockMountProbe(tag: "export"))
             .filmLabModeBlock("export").filmLabColumnSection(.fallback)

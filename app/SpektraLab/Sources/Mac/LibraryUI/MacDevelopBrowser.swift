@@ -25,8 +25,9 @@ import SwiftUI
 @MainActor
 enum MacDevelopOpening {
     static func open(_ image: MacImage, store: any MacLibraryData, into open: @escaping (LibraryFrame.ID) -> Void) {
+        if FilmLabSourceStatusCheck.restoringSingle == image.id { return }
         #if targetEnvironment(macCatalyst) && SPK_ENGINE
-        MacDevelopProxyPrefetch.current?.moving(to: image, in: store)
+        if !FilmLabSourceStatus.shared.isOffline(image.url) { MacDevelopProxyPrefetch.current?.moving(to: image, in: store) }
         #endif
         // The picture this library last opened: a mode press with nothing chosen opens it
         // (`MacLibraryPage.modePicture`).
@@ -34,7 +35,13 @@ enum MacDevelopOpening {
         if let id = image.develop?.frameID { open(id); return }
         guard let macStore = store as? CatalogSourcesStore else { return }
         Task {
-            guard let made = try? await macStore.frames(for: [image.id]), let id = made.frames[image.id] else { return }
+            guard let made = try? await macStore.frames(for: [image.id]), let id = made.frames[image.id] else {
+                if macStore.sourceStatus.isOffline(image.url) {
+                    macStore.model?.router.toLibrary()
+                    macStore.sourceStatus.nudge()
+                }
+                return
+            }
             open(id)
         }
     }
@@ -165,7 +172,7 @@ enum MacDevelopOpening {
         guard work == nil, let state = context(), state.allowed, completed != state, let model, let anchor,
               let i = index(anchor, in: model.macLibrary.images) else { return }
         let rows = model.macLibrary.images, j = i + direction
-        guard rows.indices.contains(j) else { return }
+        guard rows.indices.contains(j), !FilmLabSourceStatus.shared.isOffline(rows[j].url) else { return }
         let row = rows[j], stop = ProxyPrefetchTicket(source: rows[j].url, owner: anchor), generation = visit
         stopped = stop; observe()
         work = Task(priority: .background) { [weak self] in
@@ -234,11 +241,22 @@ enum MacDevelopOpening {
 @MainActor
 enum MacDevelopExport {
     static func ids(current: LibraryFrame.ID, model: AppServices) -> [LibraryFrame.ID] {
-        ids(current: current, rows: MacLibraryUI.store(model).images, selection: MacLibraryBrowser.shared.selection)
+        plan(current: current, model: model).connectedIDs
+    }
+
+    static func plan(current: UUID, model: AppServices) -> FilmLabSourceExportPlan {
+        let plan = plan(current: current, rows: MacLibraryUI.store(model).images, selection: MacLibraryBrowser.shared.selection, library: model.library)
+        plan.log()
+        return plan
     }
 
     static func ids(current: LibraryFrame.ID, rows: [MacImage], selection: Set<MacImage.ID>) -> [LibraryFrame.ID] {
-        let chosen = rows.filter { selection.contains($0.id) }.compactMap { $0.develop?.frameID }
-        return chosen.count < 2 ? [current] : chosen
+        plan(current: current, rows: rows, selection: selection, library: FilmLabSourceStatus.shared.library).connectedIDs
+    }
+
+    private static func plan(current: UUID, rows: [MacImage], selection: Set<MacImage.ID>, library: FrameCatalog?) -> FilmLabSourceExportPlan {
+        let chosen = rows.filter { selection.contains($0.id) }
+        if chosen.count < 2 { return FilmLabSourceExportPlan(requested: [current], library: library) }
+        return FilmLabSourceExportPlan(requested: chosen, library: library)
     }
 }

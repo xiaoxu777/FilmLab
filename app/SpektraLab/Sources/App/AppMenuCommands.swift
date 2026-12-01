@@ -19,6 +19,7 @@ struct AppMenuCommands: Commands {
                 MacLibraryBrowser.shared.askImport(MacLibraryUI.store(model))
             }
                 .keyboardShortcut(MacShortcut.importKey, modifiers: MacShortcut.importModifiers)
+            FilmLabReconnectCommand()
         }
         CommandGroup(replacing: .appSettings) {
             Button(L("Settings")) { SettingsRequest.openFromMenu(model.router) }
@@ -29,6 +30,11 @@ struct AppMenuCommands: Commands {
             Button(L("Home")) { FilmLabHome.shared.showHome() }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
             Button(L("Library")) {
+                if model.router.path.last.map(MacShellPath.isDevelop) == true,
+                   model.router.cover == nil, model.router.sheets.isEmpty, !FilmLabHome.shared.shown, !FilmLabHome.shared.welcome {
+                    FilmLabMotionFlight.toLibrary(model: model)
+                    return
+                }
                 FilmLabHome.shared.hideHome()
                 model.router.dismissAllSheets()
                 model.router.dismissCover()
@@ -42,7 +48,12 @@ struct AppMenuCommands: Commands {
             .keyboardShortcut("l", modifiers: [.command, .shift])
             }
             Divider()
-            Button(L("Back")) { if model.router.cover == nil, model.router.sheets.isEmpty { model.router.back() } }
+            Button(L("Back")) {
+                guard model.router.cover == nil, model.router.sheets.isEmpty else { return }
+                if model.router.path.count == 1, model.router.path.last.map(MacShellPath.isDevelop) == true {
+                    FilmLabMotionFlight.toLibrary(model: model)
+                } else { model.router.back() }
+            }
                 .keyboardShortcut("[", modifiers: .command)
         }
         CommandGroup(replacing: .help) {

@@ -6,7 +6,8 @@
 //  it as a pop-up button:
 //  - **Working copies** (`AppServices.setWorkingCopiesLimit`): originals brought here to develop at full
 //    size, and the RAWs' proxies; the oldest go first past the budget. *Clear Working Copies* takes them.
-//  - **Preview copies** (`AppServices.setPreviewCopiesLimit`): everything under `Previews`.
+//  - **Preview copies** (`AppServices.setPreviewCopiesLimit`): only stock cards are trimmed to fit the
+//    space left by the photo previews. Photo previews alone can exceed the budget.
 //  - **Full-size renders** (`AppSettings.fullRenderCacheLimit`, set through
 //    `AppServices.setFullRenderCacheLimit`): the `.spkfull` files of the pictures looked at most recently
 //    (`FullRender`). What it takes is counted here, from the files themselves, wherever under the app's
@@ -27,9 +28,9 @@
 //  Review, 2026-11-05: a Finder folder's, a Capture One session's and a Capture One catalog's previews are
 //  kept in SpektraLab's own library for each (`Libraries/Sources`, `Libraries/Linked`), which is inside the
 //  app's folder. They are a part of their own in *On this Mac* (`LibraryPreviews.measureOwn`), so the total
-//  counts them, listed in Sources or not; they are kept out of the *Preview copies* budget on purpose: a
-//  budget sweeps by age, and a library's previews are swept by nobody but *Delete Previews* (another Mac's
-//  frames' previews would look like orphans; `LibraryPreviews`). *Every library* lists each source's
+//  counts them, listed in Sources or not. A shared library has no age or size sweep because another Mac's
+//  previews could look like orphans. Replacing a render or removing its frame can retire that file;
+//  *Delete Previews* clears the selected library's unprotected previews. *Every library* lists each source's
 //  previews, measured every 30 s. *Delete Previews* asks first: it removes the previews for every Mac that
 //  opens the library.
 
@@ -129,6 +130,7 @@ struct MacSettingsStorage: View {
 
     private struct Part {
         let title: String
+        let note: String
         let bytes: Int64
         let budget: Budget?
         let keys: [String]
@@ -138,17 +140,23 @@ struct MacSettingsStorage: View {
         let s = library.storage
         let budgets = Self.budgets(model)
         return [
-            Part(title: L("Copied-in originals"), bytes: max(0, s.copiedInOriginals - full.inOriginals), budget: nil,
+            Part(title: L("Copied-in originals"), note: L("Original files stay here until you delete them."),
+                 bytes: max(0, s.copiedInOriginals - full.inOriginals), budget: nil,
                  keys: ["Copied-in originals"]),
-            Part(title: L("Working copies"), bytes: max(0, s.workingCopies - full.inWorkingCopies), budget: budgets[0],
+            Part(title: L("Working copies"), note: L("Temporary copies, least recently used first."),
+                 bytes: max(0, s.workingCopies - full.inWorkingCopies), budget: budgets[0],
                  keys: ["Working copies", "Working copies up to", " of %@ GB"]),
-            Part(title: L("Preview copies"), bytes: max(0, s.previewCopies - full.inPreviews), budget: budgets[1],
+            Part(title: L("Preview copies"), note: L("Only swatches go, least recently used first."),
+                 bytes: max(0, s.previewCopies - full.inPreviews), budget: budgets[1],
                  keys: ["Preview copies", "Preview copies up to"]),
-            Part(title: L("Previews of folders and Capture One"), bytes: ownPreviews.bytes, budget: nil,
+            Part(title: L("Previews of folders and Capture One"), note: L("FilmLab previews. Delete the selected library's below."),
+                 bytes: ownPreviews.bytes, budget: nil,
                  keys: ["Own library previews"]),
-            Part(title: L("Full-size renders"), bytes: full.bytes, budget: budgets[2],
+            Part(title: L("Full-size renders"), note: L("Cached renders, least recently used first."),
+                 bytes: full.bytes, budget: budgets[2],
                  keys: ["Full-size renders"]),
-            Part(title: L("Thumbnails and cache"), bytes: max(0, s.cache - full.inCache), budget: nil, keys: ["Thumbnails and cache"]),
+            Part(title: L("Thumbnails and cache"), note: L("Rebuildable files that macOS can clear."),
+                 bytes: max(0, s.cache - full.inCache), budget: nil, keys: ["Thumbnails and cache"]),
         ]
     }
 
@@ -171,15 +179,26 @@ struct MacSettingsStorage: View {
                 .padding(.vertical, MacMetric.pt(9))
                 .overlay(alignment: .bottom) { MacSettingsHairline() }
                 .macSettingsItem("Storage", "Limits", "%@ on this Mac")
-                ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
-                    partRow(part, last: i == parts.count - 1)
-                        .macSettingsItem(part.keys)
+                storageGrid { scale in
+                    GridRow {
+                        Color.clear.frame(height: 0).gridCellColumns(2).accessibilityHidden(true)
+                        Text(L("Limit")).font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
+                            .accessibilityAddTraits(.isHeader)
+                            .gridColumnAlignment(.trailing)
+                    }
+                    .padding(.top, MacMetric.pt(8))
+                    ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
+                        storageRow(scale, part.title, note: part.note, budget: part.budget, last: i == parts.count - 1) {
+                            Text(usage(part)).fixedSize().macSettingsItem(part.keys)
+                        }
+                    }
                 }
             } accessory: {
                 Button(L("Clear Working Copies")) {
                     withAnimation(.easeOut(duration: 0.2)) { model.clearWorkingCopies() }
                 }
                 .buttonStyle(MacSettingsButtonStyle())
+                .help(L("Clears unused working copies, RAW proxies and full-size renders."))
                 .disabled(library.storage.workingCopies <= 0)
                 .macSettingsItem("Clear Working Copies")
             }
@@ -228,11 +247,14 @@ struct MacSettingsStorage: View {
     /// edit stays as it stands, its history's Original from then on (`AppServices.clearAllHistory`).
     private var historyGroup: some View {
         MacSettingsGroup(title: L("Edit History")) {
-            MacSettingsRow(label: L("Edit history: \(historyBytes.map { $0 > 0 ? Fmt.fileSize($0) : "0 KB" } ?? L("Counting"))"), last: true) {
-                Button(L("Clear All…")) { confirmingClearHistory = true }
-                    .buttonStyle(MacSettingsButtonStyle(kind: .destructive))
-                    .disabled((historyBytes ?? 0) <= 0)
-                    .accessibilityIdentifier("settings.history.clear-all")
+            storageGrid { scale in
+                storageRow(scale, L("Edit history: \(historyBytes.map { $0 > 0 ? Fmt.fileSize($0) : "0 KB" } ?? L("Counting"))"),
+                           note: L("Last 256 steps per photo. Clearing keeps edits."), last: true) {
+                    Button(L("Clear All…")) { confirmingClearHistory = true }
+                        .buttonStyle(MacSettingsButtonStyle(kind: .destructive))
+                        .disabled((historyBytes ?? 0) <= 0)
+                        .accessibilityIdentifier("settings.history.clear-all")
+                }
             }
             .macSettingsItem("Edit history: %@", "Clear All…")
         }
@@ -292,8 +314,12 @@ struct MacSettingsStorage: View {
         let home = source?.previewHome
         MacSettingsGroup(title: L("Previews")) {
             if let source, let home {
-                MacSettingsValueRow(label: source.name, value: previewsUsage(home))
-                    .macSettingsItem("Library previews")
+                storageGrid { scale in
+                    storageRow(scale, source.name, note: L("Deleting these previews keeps your edits."), last: false) {
+                        Text(previewsUsage(home)).textSelection(.enabled)
+                    }
+                }
+                .macSettingsItem("Library previews")
                 MacSettingsRow(label: L("Where"), detail: (home.folder.path as NSString).abbreviatingWithTildeInPath, last: true) {
                     // Finder opens the folder itself, inside the package: the package opened would be the
                     // catalog, opened by whichever SpektraLab Finder picks.
@@ -334,9 +360,12 @@ struct MacSettingsStorage: View {
         let listed = model.macLibrary.sources.filter { $0.previewHome != nil }
         if !listed.isEmpty {
             MacSettingsGroup(title: L("Every library")) {
-                ForEach(Array(listed.enumerated()), id: \.element.id) { i, s in
-                    MacSettingsValueRow(label: s.name, value: everyLibrary[s.id].map(Self.words) ?? L("Counting"),
-                                        last: i == listed.count - 1)
+                storageGrid { scale in
+                    ForEach(Array(listed.enumerated()), id: \.element.id) { i, s in
+                        storageRow(scale, s.name, note: L("Select this library to clear its previews."), last: i == listed.count - 1) {
+                            Text(everyLibrary[s.id].map(Self.words) ?? L("Counting")).textSelection(.enabled)
+                        }
+                    }
                 }
             }
             .macSettingsItem("Every library's previews")
@@ -363,22 +392,64 @@ struct MacSettingsStorage: View {
         .accessibilityHidden(true)
     }
 
-    private func partRow(_ part: Part, last: Bool) -> some View {
-        MacSettingsRow(label: part.title, last: last) {
-            HStack(spacing: MacMetric.pt(12)) {
-                Text(usage(part)).font(MacMetric.font(13)).monospacedDigit().foregroundStyle(Theme.secondaryText)
-                    .fixedSize()
-                if let budget = part.budget {
-                    MacSettingsPopUp(label: budget.title, options: budget.choices.map { ($0, "\($0 >> 30) GB") },
-                                     selection: Binding(get: { budget.held() }, set: { budget.set($0) }),
-                                     other: "\(budget.held() >> 30) GB")
-                        .accessibilityIdentifier("mac.settings.budget.\(budget.id)")
+    private func storageGrid<Rows: View>(@ViewBuilder _ rows: @escaping (CGFloat) -> Rows) -> some View {
+        ViewThatFits(in: .horizontal) {
+            ForEach([1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.35] as [CGFloat], id: \.self) { scale in
+                FittedGrid(scale: scale) {
+                    Grid(alignment: .leading, horizontalSpacing: MacMetric.pt(12), verticalSpacing: 0) {
+                        rows(scale)
+                    }
+                    .scaleEffect(scale, anchor: .topLeading)
                 }
             }
         }
+        .padding(.horizontal, MacMetric.pt(MacSettingsMetric.inset))
     }
 
-    /// "1.2 GB" (a budget's "of 5 GB" is its pop-up button beside it); the full renders say "Counting"
+    /// Measure the grid at the same scale at which it is drawn. ViewThatFits then
+    /// chooses the largest version that shows the complete notes and both trailing columns.
+    private struct FittedGrid: Layout {
+        let scale: CGFloat
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let size = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width.map { $0 / scale }, height: nil))
+            return CGSize(width: size.width * scale, height: size.height * scale)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews[0].place(at: bounds.origin, anchor: .topLeading,
+                              proposal: ProposedViewSize(width: bounds.width / scale, height: nil))
+        }
+    }
+
+    private func limitLabel(_ bytes: Int64) -> String { L("Up to \(bytes >> 30) GB") }
+
+    @ViewBuilder private func storageRow<Value: View>(_ scale: CGFloat, _ title: String, note: String, budget: Budget? = nil,
+                                                       last: Bool, @ViewBuilder value: () -> Value) -> some View {
+        GridRow(alignment: .center) {
+            VStack(alignment: .leading, spacing: MacMetric.pt(2) / scale) {
+                Text(title).font(MacMetric.font(14, .medium)).foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: MacMetric.pt(320), alignment: .leading)
+                Text(note).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
+                    .lineLimit(1).fixedSize()
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            value().font(MacMetric.font(13)).monospacedDigit().foregroundStyle(Theme.secondaryText)
+                .multilineTextAlignment(.trailing).gridColumnAlignment(.trailing)
+            if let budget {
+                MacSettingsPopUp(label: budget.title, options: budget.choices.map { ($0, limitLabel($0)) },
+                                 selection: Binding(get: { budget.held() }, set: { budget.set($0) }),
+                                 other: limitLabel(budget.held()))
+                    .accessibilityIdentifier("mac.settings.budget.\(budget.id)")
+            }
+        }
+        .padding(.vertical, MacMetric.pt(8) / scale)
+        if !last { MacSettingsHairline().gridCellUnsizedAxes(.horizontal) }
+    }
+
+    /// "1.2 GB" (the limit has its own column); the full renders say "Counting"
     /// until they are counted.
     private func usage(_ part: Part) -> String {
         if part.budget?.id == "fullRenders", !measuredFull { return L("Counting") }

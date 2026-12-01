@@ -67,6 +67,8 @@ struct ExportOrder: Equatable, Sendable {
     var url: URL
     /// The file whose camera metadata travels with it: the frame's original.
     var metadataFrom: URL?
+    /// The signature captured when the batch started, shared by every encoder attempt.
+    var credit: FilmLabExportCredit? = nil
     /// Edit's Light, Curve and Colour (Layer 2), baked into the file by the
     /// same pass the page draws with (`Layer2Export`). Nil, or a neutral
     /// layer: the file is the develop, exactly as before.
@@ -93,6 +95,95 @@ enum ExportOutcome: Equatable, Sendable {
     case written(ExportWriter.Written)
     /// Why not, in the page's words. The details are in the log.
     case failed(String)
+}
+
+struct FilmLabExportCredit: Equatable, Sendable {
+    static let enabledKey = "filmlab.export.credit.enabled"
+    static let nameKey = "filmlab.export.credit.name"
+    static let copyrightKey = "filmlab.export.credit.copyright"
+
+    let name: String?
+    let copyright: String
+
+    static func suggestion(for name: String, on date: Date = Date()) -> String? {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let year = Calendar(identifier: .gregorian).component(.year, from: date)
+        return "© \(year) \(name)"
+    }
+
+    static func saved(in defaults: UserDefaults = .standard) -> Self? {
+        guard defaults.bool(forKey: "filmlab.showAdvanced"), defaults.bool(forKey: enabledKey) else { return nil }
+        let name = (defaults.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = defaults.string(forKey: copyrightKey) ?? ""
+        let rights = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? suggestion(for: name) : typed
+        guard let rights else { return nil }
+        return Self(name: name.isEmpty ? nil : name, copyright: rights)
+    }
+
+    /// The closest short fraction (continued fractions), as XMP writes a lens's focal lengths and apertures.
+    private static func fraction(_ value: Double) -> String {
+        guard value.isFinite, value >= 0, value < 1_000_000 else { return "0/0" }
+        var x = value, p = (0, 1), q = (1, 0)
+        while true {
+            let whole = Int(x.rounded(.down))
+            let next = (p: whole * p.1 + p.0, q: whole * q.1 + q.0)
+            if q.1 > 0, next.q > 1_000_000 { break }
+            p = (p.1, next.p); q = (q.1, next.q)
+            let rest = x - Double(whole)
+            if rest < 1e-9 || abs(Double(next.p) / Double(next.q) - value) < 1e-9 { break }
+            x = 1 / rest
+        }
+        return "\(p.1)/\(q.1)"
+    }
+
+    /// ImageIO can synthesize dc tags on read-back without writing an XMP packet. Hand it a parsed
+    /// packet as well as the native properties so readers which only inspect embedded XMP see them too.
+    static func add(_ image: CGImage, to destination: CGImageDestination, properties: [CFString: Any],
+                    credit: Self?) throws {
+        guard let credit else {
+            CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+            return
+        }
+        // A signature that cannot be built never costs the export: the picture is written without it.
+        let unsigned = properties
+        func writeUnsigned(_ what: String) {
+            NSLog("[filmlab-credit] %@ failed; written without the signature", what)
+            CGImageDestinationAddImage(destination, image, unsigned as CFDictionary)
+        }
+        var properties = properties
+        var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        var iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any] ?? [:]
+        let tags = CGImageMetadataCreateMutable()
+        if let name = credit.name {
+            tiff[kCGImagePropertyTIFFArtist] = name
+            iptc[kCGImagePropertyIPTCByline] = [name]
+            guard CGImageMetadataSetValueMatchingImageProperty(tags, kCGImagePropertyIPTCDictionary,
+                      kCGImagePropertyIPTCByline, [name] as CFArray) else { return writeUnsigned("XMP creator") }
+        }
+        tiff[kCGImagePropertyTIFFCopyright] = credit.copyright
+        iptc[kCGImagePropertyIPTCCopyrightNotice] = credit.copyright
+        properties[kCGImagePropertyTIFFDictionary] = tiff
+        properties[kCGImagePropertyIPTCDictionary] = iptc
+        // Handing ImageIO a packet of our own drops the camera's ExifAux tags (lens model, lens range)
+        // unless the packet names them too.
+        for (key, value) in properties[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] ?? [:] {
+            // The lens range is four numbers in the properties and one string of fractions in the packet.
+            if key == kCGImagePropertyExifAuxLensInfo, let range = value as? [NSNumber] {
+                CGImageMetadataRegisterNamespaceForPrefix(tags, kCGImageMetadataNamespaceExifAux,
+                                                          kCGImageMetadataPrefixExifAux, nil)
+                let text = range.map { fraction($0.doubleValue) }.joined(separator: " ")
+                CGImageMetadataSetValueWithPath(tags, nil, "aux:LensInfo" as CFString, text as CFString)
+            } else {
+                CGImageMetadataSetValueMatchingImageProperty(tags, kCGImagePropertyExifAuxDictionary, key, value as CFTypeRef)
+            }
+        }
+        guard CGImageMetadataSetValueMatchingImageProperty(tags, kCGImagePropertyIPTCDictionary,
+                  kCGImagePropertyIPTCCopyrightNotice, credit.copyright as CFString),
+              let packet = CGImageMetadataCreateXMPData(tags, nil),
+              let metadata = CGImageMetadataCreateFromXMPData(packet) else { return writeUnsigned("XMP copyright") }
+        CGImageDestinationAddImageAndMetadata(destination, image, metadata, properties as CFDictionary)
+    }
 }
 
 enum ExportWriter {
@@ -147,7 +238,7 @@ enum ExportWriter {
     @discardableResult
     static func write(_ image: CGImage, format: ExportRecipe.Format, quality: Int, to url: URL,
                       metadataFrom source: URL? = nil, gainMap: HDRGainMap.Attachment? = nil,
-                      layout: ExportRecipe.HDRLayout = .appleCamera) throws -> Written {
+                      layout: ExportRecipe.HDRLayout = .appleCamera, credit: FilmLabExportCredit? = nil) throws -> Written {
         let started = DispatchTime.now().uptimeNanoseconds
         guard image.bitsPerComponent == format.bitDepth else {
             throw Failure.depth(asked: format.bitDepth, given: image.bitsPerComponent)
@@ -196,7 +287,7 @@ enum ExportWriter {
         if let stored {
             for declaration in profile.declarations { properties.merge(declaration.imageProperties(for: stored)) { _, new in new } }
         }
-        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        try FilmLabExportCredit.add(image, to: destination, properties: properties, credit: credit)
         if let stored {
             for declaration in profile.declarations {
                 do { try declaration.attach(stored, to: destination) } catch { throw Failure.write("\(error)") }
@@ -251,7 +342,7 @@ enum ExportWriter {
                 guard let plain = CGImageDestinationCreateWithURL(unmapped as CFURL, type(format).identifier as CFString, 1, nil) else {
                     throw HDRUltraHDR.Failure.write("no encoder for the picture without its map")
                 }
-                CGImageDestinationAddImage(plain, image, plainProperties as CFDictionary)
+                try FilmLabExportCredit.add(image, to: plain, properties: plainProperties, credit: credit)
                 guard CGImageDestinationFinalize(plain) else { throw HDRUltraHDR.Failure.write("the picture without its map was not encoded") }
                 phase("base")
                 try HDRUltraHDR.write(from: partial, to: adobe, declaration: d, base: unmapped)
@@ -400,9 +491,10 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
                 let written: ExportWriter.Written
                 do {
                     written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
-                                                     metadataFrom: order.metadataFrom, gainMap: map, layout: order.hdrLayout)
+                                                     metadataFrom: order.metadataFrom, gainMap: map, layout: order.hdrLayout, credit: order.credit)
                 } catch where map != nil {
-                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url, metadataFrom: order.metadataFrom)
+                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
+                                                     metadataFrom: order.metadataFrom, credit: order.credit)
                 }
                 #if DEBUG
                 if let map, written.hdr != nil { HDRGainMap.exportWitness?(written.url, map) }

@@ -6,7 +6,7 @@
 //  what the scan found (`MacImportScan`), the choices of Capture One's Import Images window (Import From,
 //  Import To, Filters), the selection (its own `MacLibraryBrowser`, never `.shared`), and the run.
 //
-//  The run, in chunks of `chunkSize` files:
+//  Completed copies are registered in chunks. Helper references and Capture copies commit one file at a time:
 //  - **Add to Catalog** (Capture One's "Current Location"): the files are referenced where they are.
 //  - **Copy to Folder**: the app copies each file under the chosen folder itself, keeping the path below
 //    the picked folder ("_prints/x.tif"), never overwriting ("_1", "_2" as the helper does), then adds the
@@ -25,8 +25,8 @@ import UniformTypeIdentifiers
 @Observable
 final class MacImportSession {
     /// The rows' source id in the page's grid: not a source of the store's.
-    static let gridSource = UUID(uuidString: "5B4C1A00-0000-4000-8000-0000000000F1")!
-    /// Files per `images.add`.
+    nonisolated static let gridSource = UUID(uuidString: "5B4C1A00-0000-4000-8000-0000000000F1")!
+    /// Completed folder copies per catalog transaction.
     static let chunkSize = 200
 
     enum Placement: String, CaseIterable, Hashable {
@@ -42,13 +42,6 @@ final class MacImportSession {
         case source(MacSource.ID)
         /// A `.spkcatalog` made when the import starts (`newCatalogName` in `newCatalogFolder`).
         case newCatalog
-    }
-
-    struct Progress: Equatable {
-        enum Phase: Equatable { case creating, copying, adding, finishing }
-        var phase: Phase
-        var done: Int
-        var total: Int
     }
 
     struct Result: Equatable {
@@ -92,8 +85,8 @@ final class MacImportSession {
     private var byPath: [String: Int] = [:]
 
     // Filters (Capture One's: format, date). Empty is "all".
-    var formats: Set<String> = [] { didSet { refreshRows() } }
-    var days: Set<String> = [] { didSet { refreshRows() } }
+    var formats: Set<String> = [] { didSet { if formats != oldValue { refreshRows() } } }
+    var days: Set<String> = [] { didSet { if days != oldValue { refreshRows() } } }
 
     // Import To
     var destination: Destination? { didSet { if destination != oldValue { destinationChanged() } } }
@@ -106,11 +99,10 @@ final class MacImportSession {
     private(set) var loadingExisting = false
 
     // The run
-    private(set) var progress: Progress?
+    private(set) var progress: FilmLabImportProgress?
     private(set) var result: Result?
     private(set) var problem: String?
-    /// Asked to stop: the run ends after the chunk in hand.
-    var stopAsked = false
+    private var receiving = 0
     /// The page's Finder panel is up (`MacImportPage.ask`): a drop then is refused, never wiped by the
     /// panel's answer (`MacImportDrop.accepts`).
     var finderUp = false
@@ -123,6 +115,8 @@ final class MacImportSession {
 
     @ObservationIgnored private var scan: Task<Void, Never>?
     @ObservationIgnored private var existingTask: Task<Void, Never>?
+    @ObservationIgnored private var choices: [FilmLabPickedURL] = []
+    private(set) var pickedTitle = ""
     @ObservationIgnored private var scoped: [URL] = []
     @ObservationIgnored private var copiedPicks: Set<URL> = []
     @ObservationIgnored private var copyFolderScope: URL?
@@ -147,14 +141,20 @@ final class MacImportSession {
     /// Ends the session: the scan stopped, security-scoped access given back, a drop's temporary copies
     /// removed (an import has copied them by then: `picksAreCopies` never lets them be referenced).
     func close() {
+        guard !closed else { return }
         closed = true
         scan?.cancel()
         existingTask?.cancel()
-        for url in scoped { url.stopAccessingSecurityScopedResource() }
+        if let progress { progress.cancel() } else { releaseInputs() }
+    }
+
+    private func releaseInputs() {
+        FilmLabPickedURL.release(scoped)
         scoped = []
         copyFolderScope?.stopAccessingSecurityScopedResource()
         copyFolderScope = nil
-        MacImportDrop.discard(picked)
+        let temporary = Array(copiedPicks)
+        Task.detached { MacImportDrop.discard(temporary) }
     }
 
     // MARK: - Import From
@@ -167,11 +167,23 @@ final class MacImportSession {
     func receivePicks(_ urls: [URL], adding: Bool = false, copies: Bool = false) async -> Bool {
         guard !closed else { return false }
         problem = nil
-        let documents = urls.filter { MacLibraryDocuments.kind(of: $0) != nil }
-        let photos = urls.filter { MacLibraryDocuments.kind(of: $0) == nil }
-        for url in documents {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        receiving += 1
+        defer { receiving -= 1 }
+        let (batch, grants) = await Task.detached(priority: .userInitiated) {
+            let grants = urls.filter { $0.startAccessingSecurityScopedResource() }
+            return (FilmLabPickedURL.read(urls, documents: true), grants)
+        }.value
+        var retained = false
+        defer { if !retained { FilmLabPickedURL.release(grants) } }
+        guard !closed, progress == nil else {
+            if copies { Task.detached { MacImportDrop.discard(urls) } }
+            return false
+        }
+        let documents = batch.filter(\.document)
+        let photos = batch.filter { !$0.document }
+        FilmLabImportProbe.shared?.mark("classified", count: photos.count)
+        for document in documents {
+            let url = document.url
             do {
                 let source = try await store.open(url)
                 if source.kind == .catalog || source.kind == .session { destination = .source(source.id) }
@@ -182,42 +194,44 @@ final class MacImportSession {
         }
         guard !closed else { return false }
         if photos.isEmpty { return !documents.isEmpty && !adding }
-        var known = Set<URL>()
-        let all = ((adding ? picked : []) + photos).filter { known.insert($0.standardizedFileURL).inserted }
-        // A replacement from a check or another entry point also releases any discarded temporary copies.
+        let first = picked.isEmpty
         if !adding {
-            let kept = Set(all.map(\.standardizedFileURL))
-            MacImportDrop.discard(picked.filter { !kept.contains($0.standardizedFileURL) })
+            let kept = Set(photos.map(\.url))
+            let discarded = Array(copiedPicks.subtracting(kept))
+            Task.detached { MacImportDrop.discard(discarded) }
+            FilmLabPickedURL.release(scoped)
+            scoped = []
+            choices = []
+            copiedPicks.formIntersection(kept)
         }
-        if !adding { copiedPicks = [] }
-        if copies { copiedPicks.formUnion(photos.map(\.standardizedFileURL)) }
-        picksAreCopies = !copiedPicks.isEmpty
+        retained = true
+        scoped += grants
+        var known = Set(choices.map(\.key))
+        choices += photos.filter { known.insert($0.key).inserted }
+        if copies { copiedPicks.formUnion(photos.map(\.url)) }
+        updatePicks()
         if picksAreCopies, placement == .inPlace { usePhotoFolder() }
-        pick(all)
+        if first, existing == nil, !loadingExisting { readExisting() }
+        rescan()
+        FilmLabImportProbe.shared?.mark("scan_started", count: picked.count)
         return false
     }
 
-    /// What Finder gave: folders and pictures. Replaces what was picked before.
-    func pick(_ urls: [URL]) {
-        // Acquire the new grants before returning the old ones: Add… keeps already-picked scoped URLs alive.
-        let access = urls.filter { $0.startAccessingSecurityScopedResource() }
-        for url in scoped { url.stopAccessingSecurityScopedResource() }
-        scoped = access
-        let first = picked.isEmpty
-        picked = urls
-        // The destination's files, not read while nothing was picked (`destinationChanged`).
-        if first, existing == nil, !loadingExisting { readExisting() }
-        rescan()
+    private func updatePicks() {
+        picked = choices.map(\.url)
+        pickedTitle = makePickedTitle(folders: choices.reduce(0) { $0 + ($1.directory ? 1 : 0) })
+        picksAreCopies = !copiedPicks.isEmpty
     }
 
-    /// Remove just this pick. The next scan still sees every other picked file or folder.
     func removePick(_ url: URL) {
         guard progress == nil, !closed else { return }
-        let remaining = picked.filter { $0.standardizedFileURL != url.standardizedFileURL }
-        copiedPicks.remove(url.standardizedFileURL)
-        picksAreCopies = !copiedPicks.isEmpty
-        pick(remaining)
-        MacImportDrop.discard([url])
+        choices.removeAll { $0.url == url }
+        if copiedPicks.remove(url) != nil { Task.detached { MacImportDrop.discard([url]) } }
+        let released = scoped.filter { $0 == url }
+        scoped.removeAll { $0 == url }
+        FilmLabPickedURL.release(released)
+        updatePicks()
+        rescan()
     }
 
     /// These are page choices only; neither writes the import preferences in Settings.
@@ -236,9 +250,11 @@ final class MacImportSession {
     }
 
     /// "115NZ7_2", "3 folders, 2 files".
-    var pickedTitle: String {
+    private func makePickedTitle(folders: Int) -> String {
         if picked.count == 1, let one = picked.first { return one.lastPathComponent }
-        let folders = picked.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }.count
+        let probe = FilmLabImportProbe.shared
+        let started = probe.map { _ in ProcessInfo.processInfo.systemUptime }
+        defer { if let started { probe?.measuredTitle(since: started) } }
         let loose = picked.count - folders
         switch (folders, loose) {
         case (_, 0): return L("\(folders) folders")
@@ -253,6 +269,10 @@ final class MacImportSession {
         readingHeaders = false
         files = []
         byPath = [:]
+        rowCache = [:]
+        duplicates = []
+        formatCounts = []
+        dayCounts = []
         tally = .init()
         browser.collectionChanged()
         listedIn = nil
@@ -280,33 +300,39 @@ final class MacImportSession {
 
     private func take(_ event: MacImportScan.Event) {
         switch event {
-        case .found(let batch):
-            files += batch
-            files.sort { $0.relative.localizedStandardCompare($1.relative) == .orderedAscending }
+        case .found(let batch, let rows):
+            files = batch
+            rowCache = rows
+            indexDuplicates()
+            updateCounts()
             reindex()
             refreshRows()
-        case .headers(let read):
+        case .headers(let read, let rows):
+            var updated = files
             var dropped = false
             for (path, header) in read {
                 guard let i = byPath[path] else { continue }
                 if let header {
-                    files[i].header = header
-                    files[i].headerRead = true
+                    updated[i].header = header
+                    updated[i].headerRead = true
+                    rowCache[path] = rows[path]
                 } else {
-                    files[i].headerRead = true
-                    files[i].header = nil
+                    updated[i].headerRead = true
+                    updated[i].header = nil
+                    rowCache.removeValue(forKey: path)
                     dropped = true
                 }
             }
-            if dropped {
-                files.removeAll { $0.headerRead && $0.header == nil }
-                reindex()
-            }
+            if dropped { updated.removeAll { $0.headerRead && $0.header == nil } }
+            files = updated
+            if dropped { reindex(); indexDuplicates() }
+            updateCounts()
             refreshRows()
         case .listed(let t):
             tally = t
             scanning = false
             listedIn = seconds(since: scanStarted)
+            FilmLabImportProbe.shared?.mark("listed", count: t.pictures)
         case .done(let t):
             tally = t
             scanning = false
@@ -314,6 +340,8 @@ final class MacImportSession {
             // A rescan (Include Subfolders, picks added) keeps the checks of the pictures it found again.
             if !checked.isEmpty { checked.formIntersection(Set(files.map { Self.rowID($0.url) })) }
             scannedIn = seconds(since: scanStarted)
+            FilmLabImportProbe.shared?.mark("scan_done", count: t.pictures)
+            FilmLabImportProbe.shared?.reportUI()
         }
     }
 
@@ -324,42 +352,56 @@ final class MacImportSession {
     // MARK: - rows, filters, duplicates
 
     /// The formats found, with counts: "NEF 628", "JPG 1".
-    var formatCounts: [(format: String, count: Int)] {
-        Dictionary(grouping: files, by: \.format).map { ($0.key, $0.value.count) }.sorted { $0.count > $1.count }
-    }
-
-    /// The capture days found ("2026-10-03"), newest first, with counts; "" is undated.
-    var dayCounts: [(day: String, count: Int)] {
-        Dictionary(grouping: files, by: Self.day).map { ($0.key, $0.value.count) }.sorted { $0.day > $1.day }
+    private(set) var formatCounts: [(format: String, count: Int)] = []
+    private(set) var dayCounts: [(day: String, count: Int)] = []
+    @ObservationIgnored private var rowCache: [String: MacImage] = [:]
+    private func updateCounts() {
+        var formats: [String: Int] = [:], days: [String: Int] = [:]
+        for file in files {
+            formats[file.format, default: 0] += 1
+            days[Self.day(file), default: 0] += 1
+        }
+        formatCounts = formats.map { ($0.key, $0.value) }.sorted { $0.count > $1.count }
+        dayCounts = days.map { ($0.key, $0.value) }.sorted { $0.day > $1.day }
     }
 
     nonisolated static func day(_ f: MacFoundFile) -> String { String((f.header?.capturedLocal ?? "").prefix(10)) }
 
     func isDuplicate(_ f: MacFoundFile) -> Bool {
-        existing?.holds(path: f.url.path, name: f.name, size: f.size) ?? false
+        guard let existing else { return false }
+        if existing.paths.contains(f.key) { return true }
+        return f.size.map { existing.namesAndSizes.contains(MacImportExisting.nameAndSize(f.name, $0)) } ?? false
     }
 
     /// Duplicates of the visible rows (`isDuplicate`), whether or not they are excluded.
-    var duplicateCount: Int { files.filter(isDuplicate).count }
+    private var duplicates: Set<String> = []
+    var duplicateCount: Int { duplicates.count }
+
+    private func indexDuplicates() {
+        duplicates = existing == nil ? [] : Set(files.lazy.filter { self.isDuplicate($0) }.map(\.id))
+    }
 
     func isExcluded(_ id: MacImage.ID) -> Bool {
-        guard excludeDuplicates, let i = byPath[id.image] else { return false }
-        return isDuplicate(files[i])
+        excludeDuplicates && duplicates.contains(id.image)
     }
 
     func file(_ id: MacImage.ID) -> MacFoundFile? { byPath[id.image].map { files[$0] } }
 
     func refreshRows() {
+        let probe = FilmLabImportProbe.shared
+        let started = probe.map { _ in ProcessInfo.processInfo.systemUptime }
+        defer { if let started { probe?.measuredRows(since: started) } }
         rows = files.filter { f in
             (formats.isEmpty || formats.contains(f.format)) && (days.isEmpty || days.contains(Self.day(f)))
-        }.map(row)
+        }.compactMap { rowCache[$0.url.path] }
+        rowsRevision &+= 1
         browser.selection.formIntersection(Set(rows.map(\.id)))
     }
 
     /// A found file's row id in the grid (the selection's, the checks').
-    static func rowID(_ url: URL) -> MacImage.ID { .init(source: gridSource, image: url.path) }
+    nonisolated static func rowID(_ url: URL) -> MacImage.ID { .init(source: gridSource, image: url.path) }
 
-    private func row(_ f: MacFoundFile) -> MacImage {
+    nonisolated static func row(_ f: MacFoundFile) -> MacImage {
         let d = f.header
         let exposure = Self.exposureText(d)
         return MacImage(
@@ -387,10 +429,10 @@ final class MacImportSession {
     /// Lightroom: while previewing with the right arrow, a shortcut (Space) ticks the shown picture; Import imports
     /// all the ticked ones"). A filter keeps a hidden picture's check, and a rescan the checks of the pictures it
     /// finds again (`take(.done)` lets the others go).
-    private(set) var checked: Set<MacImage.ID> = []
+    private(set) var checked: Set<MacImage.ID> = [] { didSet { checksRevision &+= 1 } }
 
     /// The visible rows that are checked.
-    var checkedRows: [MacImage] { checked.isEmpty ? [] : rows.filter { checked.contains($0.id) } }
+    var checkedRows: [MacImage] { selectionSnapshot().checked }
 
     func isChecked(_ id: MacImage.ID) -> Bool { checked.contains(id) }
 
@@ -412,20 +454,34 @@ final class MacImportSession {
 
     /// What the primary button imports. **Checks win**: with any visible picture checked, the checked ones,
     /// whatever is selected; else the selection; else every visible row. Never an excluded duplicate.
-    var toImport: [MacImage] {
-        let ticked = checkedRows
-        let chosen = browser.selection
-        let base = !ticked.isEmpty ? ticked : chosen.isEmpty ? rows : rows.filter { chosen.contains($0.id) }
-        return base.filter { !isExcluded($0.id) }
+    private var rowsRevision = 0
+    private var checksRevision = 0
+    private struct SelectionSnapshot {
+        let checked: [MacImage]
+        let eligible: [MacImage]
+        let title: String
+    }
+    @ObservationIgnored private var cachedSelection: SelectionSnapshot?
+    @ObservationIgnored private var cachedRevision = (-1, -1, -1)
+
+    private func selectionSnapshot() -> SelectionSnapshot {
+        let revision = (rowsRevision, checksRevision, browser.selectionRevision)
+        if revision == cachedRevision, let cachedSelection { return cachedSelection }
+        let ticked = checked.isEmpty ? [] : rows.filter { checked.contains($0.id) }
+        let selection = browser.selection
+        let base = !ticked.isEmpty ? ticked : selection.isEmpty ? rows : rows.filter { selection.contains($0.id) }
+        let eligible = excludeDuplicates && duplicateCount > 0 ? base.filter { !isExcluded($0.id) } : base
+        let n = eligible.count.formatted()
+        let title = !ticked.isEmpty ? L("Import \(n) Checked")
+            : selection.isEmpty ? L("Import All (\(n))") : L("Import \(n) Selected")
+        let snapshot = SelectionSnapshot(checked: ticked, eligible: eligible, title: title)
+        cachedRevision = revision
+        cachedSelection = snapshot
+        return snapshot
     }
 
-    /// "Import 12 Checked" with pictures checked, else "Import All (629)" with nothing chosen, "Import 12
-    /// Selected" with a selection.
-    var importTitle: String {
-        let n = toImport.count
-        if !checkedRows.isEmpty { return L("Import \(n.formatted()) Checked") }
-        return browser.selection.isEmpty ? L("Import All (\(n.formatted()))") : L("Import \(n.formatted()) Selected")
-    }
+    var toImport: [MacImage] { selectionSnapshot().eligible }
+    var importTitle: String { selectionSnapshot().title }
 
     // MARK: - Import To
 
@@ -469,24 +525,56 @@ final class MacImportSession {
     private func destinationChanged() {
         existingTask?.cancel()
         existing = nil
+        duplicates = []
+        rowsRevision &+= 1
         // Keep the page's choice. Catalog Originals is no longer offered; Capture remains a session choice.
         if placement == .intoLibrary, destinationSource?.kind != .session { usePhotoFolder() }
-        readExisting()
+        if progress == nil { readExisting() }
     }
 
     /// The destination's files, for the duplicates: read once there is something to hold against them
     /// (`pick`), so a page opened and cancelled reads no catalog (2026-11-16).
     private func readExisting() {
-        guard case .source(let id)? = destination else { loadingExisting = false; refreshRows(); return }
+        guard case .source(let id)? = destination else { loadingExisting = false; return }
         guard !picked.isEmpty else { loadingExisting = false; return }
         loadingExisting = true
         existingTask = Task { [weak self] in
             guard let self else { return }
-            let found = try? await self.store.existingFiles(in: id)
+            let found: MacImportExisting?
+            if let catalog = self.store as? CatalogSourcesStore {
+                if let target = catalog.sources.first(where: { $0.id == id }),
+                   let handle = try? await catalog.handle(target) {
+                    found = try? await Self.existingIndex(catalog.client, handle: handle)
+                } else { found = nil }
+            } else {
+                found = try? await self.store.existingFiles(in: id)
+            }
             guard !Task.isCancelled, self.destination == .source(id) else { return }
             self.existing = found ?? MacImportExisting()
             self.loadingExisting = false
-            self.refreshRows()
+            self.indexDuplicates()
+            self.rowsRevision &+= 1
+        }
+    }
+
+    /// Same helper query as existingFiles(in:). Build the path index on the generic
+    /// executor: NSString.standardizingPath may consult the filesystem for each path.
+    private nonisolated static func existingIndex(_ client: LibraryClient, handle: String) async throws -> MacImportExisting {
+        var query = LibraryQuery()
+        query.full = true
+        query.checkFiles = false
+        query.includeTrashed = true
+        query.sort = .added
+        var existing = MacImportExisting(), offset = 0
+        while true {
+            try Task.checkCancellation()
+            let page = try await client.images(handle, query, offset: offset, limit: 5000)
+            for image in page.images {
+                existing.paths.insert(CatalogSourcesStore.key(image.path))
+                if let size = image.fileSize { existing.namesAndSizes.insert(MacImportExisting.nameAndSize(image.fileName, size)) }
+            }
+            offset += page.images.count
+            if page.images.isEmpty || offset >= page.total { return existing }
         }
     }
 
@@ -494,7 +582,7 @@ final class MacImportSession {
     func existingRead() async { await existingTask?.value }
 
     /// A name for the new catalog that is not taken in its folder: "SpektraLab Catalog", "… 2", ….
-    static func freeName(_ name: String, in folder: URL) -> String {
+    nonisolated static func freeName(_ name: String, in folder: URL) -> String {
         let fm = FileManager.default
         let base = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "FilmLab Catalog" : name
         var candidate = base, n = 1
@@ -520,7 +608,7 @@ final class MacImportSession {
         return nil
     }
 
-    var canImport: Bool { notReady == nil && !toImport.isEmpty && progress == nil && !scanning && !readingHeaders }
+    var canImport: Bool { notReady == nil && !toImport.isEmpty && progress == nil && !scanning && !readingHeaders && !loadingExisting && receiving == 0 }
 
     // MARK: - the run
 
@@ -528,15 +616,22 @@ final class MacImportSession {
     /// in `result`; a failure is kept in `problem`.
     @discardableResult
     func run(_ images: [MacImage]? = nil) async -> Result? {
+        guard !closed, progress == nil else { return nil }
         let asked: [MacImage] = images ?? toImport
         let chosen = asked.compactMap { self.file($0.id) }
-        guard !chosen.isEmpty, let destination, progress == nil else { return nil }
+        guard !chosen.isEmpty, let destination else { return nil }
+        FilmLabImportProbe.shared?.mark("confirm", count: chosen.count)
         let t0 = ContinuousClock.now
         // Fixed for the run: the new catalog's `destination` below would otherwise reset it to that
         // catalog's default (caught by the check, 2026-10-24: a copy into a new catalog became a reference).
         let placement = self.placement
         problem = nil
-        stopAsked = false
+        let counter = FilmLabImportProgress(total: chosen.count)
+        progress = counter
+        defer {
+            progress = nil
+            if closed { releaseInputs() }
+        }
         do {
             let target: MacSource
             switch destination {
@@ -544,48 +639,64 @@ final class MacImportSession {
                 guard let s = store.sources.first(where: { $0.id == id }) else { throw MacLibraryError.noSource }
                 target = s
             case .newCatalog:
-                progress = .init(phase: .creating, done: 0, total: chosen.count)
-                try FileManager.default.createDirectory(at: newCatalogFolder, withIntermediateDirectories: true)
-                target = try await store.newCatalog(named: Self.freeName(newCatalogName, in: newCatalogFolder), in: newCatalogFolder)
+                let folder = newCatalogFolder, name = newCatalogName
+                let available = try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    return Self.freeName(name, in: folder)
+                }.value
+                target = try await store.newCatalog(named: available, in: folder)
                 self.destination = .source(target.id)
                 self.placement = placement
             }
             var out = Result(destination: target.id)
             let copyTo = placement == .copyToFolder ? copyFolder : nil
             if placement == .copyToFolder, copyTo == nil { throw MacLibraryError.notSupported("Choose the folder to copy to.") }
-            var done = 0
-            progress = .init(phase: copyTo == nil ? .adding : .copying, done: 0, total: chosen.count)
-            for start in stride(from: 0, to: chosen.count, by: Self.chunkSize) {
-                if stopAsked { break }
-                let chunk = Array(chosen[start..<min(start + Self.chunkSize, chosen.count)])
-                var items: [MacImportFile]
+            let names = FilmLabCopier.Names()
+            var start = 0
+            var markedCopy = false
+            // images.add has no interrupt inside a transaction. A folder copy already
+            // completed can be registered in bulk. For references and helper copies the
+            // transaction itself is the import, so only one uncompleted file is admitted.
+            let limit = copyTo == nil ? 1 : Self.chunkSize
+            while start < chosen.count, !counter.snapshot.cancelled {
+                let chunk = chosen[start..<min(start + limit, chosen.count)]
+                let items: [MacImportFile]
                 if let copyTo {
-                    progress = .init(phase: .copying, done: done, total: chosen.count)
-                    let copied = await Self.copy(chunk, under: copyTo) { [weak self] n in
-                        self?.progress = .init(phase: .copying, done: done + n, total: chosen.count)
-                    }
-                    for (path, why) in copied.failed { out.failed[path] = why }
+                    FilmLabImportProbe.shared?.mark("copy_chunk", count: chunk.count)
+                    let copied = await Self.copy(chunk, under: copyTo, names: names, counter: counter)
+                    out.failed.merge(copied.failed) { _, last in last }
                     out.copied += copied.files.count
                     items = copied.files
                 } else {
-                    items = chunk.map { MacImportFile(url: $0.url, header: $0.header) }
+                    let file = chunk[chunk.startIndex]
+                    items = [MacImportFile(url: file.url, header: file.header)]
                 }
-                progress = .init(phase: .adding, done: done, total: chosen.count)
+                start += chunk.count
+                if start == chosen.count || counter.snapshot.cancelled, placement != .intoLibrary {
+                    FilmLabImportProbe.shared?.mark("copy_done", count: out.copied)
+                    markedCopy = true
+                }
+                guard !items.isEmpty else { continue }
+                if copyTo != nil || out.chunks == 0 { FilmLabImportProbe.shared?.mark("catalog_add", count: items.count) }
+                // Settle every completed copy, including the last short batch after Cancel.
                 let r = try await store.importChunk(items, into: target.id, copyIntoLibrary: placement == .intoLibrary, album: out.album)
+                if copyTo == nil { counter.advance(r.added, skipped: r.existing) }
                 out.chunks += 1
                 out.added += r.added
+                FilmLabImportProbe.shared?.chunkAdded(r)
                 out.existing += r.existing
                 out.album = out.album ?? r.album
-                for (path, why) in r.failed { out.failed[path] = why }
+                out.failed.merge(r.failed) { _, last in last }
                 out.files += items.map(\.url)
-                done += chunk.count
-                progress = .init(phase: .adding, done: done, total: chosen.count)
             }
-            progress = .init(phase: .finishing, done: done, total: chosen.count)
+            if !markedCopy { FilmLabImportProbe.shared?.mark("copy_done", count: placement == .intoLibrary ? out.added : out.copied) }
+            FilmLabImportProbe.shared?.mark("opening_library", count: out.added)
+            FilmLabImportProbe.shared?.watchPublication(in: target.id)
             await store.showImport(in: target.id, album: out.album)
+            FilmLabImportProbe.shared?.published(source: target.id, imported: out.added,
+                                                 partial: counter.snapshot.done < chosen.count || !out.failed.isEmpty)
             out.seconds = seconds(since: t0)
             result = out
-            progress = nil
             let location = copyTo?.path ?? (placement == .intoLibrary ? target.url?.path ?? target.name
                 : Set(chosen.map { $0.url.deletingLastPathComponent().path }).sorted().joined(separator: " | "))
             let facts: [String: Any] = ["added": out.added, "existing": out.existing, "copied": out.copied,
@@ -596,8 +707,8 @@ final class MacImportSession {
             FilmLabCheckArgs.importFinished(facts)
             return out
         } catch {
-            progress = nil
             problem = error.localizedDescription
+            FilmLabImportProbe.shared?.fail(error.localizedDescription)
             Log.warn(.library, "mac import: stopped", ["error": error.localizedDescription])
             return nil
         }
@@ -605,29 +716,21 @@ final class MacImportSession {
 
     /// The chunk's files copied under `folder`, each at its path below the folder it was picked from, off
     /// the main thread. A name that is taken is never overwritten: "_1", "_2" are tried, as the helper does.
-    nonisolated static func copy(_ chunk: [MacFoundFile], under folder: URL,
-                                 progress: @escaping @MainActor (Int) -> Void) async -> (files: [MacImportFile], failed: [String: String]) {
+    nonisolated static func copy(_ chunk: ArraySlice<MacFoundFile>, under folder: URL, names: FilmLabCopier.Names,
+                                 counter: FilmLabImportProgress) async -> (files: [MacImportFile], failed: [String: String]) {
         await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
             var files: [MacImportFile] = []
             var failed: [String: String] = [:]
-            for (n, f) in chunk.enumerated() {
-                if Task.isCancelled { break }
-                var target = folder.appending(path: f.relative)
+            for f in chunk {
+                if counter.snapshot.cancelled { break }
                 do {
-                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let stem = target.deletingPathExtension().lastPathComponent, ext = target.pathExtension
-                    var i = 0
-                    while fm.fileExists(atPath: target.path) {
-                        i += 1
-                        target = target.deletingLastPathComponent().appending(path: ext.isEmpty ? "\(stem)_\(i)" : "\(stem)_\(i).\(ext)")
-                    }
-                    try fm.copyItem(at: f.url, to: target)
+                    let wanted = folder.appending(path: f.relative, directoryHint: .notDirectory)
+                    let target = try names.put(f.url, at: wanted, skipSameSize: false).url
                     files.append(MacImportFile(url: target, header: f.header))
+                    counter.advance()
                 } catch {
                     failed[f.url.path] = error.localizedDescription
                 }
-                if n % 4 == 3 || n == chunk.count - 1 { let k = n + 1; await progress(k) }
             }
             return (files, failed)
         }.value

@@ -440,6 +440,7 @@ enum MacLibraryError: Error, LocalizedError, Equatable {
     case noSource
     case readOnly
     case offline(String)
+    case disconnectedOriginal
     case unreadable(String)
     case notSupported(String)
     /// More pictures than one carry into Develop takes (`CatalogSourcesStore.carryLimit`).
@@ -458,6 +459,7 @@ enum MacLibraryError: Error, LocalizedError, Equatable {
         case .noSource: "No library is selected."
         case .readOnly: "Capture One's library is read here, never changed."
         case .offline(let name): "\(name) is not reachable."
+        case .disconnectedOriginal: L("Photo original disconnected")
         case .unreadable(let name): "\(name) could not be read."
         case .notSupported(let why): why
         case .tooMany: "Choose 500 pictures or fewer to open in Develop."

@@ -398,7 +398,7 @@ struct LibraryImage: Decodable, Sendable, Equatable, Identifiable {
     let originState: String?
 
     var id: String { uuid }
-    var url: URL { URL(fileURLWithPath: path) }
+    var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
     var isOffline: Bool { exists == false }
     var isCaptureOne: Bool { origin == "capture_one" }
     var hasEdit: Bool { variants.contains(where: \.hasEdit) }
@@ -520,6 +520,7 @@ struct LibraryLookup: Decodable, Sendable {
 
 struct LibraryLocation: Decodable, Sendable, Equatable, Identifiable {
     let uuid: String
+    var base: String? = nil
     let path: String?
     let volume: String?
     let relinked: Bool?
@@ -529,7 +530,7 @@ struct LibraryLocation: Decodable, Sendable, Equatable, Identifiable {
     var id: String { uuid }
 
     enum CodingKeys: String, CodingKey {
-        case uuid = "uuid", path = "path", volume = "volume", relinked = "relinked", online = "online"
+        case uuid = "uuid", base = "base", path = "path", volume = "volume", relinked = "relinked", online = "online"
         case imageCount = "image_count"
     }
 }
@@ -1286,6 +1287,7 @@ struct LibraryQuery: Sendable, Equatable {
     var full = false
     var checkFiles = true
     var includeTrashed = false
+    var includeRemoved = false
 
     var isFiltered: Bool {
         minRating != nil || !colorTags.isEmpty || !text.isEmpty || hasEdit != nil || !ratings.isEmpty || !kinds.isEmpty
@@ -1320,6 +1322,7 @@ struct LibraryQuery: Sendable, Equatable {
             ("filter", filter.isEmpty ? nil : .object(filter)),
             ("images", images.map { .strings($0) }),
             ("include_trashed", includeTrashed ? .bool(true) : nil),
+            ("include_removed", includeRemoved ? .bool(true) : nil),
         ]
     }
 

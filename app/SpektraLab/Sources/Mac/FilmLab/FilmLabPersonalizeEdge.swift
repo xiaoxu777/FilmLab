@@ -33,9 +33,11 @@ struct FilmLabEdgeSection: View, Equatable {
     @Environment(AppRouter.self) private var router
     @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.filmLabColumnFrozen) private var frozen
     @AppStorage("filmlab.personalize.edge.more") private var moreShown = false
 
     private var edge: FilmEdgeSettings { edit.filmEdge }
+    private var controlEdit: FrameEdit { frozen ? edit : session.edit }
     private var appliesFilm: Bool { edit.appliesFilm }
     private var pro: Bool { !FeatureFlags.simpleWindow }
 
@@ -58,7 +60,7 @@ struct FilmLabEdgeSection: View, Equatable {
     var body: some View {
         FilmLabPersonalizeSection(title: L("Film Edge"), symbol: "film",
                                   value: edge.format.everydayName + Fmt.dot + edge.view.everydayLabel,
-                                  isOn: Binding(get: { session.edit.filmEdge.active && session.edit.appliesFilm }, set: { setFilmEdge($0) }),
+                                  isOn: Binding(get: { controlEdit.filmEdge.active && controlEdit.appliesFilm }, set: { setFilmEdge($0) }),
                                   enabled: appliesFilm, id: "film-edge") {
             VStack(alignment: .leading, spacing: 12) {
                 FilmLabPersonalizeLabel(L("Camera"))
@@ -83,7 +85,7 @@ struct FilmLabEdgeSection: View, Equatable {
                     // Greyed where the format draws one view whatever is kept (135 Full Width: Strip).
                     let open = FilmEdgeOptions.view(edge)
                     SegmentedSwitch(options: FilmEdgeView.allCases,
-                                    selection: Binding(get: { session.edit.filmEdge.view },
+                                    selection: Binding(get: { controlEdit.filmEdge.view },
                                                        set: { v in
                                                            let live = session.edit.filmEdge
                                                            if FilmEdgeOptions.view(live), v != live.view { session.change { $0.filmEdge.mode = v } }
@@ -96,7 +98,7 @@ struct FilmLabEdgeSection: View, Equatable {
                 HStack(spacing: 10) {
                     FilmLabPersonalizeLabel(L("Scan look"))
                     SegmentedSwitch(options: FilmEdgeScan.allCases,
-                                    selection: Binding(get: { session.edit.filmEdge.scanLook }, set: { choice in
+                                    selection: Binding(get: { controlEdit.filmEdge.scanLook }, set: { choice in
                                         session.change { $0.filmEdge.chooseScan(choice) }
                                     }),
                                     title: { $0.title }, segmentWidth: 72, height: 34, track: Theme.card, size: 13, personalizeWalk: "scan")
@@ -188,8 +190,16 @@ struct FilmLabEdgeSection: View, Equatable {
     private var styleGrid: some View {
         let gap: CGFloat = 8
         let side = floor((width - 32 - gap * 2) / 3)
-        return ChipFlow(spacing: gap, lineSpacing: gap) {
-            ForEach(cards) { format in card(format, width: side) }
+        let formats = cards
+        return VStack(alignment: .leading, spacing: gap) {
+            ForEach(0..<((formats.count + 2) / 3), id: \.self) { row in
+                let group = formats[(row * 3)..<min(row * 3 + 3, formats.count)]
+                FilmLabStagedRow(order: group.contains(edge.format) ? 0 : row, height: 118) {
+                    HStack(spacing: gap) {
+                        ForEach(group) { format in card(format, width: side) }
+                    }
+                }
+            }
         }
         .frame(width: side * 3 + gap * 2, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -221,7 +231,7 @@ struct FilmLabEdgeSection: View, Equatable {
         let previewEdit = variant(format)
         let box = CGSize(width: side - 12, height: 66)
         return Button { pick(format) } label: {
-            FilmLabEdgeCardFace(preview: preview(previewEdit, in: box), width: side, selected: on,
+            FilmLabEdgeCardFace(preview: preview(previewEdit, in: box, selected: on), width: side, selected: on,
                                 title: format.everydayName, detail: format.everydayShape)
                 .equatable()
         }
@@ -235,13 +245,9 @@ struct FilmLabEdgeSection: View, Equatable {
     }
 
     /// The same photograph and framing for format cards and direction choices; fit the canvas after its host turn.
-    private func preview(_ edit: FrameEdit, in box: CGSize) -> FilmLabEdgeCardPreview {
-        let film = model.filmEdge(for: frame, edit: edit, forcing: true)
-        return FilmLabEdgeCardPreview(geometry: film?.geometry, framing: film?.framing ?? .default,
-                                     ink: EdgeLook.of(edit.params.filmStock).ink(on: edit.filmEdge.format),
-                                     picture: frame.picture,
-                                     sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height),
-                                     box: box)
+    private func preview(_ edit: FrameEdit, in box: CGSize, selected: Bool) -> FilmLabEdgeCardPreview {
+        FilmLabEdgeCardPreview(input: .init(frame: frame, edit: edit, bodySeed: settings.bodySeed, film: true),
+                               box: box, selected: selected)
     }
 
     // MARK: 方向
@@ -255,9 +261,11 @@ struct FilmLabEdgeSection: View, Equatable {
                     .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 8) {
-                ForEach(FilmEdgeOrientation.allCases, id: \.self) { orientation in
-                    directionCard(orientation, width: side)
+            FilmLabStagedRow(order: FilmLabColumnMount.formatRows, height: 98) {
+                HStack(spacing: 8) {
+                    ForEach(FilmEdgeOrientation.allCases, id: \.self) { orientation in
+                        directionCard(orientation, width: side)
+                    }
                 }
             }
         }
@@ -276,7 +284,7 @@ struct FilmLabEdgeSection: View, Equatable {
                 session.change { $0.filmEdge = edit.filmEdge }
             }
         } label: {
-            FilmLabEdgeCardFace(preview: preview(edit, in: CGSize(width: side - 12, height: 60)),
+            FilmLabEdgeCardFace(preview: preview(edit, in: CGSize(width: side - 12, height: 60), selected: on),
                                 width: side, selected: on, title: title, detail: nil)
                 .equatable()
         }
@@ -310,8 +318,7 @@ struct FilmLabEdgeSection: View, Equatable {
                 if pro {
                     Button { withAnimation(FilmLabSectionMotion.animation(reduce)) { moreShown.toggle() } } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "chevron.right").font(Theme.Font.ui(9.5, .bold))
-                                .rotationEffect(.degrees(detailsShown ? 90 : 0))
+                            FilmLabFoldChevron(open: detailsShown).font(Theme.Font.ui(9.5, .bold))
                             Text(L("More details")).font(Theme.Font.ui(12.5, .medium))
                         }
                         .foregroundStyle(Theme.secondaryText)
@@ -332,9 +339,10 @@ struct FilmLabEdgeSection: View, Equatable {
                 .accessibilityIdentifier("filmlab.personalize.edge.framing")
             }
             FilmLabFoldBody(open: pro && detailsShown) {
-                VStack(spacing: 0) {
+                FilmLabStagedRow(order: FilmLabColumnMount.formatRows + 5,
+                                 height: CGFloat(EdgeTool.allCases.count) * (132 + Theme.Metric.rule)) {
                     EdgeStepPanel(film: model.filmEdge(for: frame, edit: edit, forcing: true),
-                                  draft: FilmLabEdgeDraft.binding(session), tool: .constant(.gate), width: width,
+                                  draft: frozen ? .constant(edit) : FilmLabEdgeDraft.binding(session), tool: .constant(.gate), width: width,
                                   editing: { down in if down { session.began(.shoot) } else { session.ended() } },
                                   changed: {}, flat: true)
                 }
@@ -452,33 +460,18 @@ extension FilmEdgeView {
     var everydayLabel: String { self == .strip ? L("Whole film") : L("Thin border") }
 }
 
-// controls6/h part 2: value-only card faces. No raster cache or alternate photo path.
 private struct FilmLabEdgeCardPreview: View, Equatable {
-    let geometry: FilmGeometry?
-    let framing: Geometry
-    let ink: Color
-    let picture: PictureRef
-    let sourceSize: CGSize
+    let input: FilmLabMiniatureInput
     let box: CGSize
-
-    nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.geometry.map(FilmCanvasView.developedGeometryIdentity) == b.geometry.map(FilmCanvasView.developedGeometryIdentity)
-            && a.framing == b.framing && a.ink == b.ink && a.picture == b.picture
-            && a.sourceSize == b.sourceSize && a.box == b.box
-    }
+    let selected: Bool
 
     var body: some View {
-        ZStack {
-            if let geometry {
-                let a = max(0.05, CGFloat(geometry.out.aspect))
-                let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
-                                                     : CGSize(width: box.width, height: box.width / a)
-                FilmCanvasView(geometry: geometry, style: .developed, picture: picture,
-                               sourceSize: sourceSize, framing: framing, pointSize: max(fit.width, fit.height), ink: ink)
-                    .equatable()
-                    .frame(width: fit.width, height: fit.height)
+        FilmLabMiniature(input: input, box: box, selected: selected) { plate, _ in
+            if let plate {
+                Image(decorative: plate.image, scale: 1).resizable()
+                    .aspectRatio(plate.aspect, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
-            }
+            } else { RoundedRectangle(cornerRadius: 2).fill(Theme.rebate.opacity(0.18)) }
         }
         .frame(width: box.width, height: box.height)
     }

@@ -380,6 +380,13 @@ final class MacShortcutRegistry {
     private var entries: [UUID: Entry] = [:]
     private var order: [UUID] = []
     private var pendingRebuild = false
+    private struct MenuRow: Equatable {
+        let key: MacKeySpec
+        let title: String
+        let enabled: Bool
+    }
+    private var lastMenu: [[MenuRow]]?
+    private var menuLanguage: AppLanguage?
     /// Whether the menu was last built for a field being edited (`buildMenu`).
     private var builtTyping = false
 
@@ -415,10 +422,11 @@ final class MacShortcutRegistry {
             NSLog("[key-registry] registered %@ enabled %d count %d", entry.title, entry.enabled, entries.count)
         }
         #endif
-        if previous?.specs != entry.specs || previous?.title != entry.title || previous?.enabled != entry.enabled { rebuild() }
+        if previous?.specs != entry.specs || previous?.title != entry.title || previous?.enabled != entry.enabled
+            || previous?.allowsDuringTextEditing != entry.allowsDuringTextEditing { rebuild() }
     }
     func unregister(_ owner: UUID) {
-        entries[owner] = nil
+        guard entries.removeValue(forKey: owner) != nil else { return }
         order.removeAll { $0 == owner }
         rebuild()
     }
@@ -432,10 +440,16 @@ final class MacShortcutRegistry {
         guard now || !pendingRebuild else { return }
         pendingRebuild = true
         let go: () -> Void = { [weak self] in
+            guard let self else { return }
+            pendingRebuild = false
+            let editing = typing
+            let rows = FilmLabSwitchTiming.measure("menu.signature") { self.menuRows(editing: editing) }
+            guard rows != lastMenu || menuLanguage != Language.shared.current else { builtTyping = editing; return }
+            lastMenu = rows
+            menuLanguage = Language.shared.current
             #if DEBUG && SPK_ENGINE
             TransitionMarks.mark("menu.rebuild")
             #endif
-            self?.pendingRebuild = false
             UIMenuSystem.main.setNeedsRebuild()
         }
         if now { DispatchQueue.main.async(execute: go) } else { AfterFrame.run(after: 2, go) }
@@ -496,16 +510,14 @@ final class MacShortcutRegistry {
             entry.specs.filter { seen.insert($0).inserted }.map { command($0, title: entry.title) }
         }
     }
-    func buildMenu(_ builder: UIMenuBuilder) {
+    private func menuRows(editing: Bool) -> [[MenuRow]] {
         // Canonical key per registration; aliases remain reachable through the same responder commands.
         // Edit already owns Select All, Copy and Paste: their standard selectors reach the anchor or the
         // focused field, so a registration shows its first key Edit does not own (Paste Settings: ⇧⌘V),
         // or none (Select All, Copy Settings' ⌘C).
         var seen: Set<MacKeySpec> = []
-        let editing = typing
-        builtTyping = editing
         let catalogue = MacShortcutCatalogue.Group.allCases.map { ($0, MacShortcutCatalogue.rows($0)) }
-        var grouped: [MacShortcutCatalogue.Group: [(Int, Int, UIKeyCommand)]] = [:]
+        var grouped: [MacShortcutCatalogue.Group: [(Int, Int, MenuRow)]] = [:]
         // Disabled page registrations must not take the canonical key of a live command.
         let registrations = order.reversed().enumerated().sorted { a, b in
             let liveA = entries[a.element]?.enabled == true, liveB = entries[b.element]?.enabled == true
@@ -518,13 +530,25 @@ final class MacShortcutRegistry {
             guard let key = available.first(where: { !seen.contains($0) }) else { continue }
             seen.insert(key)
             if editing, key.flags.isEmpty, !entry.allowsDuringTextEditing { continue }
-            let c = command(key, title: entry.title)
-            if !entry.enabled { c.attributes = .disabled }
+            let row = MenuRow(key: key, title: entry.title, enabled: entry.enabled)
             let place = MacShortcutCatalogue.location(title: entry.title, specs: entry.specs, catalogue: catalogue) ?? (.windows, Int.max)
-            grouped[place.0, default: []].append((place.1, n, c))
+            grouped[place.0, default: []].append((place.1, n, row))
         }
-        let groups = MacShortcutCatalogue.Group.allCases.compactMap { group -> UIMenu? in
-            let children = (grouped[group] ?? []).sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }.map { $0.2 }
+        return MacShortcutCatalogue.Group.allCases.map { group in
+            (grouped[group] ?? []).sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }.map { $0.2 }
+        }
+    }
+    func buildMenu(_ builder: UIMenuBuilder) {
+        builtTyping = typing
+        let rows = menuRows(editing: builtTyping)
+        lastMenu = rows
+        menuLanguage = Language.shared.current
+        let groups = zip(MacShortcutCatalogue.Group.allCases, rows).compactMap { group, items -> UIMenu? in
+            let children = items.map { row in
+                let c = command(row.key, title: row.title)
+                if !row.enabled { c.attributes = .disabled }
+                return c
+            }
             guard !children.isEmpty else { return nil }
             return UIMenu(title: group.title, identifier: UIMenu.Identifier("com.spektralab.shortcuts." + group.id), children: children)
         }

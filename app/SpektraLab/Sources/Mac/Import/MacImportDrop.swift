@@ -42,8 +42,8 @@ enum MacImportDrop {
 
         /// `more` after these, without the ones already here.
         func adding(_ more: Picks) -> Picks {
-            let known = Set(urls.map(\.standardizedFileURL))
-            return Picks(urls: urls + more.urls.filter { !known.contains($0.standardizedFileURL) }, copies: copies || more.copies)
+            var known = Set(urls)
+            return Picks(urls: urls + more.urls.filter { known.insert($0).inserted }, copies: copies || more.copies)
         }
     }
 
@@ -57,7 +57,8 @@ enum MacImportDrop {
     static func accepts(_ router: AppRouter) -> Bool {
         let browser = MacLibraryBrowser.shared
         guard router.cover == nil, router.sheets.isEmpty, !browser.exportAsked, !browser.moveShown,
-              !browser.sourcePickerShown, !running, !browser.importFinding, open?.finderUp != true else { return false }
+              !browser.sourcePickerShown, !running, FilmLabImport.shared.run?.finished != false,
+              !browser.importFinding, open?.finderUp != true else { return false }
         return true
     }
 
@@ -93,7 +94,7 @@ enum MacImportDrop {
     /// taken yet is joined, never replaced; one refused now is let go (its copies removed).
     static func receive(_ picks: Picks, router: AppRouter) {
         guard !picks.urls.isEmpty else { return }
-        guard accepts(router) else { discard(picks.urls); return }
+        guard accepts(router) else { if picks.copies { Task.detached { discard(picks.urls) } }; return }
         let browser = MacLibraryBrowser.shared
         browser.droppedPicks = browser.droppedPicks.map { $0.adding(picks) } ?? picks
         // A new request if none (a page being taken down is not one); open, the page adds them (`onChange`);
@@ -104,7 +105,7 @@ enum MacImportDrop {
     /// A drop not taken by the page that closes: let go, with any temporary copies.
     static func letGo() {
         let browser = MacLibraryBrowser.shared
-        if let left = browser.droppedPicks { discard(left.urls) }
+        if let left = browser.droppedPicks, left.copies { Task.detached { discard(left.urls) } }
         browser.droppedPicks = nil
     }
 
@@ -136,7 +137,7 @@ enum MacImportDrop {
             return named.contains { t in
                 t.isDynamic || t.conforms(to: .image) || t.conforms(to: .folder) || t.conforms(to: .directory)
                     || t.conforms(to: .package)
-                    || MacLibraryDocuments.kind(of: URL(fileURLWithPath: "x." + (t.preferredFilenameExtension ?? "-"))) != nil
+                    || FilmLabPickedURL.documentExtensions.contains(t.preferredFilenameExtension?.lowercased() ?? "")
             }
         }
     }
@@ -144,7 +145,7 @@ enum MacImportDrop {
     /// A dropped file the page can take: a folder (walked by the scan), a catalog or session (opened), or
     /// a picture by the scan's own classification (`MacImportScan.classify`).
     nonisolated static func usable(_ url: URL) -> Bool {
-        if MacLibraryDocuments.kind(of: url) != nil { return true }
+        if FilmLabPickedURL.documentExtensions.contains(url.pathExtension.lowercased()) { return true }
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { return true }
         if case .picture = MacImportScan.classify(url, type: nil) { return true }
         return false

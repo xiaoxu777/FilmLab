@@ -73,13 +73,18 @@ struct DevelopCanvas: View {
     /// The page's edit as saved, film edge and all (the page shows `edit`, which drops the edge in 冲洗): what the
     /// edge's transition between 冲洗 and 个性化 / 导出 measures the picture's box with (`FilmLabEdgeMorph`).
     var edgedEdit: FrameEdit? = nil
-    @State private var edgeQ: CGFloat?
-    @State private var edgeMorphing = false
+    var finishingComposition = false
+    @State private var edgeFitting: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceEdgeMotion
     @State private var edgeKept: DevelopedPicture?
-    @State private var edgeVeil: CGFloat = 0
+    private var edgeMorphing: Bool { edgeRun != nil }
     @State private var edgeMemo = FilmLabEdgeMemo()
     @State private var edgeRun: FilmLabEdgeRun?
     @State private var edgeFadeRun: FilmLabEdgeRun?
+    @Environment(\.filmLabFlight) private var flight
+    private var flightOwnsPicture: Bool {
+        allowsOriginalHold && flight?.inward == true && flight?.hidesOrReveals(frame.id) == true
+    }
     @GestureState private var holdingOriginal = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var sourceReady = false
@@ -109,9 +114,13 @@ struct DevelopCanvas: View {
     @State private var offset = CGSize.zero
     /// The zoom the picture is decoded for: steps of two, set when a gesture lifts.
     @State private var decodeZoom: CGFloat
+    @Environment(\.filmLabChromeMoving) private var chromeMoving
+    @State private var chromeRequest = FilmLabChromeHold<(area: CGSize, points: CGFloat)>()
+    @State private var awaitingFoldPixels = false
+    @State private var settledFold: (viewport: CGSize, drawing: CGSize)?
     @State private var pinchBase: (zoom: CGFloat, offset: CGSize)?
     /// The Mac scroll's travel dropped past the zoom band's stops (`CanvasZoom.heldTravel`).
-    @State private var scrollOrigin: CGFloat = 0
+    @State private var scrollOrigin: CGFloat?
     @GestureState private var pinchIsActive = false
     /// The offset when the drag took over, and the finger's travel at that
     /// moment: a finger left down after a pinch has travelled already.
@@ -123,7 +132,8 @@ struct DevelopCanvas: View {
     init(frame: LibraryFrame, edit: FrameEdit, showsOriginal: Bool = false, comparing: Bool = false,
          split: Binding<Double>, initialZoom: CGFloat = 1, developed: DevelopedPicture? = nil, progress: Double? = nil,
          piece: PieceMarks? = nil, allowsOriginalHold: Bool = false, onPageable: ((Bool) -> Void)? = nil,
-         stopsAtPreviewPixels: Bool = false, edgedEdit: FrameEdit? = nil) {
+         stopsAtPreviewPixels: Bool = false, edgedEdit: FrameEdit? = nil, finishingComposition: Bool = false) {
+        self.finishingComposition = finishingComposition
         self.edgedEdit = edgedEdit
         self.onPageable = onPageable
         self.stopsAtPreviewPixels = stopsAtPreviewPixels
@@ -150,12 +160,25 @@ struct DevelopCanvas: View {
     var body: some View {
         // The canvas in the space the person chose to judge it in (`CanvasGamut`, the "···" menu).
         canvas.environment(\.gamutProof, model.settings.canvasGamut)
-            .onChange(of: edgeTarget, initial: true) { old, new in edgeTurn(from: old, to: new) }
+            .transaction(value: edgeFitting) { transaction in
+                // The shell can clear inherited animation. Finish on the transaction that moves the picture.
+                guard let ticket = edgeFitting else { return }
+                transaction.animation = FilmLabSpring.slide(reduce: false)
+                transaction.addAnimationCompletion(criteria: .removed) {
+                    if edgeFitting == ticket { edgeFitting = nil }
+                }
+            }
+            .onChange(of: finishingComposition) { _, _ in fitChangedComposition() }
+            .onChange(of: edgePlain) { _, plain in if !plain { edgeReset() } }
+            .onChange(of: FilmLabEdgeInput(frame: frame.id, settings: edgedEdit?.filmEdge, target: edgeTarget), initial: true) { old, new in
+                if old.frame != new.frame || old.settings != new.settings { edgeReset() }
+                else { edgeTurn(from: old.target, to: new.target) }
+            }
             .onChange(of: edgeNeeded, initial: true) { _, needed in edgeSettle(needed: needed) }
-            .onChange(of: frame.id) { _, _ in edgeReset() }
             .onChange(of: (developed ?? frame.shownDevelop)?.stamp) { _, _ in if edgeNeeded { edgeKept = developed ?? frame.shownDevelop } }
             .onChange(of: edgeLogLine, initial: true) { _, line in FilmLabEdgeLog.append(line) }
-            .task(id: edgeRun) { @MainActor in
+            // A render can land during the sleep. Restart at the same absolute deadline with the latest need.
+            .task(id: FilmLabEdgeDeadline(run: edgeRun, needed: edgeRun != nil && edgeNeeded)) { @MainActor in
                 guard let run = edgeRun else { return }
                 do { try await Task.sleep(for: .seconds(max(0, run.end.timeIntervalSinceNow))) }
                 catch { return }
@@ -163,7 +186,7 @@ struct DevelopCanvas: View {
                 if FilmLabEdgeLog.enabled {
                     FilmLabEdgeLog.append("morph-complete elapsed=\(Date().timeIntervalSince(run.start)) duration=\(run.duration) q=\(run.to)")
                 }
-                edgeRun = nil; edgeMorphing = false
+                edgeRun = nil
                 edgeSettle(needed: edgeNeeded)
             }
             .task(id: edgeFadeRun) { @MainActor in
@@ -171,8 +194,8 @@ struct DevelopCanvas: View {
                 do { try await Task.sleep(for: .seconds(max(0, run.end.timeIntervalSinceNow))) }
                 catch { return }
                 guard edgeFadeRun == run else { return }
-                edgeFadeRun = nil; edgeVeil = 0
-                if !edgeNeeded, !edgeMorphing { edgeKept = nil }
+                edgeFadeRun = nil
+                edgeKept = nil
             }
     }
 
@@ -180,9 +203,20 @@ struct DevelopCanvas: View {
         GeometryReader { geo in
             let area = geo.size
             let fit = fitSize(in: area)
+            let points = max(fit.width, fit.height) * min(decodeZoom, decodeCap(fit: fit))
+            let holding = chromeMoving || awaitingFoldPixels
+            let demand = chromeRequest.proposal((area, points), holding: holding, valid: area.width > 0 && area.height > 0)
+            let requestArea = demand.area, pointSize = demand.points
+            // Keep the already fitted drawing and transform at handoff. Only its pixel demand changes.
+            let drawingArea = settledFold.flatMap { $0.viewport == requestArea ? $0.drawing : nil } ?? requestArea
+            let requestFit = drawingArea == area ? fit : fitSize(in: drawingArea)
+            let requestSize = CGSize(width: requestFit.width * zoom, height: requestFit.height * zoom)
             let hundred = hundredZoom(fit: fit)
             let size = CGSize(width: fit.width * zoom, height: fit.height * zoom)
-            let centre = CGPoint(x: area.width / 2 + offset.width, y: area.height / 2 + offset.height)
+            let preparation = awaitingFoldPixels && !chromeMoving
+                ? FoldPreparation(area: area, proxies: foldProxies(size: requestSize, points: points)) : nil
+            let pan = holding ? clamped(offset, zoom: zoom, fit: fit, area: area) : offset
+            let centre = CGPoint(x: area.width / 2 + pan.width, y: area.height / 2 + pan.height)
             let shown = CGRect(x: centre.x - size.width / 2, y: centre.y - size.height / 2,
                                width: size.width, height: size.height)
             #if DEBUG
@@ -191,15 +225,52 @@ struct DevelopCanvas: View {
             #endif
             ZStack {
                 Theme.well
-                printCropped(size: size, pointSize: max(fit.width, fit.height) * min(decodeZoom, decodeCap(fit: fit)))
+                printCropped(size: requestSize, pointSize: pointSize)
+                    .frame(width: requestSize.width, height: requestSize.height)
+                    .background {
+                        if FilmLabChromeFoldProbe.enabled {
+                            Color.clear.onChange(of: PictureLoading.maxPixel(points: pointSize, scale: displayScale), initial: true) { _, _ in
+                                FilmLabChromeFoldProbe.request("canvasProxy")
+                            }
+                        }
+                    }
+                    .scaleEffect(x: size.width / max(1, requestSize.width), y: size.height / max(1, requestSize.height))
                     .frame(width: size.width, height: size.height)
-                    // The edge's stand-in rides with the picture, so the 图库 flight hides it with the picture.
-                    .overlay { edgeMorph(area: area).frame(width: area.width, height: area.height) }
-                    .filmLabFlightTarget(frame: frame, edit: edit, developed: developed, original: displaysOriginal, enabled: allowsOriginalHold, canvas: geo.frame(in: .named(FilmLabMotionFlight.space)))
+                    .background {
+                        if (FilmLabSwitchStress.enabled || FilmLabChromeFoldProbe.enabled), allowsOriginalHold {
+                            let made = developed ?? frame.shownDevelop
+                            FilmLabStressMark(.picture, frame: frame.id,
+                                              image: made?.picture ?? frame.picture,
+                                              aspect: edit.printCrop.isIdentity ? made?.size.aspect : nil)
+                        }
+                    }
+                    .overlay {
+                        if edgeNeeded || !flightOwnsPicture {
+                            edgeMorph(area: area).frame(width: area.width, height: area.height)
+                        }
+                        if developed == nil, frame.shownDevelop == nil,
+                           FilmLabSourceStatus.shared.isOffline(frame.picture.fileURL) {
+                            FilmLabOfflinePicture(frame: frame).allowsHitTesting(false)
+                        }
+                    }
+                    .onChange(of: edgeFadeRun, initial: true) { _, run in
+                        if run != nil, flightOwnsPicture { edgeFadeRun = nil; edgeKept = nil }
+                    }
+                    .filmLabFlightTarget(frame: frame, edit: edit, developed: developed, original: displaysOriginal,
+                                         standIn: edgeNeeded, enabled: allowsOriginalHold, canvas: geo.frame(in: .named(FilmLabMotionFlight.space)))
                     .position(centre)
             }
             .frame(width: area.width, height: area.height)
             .clipped()
+            .background {
+                if (FilmLabSwitchStress.enabled || FilmLabChromeFoldProbe.enabled), allowsOriginalHold {
+                    FilmLabStressMark(.viewer, frame: frame.id, zoom: zoom, details: [
+                        "edgeNeeded": edgeNeeded, "edgeMorphing": edgeMorphing, "edgeFading": edgeFadeRun != nil,
+                        "edgeTarget": edgeTarget, "edgeVeil": edgeOpacity(at: .now), "offset": [offset.width, offset.height],
+                        "stamp": (developed ?? frame.shownDevelop)?.stamp ?? "", "gesture": pinchBase != nil
+                    ])
+                }
+            }
             .contentShape(Rectangle())
             // Mac: the wheel and the trackpad's two-finger scroll zoom about the pointer (Sources/Mac/MacScrollZoom.swift).
             .macScrollZoom { phase, dy, at in scrollZoom(phase, travel: dy, at: at, fit: fit, area: area, hundred: hundred) }
@@ -337,7 +408,24 @@ struct DevelopCanvas: View {
             // The area changed under the picture (the panel folded), or its
             // shape did (Original, a crop, a film edge on or off): what was
             // fitted stays fitted, what was zoomed stays inside.
+            .onChange(of: chromeMoving, initial: true) { _, moving in
+                if moving { awaitingFoldPixels = true }
+            }
+            .task(id: preparation) {
+                guard let preparation else { return }
+                await Task.yield()
+                for proxy in preparation.proxies {
+                    guard !Task.isCancelled else { return }
+                    _ = await PictureLoading.picture(proxy.picture, maxPixel: proxy.pixels)
+                }
+                guard !Task.isCancelled else { return }
+                if FilmLabChromeFoldProbe.enabled { FilmLabChromeFoldProbe.mark("pixelsReady") }
+                settledFold = (area, drawingArea)
+                offset = clamped(offset, zoom: zoom, fit: fit, area: area)
+                awaitingFoldPixels = false
+            }
             .onChange(of: area) { _, now in
+                guard !chromeMoving else { return }
                 let f = fitSize(in: now)
                 withAnimation(.easeOut(duration: 0.2)) { offset = clamped(offset, zoom: zoom, fit: f, area: now) }
             }
@@ -350,6 +438,7 @@ struct DevelopCanvas: View {
             }
             #endif
             .onChange(of: fit) { _, now in
+                guard !chromeMoving else { return }
                 withAnimation(.easeOut(duration: 0.2)) { offset = clamped(offset, zoom: zoom, fit: now, area: area) }
             }
             .onChange(of: pinchIsActive) { _, active in
@@ -377,15 +466,18 @@ struct DevelopCanvas: View {
             }
             #if SPK_ENGINE
             // Past the preview's pixels: the render at full size, the part on screen of it.
-            .task(id: DetailKey(zoom: zoom, offset: offset, area: area, adjustments: edit.adjustments, layers: edit.layers, marks: detailMarks,
-                                ready: fullView?.state == .ready, moving: pinchBase != nil || dragBase != nil,
+            .task(id: DetailKey(zoom: zoom, offset: offset, area: requestArea, adjustments: edit.adjustments, layers: edit.layers, marks: detailMarks,
+                                ready: fullView?.state == .ready, moving: holding || pinchBase != nil || dragBase != nil,
                                 showsOriginal: displaysOriginal)) {
-                guard let fullView, pinchBase == nil, dragBase == nil else { return }
+                guard !holding, let fullView, pinchBase == nil, dragBase == nil else { return }
                 guard !displaysOriginal, zoom > max(previewOverFit(fit: fit), 1) * 1.02 else { fullView.unwant(); return }
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard !Task.isCancelled else { return }
                 fullView.want()
-                if let ask = detailAsk(area: area, fit: fit) { fullView.show(ask) }
+                if let ask = detailAsk(area: area, fit: fit) {
+                    if FilmLabChromeFoldProbe.enabled { FilmLabChromeFoldProbe.request("detail") }
+                    fullView.show(ask)
+                }
             }
             .overlay(alignment: .topLeading) {
                 if let words = fullSizeWords {
@@ -499,6 +591,48 @@ struct DevelopCanvas: View {
         }
     }
 
+    private struct FoldPreparation: Equatable {
+        var area: CGSize
+        var proxies: [FoldProxy]
+    }
+
+    private struct FoldProxy: Equatable {
+        let picture: PictureRef
+        let pixels: Int
+    }
+
+    /// Warm the same cache entries the drawing will request. ImageIO runs on ThumbnailStore's
+    /// workers; FramePicture, Layer 2 and the detail view keep their current images until ready.
+    private func foldProxies(size: CGSize, points: CGFloat) -> [FoldProxy] {
+        var edge = points
+        if !frame.isPair, !edit.printCrop.isIdentity, allowsOriginalHold || !showsOriginal || showsSplit {
+            let base = DevelopedFrameView.finishedSize(frame: frame, edit: edit, model: model, developed: developed)
+            let cut = edit.printCrop.onFinished(base)
+            let out = cut.outputSize(for: base)
+            let scale = min(size.width / max(out.width, 1), size.height / max(out.height, 1))
+            edge = cut.isIdentity ? 0 : max(base.width, base.height) * scale * points / max(size.width, size.height, 1)
+        }
+        var proxies: [FoldProxy] = []
+        func append(_ picture: PictureRef, crop: Geometry = .default) {
+            let zoom = min(4, 1 / max(0.1, min(crop.crop.width, crop.crop.height)))
+            if let pixels = PictureLoading.maxPixel(points: edge, scale: displayScale, zoom: zoom) {
+                let proxy = FoldProxy(picture: picture, pixels: pixels)
+                if !proxies.contains(proxy) { proxies.append(proxy) }
+            }
+        }
+        if !displaysOriginal || showsSplit {
+            if let made = developed ?? frame.shownDevelop {
+                append(developed == nil ? Layer2Copies.shared.served(frame) ?? made.picture : made.picture)
+            } else {
+                append(frame.picture, crop: model.filmEdge(for: frame, edit: edit)?.framing ?? edit.geometry)
+            }
+        }
+        if (displaysOriginal || showsSplit), !(frame.isPair && allowsOriginalHold && pairOriginal != nil) {
+            append(frame.originalPicture ?? frame.picture, crop: edit.pictureGeometry(source: frame.originalSize))
+        }
+        return proxies
+    }
+
     /// The develop, and over it, where the frame carries Edit's layer, the
     /// develop with the layer on it — the page's pass, at the size drawn.
     @ViewBuilder private func developedPicture(pointSize: CGFloat) -> some View {
@@ -506,6 +640,13 @@ struct DevelopCanvas: View {
         Group {
             if edit.finishedActs(isComposite: frame.isComposite), let live = model.openSession(frame.id)?.layer2, live.picture != nil {
                 Layer2Picture(live: live, pointSize: pointSize) { base }
+                    .background {
+                        if FilmLabChromeFoldProbe.enabled {
+                            Color.clear.onChange(of: PictureLoading.maxPixel(points: pointSize, scale: displayScale), initial: true) { _, _ in
+                                FilmLabChromeFoldProbe.request("layer2Display")
+                            }
+                        }
+                    }
             } else {
                 base
             }
@@ -611,8 +752,8 @@ struct DevelopCanvas: View {
     private var aspect: CGFloat {
         // While the edge's transition runs or a kept bitmap stands in, the canvas is laid out for the look it is going
         // to, so the new render lands where the stand-in already is.
-        if edgeMorphing || edgeNeeded, let look = edgeLook {
-            return (edgeQ ?? edgeTarget) >= 0.5 ? look.bareAspect : look.edgedAspect
+        if edgePlain && (edgeMorphing || edgeNeeded), let look = edgeLook {
+            return edgeTarget >= 0.5 ? look.bareAspect : look.edgedAspect
         }
         return CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: edit, model: model,
                                                showsOriginal: !allowsOriginalHold && showsOriginal && !showsSplit, developed: developed))
@@ -797,18 +938,24 @@ struct DevelopCanvas: View {
     /// full render waits for it to rest, and settled when it ends. 100 pt of travel is ×1.8.
     private func scrollZoom(_ phase: MacScrollZoom.Phase, travel: CGFloat, at anchor: CGPoint,
                             fit: CGSize, area: CGSize, hundred: CGFloat) {
+        if phase == .began {
+            pinchBase = (zoom, offset); dragBase = nil; scrollOrigin = 0
+        }
+        // Only began opens a wheel sequence. Crossing compositions clears its origin, so old changed/ended
+        // callbacks (including the monitor's accumulated momentum) cannot re-establish the old zoom base.
+        guard let origin = scrollOrigin else { return }
         switch phase {
         case .began, .changed:
-            if pinchBase == nil { pinchBase = (zoom, offset); dragBase = nil; scrollOrigin = 0 }
             guard let base = pinchBase else { return }
             let top = maxZoom(hundred: hundred)
             // The travel spun past the band's stops is not kept: a turn back answers at once.
-            let held = CanvasZoom.heldTravel(travel, origin: scrollOrigin, base: base.zoom, limit: top)
+            let held = CanvasZoom.heldTravel(travel, origin: origin, base: base.zoom, limit: top)
             scrollOrigin = held.origin
             let z = CanvasZoom.scale(base: base.zoom, magnification: exp(held.travel * 0.006), limit: top)
             zoom = z
             offset = offsetKeeping(anchor, from: base, to: z, area: area)
         case .ended:
+            scrollOrigin = nil
             pinchBase = nil
             settle(fit: fit, area: area, hundred: hundred, about: anchor)
         }
@@ -1081,7 +1228,33 @@ private struct FilmLabEdgeRun: Equatable, Sendable {
     }
 }
 
+private struct FilmLabEdgeDeadline: Equatable {
+    let run: FilmLabEdgeRun?
+    let needed: Bool
+}
+
+private struct FilmLabEdgeInput: Equatable {
+    let frame: UUID
+    let settings: FilmEdgeSettings?
+    let target: CGFloat
+}
+
 extension DevelopCanvas {
+    private func fitChangedComposition() {
+        scrollOrigin = nil; pinchBase = nil; dragBase = nil; dragOwner = nil
+        guard zoom != 1 || offset != .zero else { return }
+        edgeReset()
+        decodeZoom = 1
+        if FilmLabSpring.reduced(reduceEdgeMotion) || FilmLabSpring.still {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { edgeFitting = nil; zoom = 1; offset = .zero }
+        } else {
+            edgeFitting = UUID()
+            zoom = 1; offset = .zero
+        }
+    }
+
     /// 1 where the page shows the bare picture (冲洗), 0 where it shows the edge (个性化, 导出).
     var edgeTarget: CGFloat { edit.filmEdge.effective ? 0 : 1 }
 
@@ -1092,8 +1265,8 @@ extension DevelopCanvas {
 
     /// The canvas as it is at rest at its fit: what the stand-in can be drawn over without moving anything else.
     private var edgePlain: Bool {
-        allowsOriginalHold && !showsSplit && !displaysOriginal && abs(zoom - 1) < 0.001 && offset == .zero
-            && !edgeLiveLayer
+        allowsOriginalHold && !comparing && !requestsOriginal && zoom == 1 && offset == .zero
+            && edgeFitting == nil && pinchBase == nil && !pinchIsActive && !dragIsActive && !edgeLiveLayer
     }
 
     private var edgeLiveLayer: Bool {
@@ -1119,8 +1292,8 @@ extension DevelopCanvas {
         } ?? "nil(\(allowsOriginalHold ? (edgedEdit == nil ? "no-edged-edit" : edgeMemo.reason) : "hold-disabled"))"
         return "frame=\(frame.id) target=\(edgeTarget) look={\(shape)} source=\(developed == nil ? "frame.shownDevelop" : "developed")"
             + " develop={\(develop(made))} carries=\(carries(made)) kept={\(develop(edgeKept))} keptCarries=\(carries(edgeKept))"
-            + " plain={hold=\(allowsOriginalHold),noSplit=\(!showsSplit),noOriginal=\(!displaysOriginal),fit=\(abs(zoom - 1) < 0.001),zoom=\(zoom),initialZoom=\(initialZoom),zeroOffset=\(offset == .zero),offset=\(offset),noLiveLayer=\(!edgeLiveLayer)}"
-            + " needed=\(edgeNeeded) morphing=\(edgeMorphing) veil=\(edgeVeil) q=\(edgeQ.map { String(describing: $0) } ?? "nil")"
+            + " plain={hold=\(allowsOriginalHold),noSplit=\(!comparing),noOriginal=\(!requestsOriginal),fit=\(zoom == 1),zoom=\(zoom),initialZoom=\(initialZoom),zeroOffset=\(offset == .zero),offset=\(offset),noLiveLayer=\(!edgeLiveLayer)}"
+            + " needed=\(edgeNeeded) morphing=\(edgeMorphing) veil=\(edgeOpacity(at: .now)) q=\(edgeRun?.value(at: .now) ?? edgeTarget)"
     }
 
     /// Whether a develop carries the edge (true), is bare (false), or is neither shape (nil).
@@ -1142,35 +1315,33 @@ extension DevelopCanvas {
     }
 
     func edgeTurn(from old: CGFloat, to new: CGFloat) {
-        guard edgeQ != nil, old != new, let look = edgeLook, edgePlain,
+        guard old != new, let look = edgeLook, edgePlain,
               edgeCarries(developed ?? frame.shownDevelop, look) != nil else {
-            edgeRun = nil; edgeMorphing = false; edgeQ = new
+            edgeReset()
             return
         }
         let now = Date()
         // A rapid reversal starts at the position actually drawn, not the previous target.
-        let from = edgeRun?.value(at: now) ?? edgeQ ?? old
+        let from = edgeRun?.value(at: now) ?? old
         edgeFadeRun = nil
         edgeKept = developed ?? frame.shownDevelop
-        edgeVeil = 1
-        edgeMorphing = true
         let calm = FilmLabSpring.reduced(UIAccessibility.isReduceMotionEnabled)
         let slow = FilmLabSpring.slow * FilmLabEdgeMorph.slow
-        edgeQ = new
         edgeRun = FilmLabEdgeRun(from: from, to: new, start: now, duration: (calm ? 0.2 : 0.35) * slow,
                                  curve: calm ? .linear : .easeInOut)
     }
 
     /// The stand-in stays while it is needed; once the new develop is there, it fades off it.
     func edgeSettle(needed: Bool) {
+        guard edgePlain, edgeLook != nil else { edgeReset(); return }
         if needed {
             edgeFadeRun = nil
             edgeKept = developed ?? frame.shownDevelop
-            edgeVeil = 1
-        } else if !edgeMorphing, edgeVeil > 0, edgeFadeRun == nil {
-            edgeFadeRun = FilmLabEdgeRun(from: edgeVeil, to: 0, start: Date(),
+        } else if !edgeMorphing, edgeKept != nil, edgeFadeRun == nil {
+            edgeFadeRun = FilmLabEdgeRun(from: 1, to: 0, start: Date(),
                                          duration: 0.22 * FilmLabSpring.slow * FilmLabEdgeMorph.slow, curve: .easeOut)
         }
+        assert(needed || edgeMorphing || edgeFadeRun != nil || edgeKept == nil)
     }
 
     /// Another photograph: nothing of the last one's transition is carried over.
@@ -1178,29 +1349,35 @@ extension DevelopCanvas {
         var now = Transaction(); now.disablesAnimations = true
         withTransaction(now) {
             edgeRun = nil; edgeFadeRun = nil
-            edgeQ = edgeTarget; edgeMorphing = false; edgeVeil = 0
             edgeKept = edgeNeeded ? (developed ?? frame.shownDevelop) : nil
         }
     }
 
+    private func edgeOpacity(at date: Date) -> CGFloat {
+        guard edgePlain, edgeLook != nil else { return 0 }
+        return edgeMorphing || edgeNeeded ? 1 : edgeFadeRun?.value(at: date) ?? 0
+    }
+
     @ViewBuilder func edgeMorph(area: CGSize) -> some View {
         let needed = edgeNeeded
-        if let look = edgeLook, edgeMorphing || needed || edgeVeil > 0,
+        if edgePlain, let look = edgeLook, edgeMorphing || needed || edgeFadeRun != nil,
            let made = needed && !edgeMorphing ? (developed ?? frame.shownDevelop) : edgeKept,
            let carries = edgeCarries(made, look) {
             TimelineView(.animation(paused: edgeRun == nil && edgeFadeRun == nil)) { clock in
-                let q = edgeRun?.value(at: clock.date) ?? edgeQ ?? edgeTarget
-                FilmLabEdgeMorph(q: q, picture: made.picture, carriesEdge: carries, area: area,
+                let q = edgeRun?.value(at: clock.date) ?? edgeTarget
+                let veil: CGFloat = needed || edgeMorphing ? 1 : edgeFadeRun?.value(at: clock.date) ?? 0
+                FilmLabEdgeMorph(frameID: frame.id, q: q, veil: veil, picture: made.picture, carriesEdge: carries, area: area,
                                  edgedRect: edgeRect(area: area, aspect: look.edgedAspect),
                                  bareRect: edgeRect(area: area, aspect: look.bareAspect), landing: look.landing, gate: look.gate,
                                  calm: FilmLabSpring.reduced(UIAccessibility.isReduceMotionEnabled))
-                    .opacity(needed || edgeMorphing ? 1 : edgeFadeRun?.value(at: clock.date) ?? edgeVeil)
+                    .opacity(veil)
                     .onChange(of: q, initial: true) { _, value in
                         if FilmLabEdgeLog.enabled, let run = edgeRun {
                             FilmLabEdgeLog.append("morph-clock elapsed=\(clock.date.timeIntervalSince(run.start)) duration=\(run.duration) q=\(value)")
                         }
                     }
             }
+            .transition(.identity)
             // Timeline samples are final drawing values, never another implicit animation of the samples.
             .transaction { $0.animation = nil }
             .allowsHitTesting(false)
@@ -1252,7 +1429,9 @@ struct FilmLabEdgeMorph: View {
         return max(n, 0.1)
     }()
 
+    let frameID: UUID
     var q: CGFloat
+    let veil: CGFloat
     let picture: PictureRef
     let carriesEdge: Bool
     let area: CGSize
@@ -1261,6 +1440,8 @@ struct FilmLabEdgeMorph: View {
     let landing: MaskMatrix
     let gate: MaskMatrix
     let calm: Bool
+    @Environment(\.filmLabChromeMoving) private var chromeMoving
+    @State private var chromePoint = FilmLabChromeHold<CGFloat>()
 
     var body: some View {
         // Bitmap unit square → area points at each endpoint. The edged bitmap must be untilted as its picture
@@ -1269,7 +1450,8 @@ struct FilmLabEdgeMorph: View {
         let from = carriesEdge ? edged : edged.after(landing)
         let to = carriesEdge ? bare.after(landing.inverted) : bare
         // One decode size for the whole run (largest endpoint axis), rather than a new decode at each tick.
-        let point = max(Self.extent(from), Self.extent(to))
+        let extent = max(Self.extent(from), Self.extent(to))
+        let point = chromePoint.proposal(extent, holding: chromeMoving, valid: extent > 0)
         ZStack(alignment: .topLeading) {
             Theme.well
             if calm {
@@ -1282,41 +1464,71 @@ struct FilmLabEdgeMorph: View {
         .frame(width: area.width, height: area.height, alignment: .topLeading)
     }
 
-    @ViewBuilder private func look(_ t: CGFloat, from: MaskMatrix, to: MaskMatrix, point: CGFloat) -> some View {
+    private func look(_ t: CGFloat, from: MaskMatrix, to: MaskMatrix, point: CGFloat) -> some View {
         let canvas = Self.mix(from, to, t)
+        let slot = calm && t == 1 ? 1 : 0
+        let opacity = veil * (calm ? (slot == 0 ? 1 - q : q) : 1)
+        return paint(t, canvas: canvas, point: point, slot: slot)
+            .background {
+                if FilmLabSwitchStress.enabled {
+                    // The mask lives in area coordinates. The bitmap is measured separately inside
+                    // transformEffect, so a misplaced transform cannot agree with its own prediction.
+                    FilmLabStressMark(.edge, frame: frameID, slot: slot, mask: stressClip(t, canvas: canvas, opacity: opacity), area: area,
+                                      details: ["q": q, "veil": veil, "opacity": opacity, "phase": t, "carriesEdge": carriesEdge, "landing": landing.m,
+                                                "gate": gate.m, "map": canvas.m, "calm": calm])
+                }
+            }
+    }
+
+    private func stressClip(_ t: CGFloat, canvas: MaskMatrix, opacity: CGFloat) -> Path? {
+        if carriesEdge && opacity * (1 - t) <= 0.01 {
+            return Self.outline(canvas.after(gate)).intersection(Self.outline(canvas.after(landing)))
+        }
+        return !carriesEdge && !Self.noFitGuard ? bareAperture(t) : nil
+    }
+
+    @ViewBuilder private func paint(_ t: CGFloat, canvas: MaskMatrix, point: CGFloat, slot: Int) -> some View {
         if carriesEdge {
             ZStack(alignment: .topLeading) {
-                placed(canvas, point: point).opacity(Double(1 - t))
-                placed(canvas, point: point)
+                placed(canvas, point: point, slot: slot).opacity(Double(1 - t))
+                placed(canvas, point: point, slot: slot)
                     .mask(alignment: .topLeading) {
                         // Clip to the photographed gate as well as the bare viewport: an uncropped bare viewport
                         // can reach into the rebate of a bitmap made through a narrower gate.
-                        Path { path in
-                            let map = canvas.after(gate)
-                            path.move(to: map.apply(.zero))
-                            path.addLine(to: map.apply(CGPoint(x: 1, y: 0)))
-                            path.addLine(to: map.apply(CGPoint(x: 1, y: 1)))
-                            path.addLine(to: map.apply(CGPoint(x: 0, y: 1)))
-                            path.closeSubpath()
-                        }
+                        Self.outline(canvas.after(gate))
                     }
                     .mask(alignment: .topLeading) {
-                        Path { path in
-                            let map = canvas.after(landing)
-                            path.move(to: map.apply(.zero))
-                            path.addLine(to: map.apply(CGPoint(x: 1, y: 0)))
-                            path.addLine(to: map.apply(CGPoint(x: 1, y: 1)))
-                            path.addLine(to: map.apply(CGPoint(x: 0, y: 1)))
-                            path.closeSubpath()
-                        }
+                        Self.outline(canvas.after(landing))
                     }
             }
         } else {
-            placed(canvas, point: point)
+            // The landing maps the whole bare negative. A cropped gate can cover a small
+            // fraction of it. Reveal just that gate at the edged end, opening to the full bare fit.
+            if Self.noFitGuard {
+                placed(canvas, point: point, slot: slot)
+            } else {
+                placed(canvas, point: point, slot: slot).mask(alignment: .topLeading) { bareAperture(t) }
+            }
         }
     }
 
-    private func placed(_ map: MaskMatrix, point: CGFloat) -> some View {
+    static let noFitGuard = ProcessInfo.processInfo.arguments.contains("--filmlab-no-fit-guard")
+
+    private func bareAperture(_ t: CGFloat) -> Path {
+        Self.outline(Self.mix(Self.place(edgedRect).after(gate), Self.place(bareRect), t))
+    }
+
+    private static func outline(_ map: MaskMatrix) -> Path {
+        Path { path in
+            path.move(to: map.apply(.zero))
+            path.addLine(to: map.apply(CGPoint(x: 1, y: 0)))
+            path.addLine(to: map.apply(CGPoint(x: 1, y: 1)))
+            path.addLine(to: map.apply(CGPoint(x: 0, y: 1)))
+            path.closeSubpath()
+        }
+    }
+
+    private func placed(_ map: MaskMatrix, point: CGFloat, slot: Int) -> some View {
         let size = carriesEdge ? edgedRect.size : bareRect.size
         let m = map.m
         let transform = CGAffineTransform(a: CGFloat(m[0]) / size.width, b: CGFloat(m[3]) / size.width,
@@ -1326,6 +1538,9 @@ struct FilmLabEdgeMorph: View {
             .overlay(alignment: .topLeading) {
                 FramePicture(picture: picture, pointSize: point, contentMode: .fill)
                     .frame(width: size.width, height: size.height)
+                    .background {
+                        if FilmLabSwitchStress.enabled { FilmLabStressMark(.edgeBitmap, frame: frameID, slot: slot) }
+                    }
                     .transformEffect(transform)
             }
     }

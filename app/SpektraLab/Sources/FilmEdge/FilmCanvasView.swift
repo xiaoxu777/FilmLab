@@ -95,10 +95,12 @@ struct FilmCanvasView: View, Animatable, Equatable {
                                      : maxPixel.flatMap { ThumbnailStore.shared.cached(p, maxPixel: $0) } ?? ThumbnailStore.shared.cachedAny(p))
             }
             let place = placement ?? Self.fit(geometry, in: size)
-            FilmPainter(geometry: geometry, style: style, image: shown, sourceSize: sourceSize, framing: framing,
+            FilmLabSwitchTiming.measure("edge.liveDraw") {
+                FilmPainter(geometry: geometry, style: style, image: shown, sourceSize: sourceSize, framing: framing,
                         handles: handles, ink: ink, gateFill: picture == nil ? gateFill : Theme.plot,
                         nudgeMM: CGSize(width: nudge.width / max(place.k, 0.0001), height: nudge.height / max(place.k, 0.0001)))
                 .draw(&ctx, k: place.k, origin: place.origin)
+            }
         }
         .task(id: "\(String(describing: picture))-\(maxPixel ?? 0)") {
             guard !isSnapshot, let picture, let maxPixel else { return }
@@ -113,6 +115,210 @@ struct FilmCanvasView: View, Animatable, Equatable {
         let mm = g.canvasMM
         let k = min(size.width / max(mm.width, 0.001), size.height / max(mm.height, 0.001))
         return Placement(k: k, origin: CGPoint(x: (size.width - mm.width * k) / 2, y: (size.height - mm.height * k) / 2))
+    }
+}
+
+// Only static miniatures take this path. Keep the small placement metadata with the pixels:
+// the date picker must target the same gate that is actually on screen.
+struct FilmLabMiniatureInput: Hashable, Sendable {
+    let frame: LibraryFrame
+    let edit: FrameEdit
+    let bodySeed: Int
+    let film: Bool
+    let ink: Color
+
+    init(frame: LibraryFrame, edit: FrameEdit, bodySeed: Int, film: Bool) {
+        self.frame = frame
+        var base = edit
+        base.dateBack = DateBackSettings()
+        base.dateBack.active = false
+        self.edit = base
+        self.bodySeed = bodySeed
+        self.film = film
+        ink = EdgeLook.of(edit.params.filmStock).ink(on: edit.filmEdge.format)
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.frame.id == b.frame.id && a.frame.picture == b.frame.picture && a.frame.originalSize == b.frame.originalSize
+            && a.frame.exposure == b.frame.exposure && a.bodySeed == b.bodySeed && a.film == b.film && a.ink == b.ink
+            && a.edit.geometry == b.edit.geometry && a.edit.filmEdge == b.edit.filmEdge
+            && a.edit.frameSeed == b.edit.frameSeed && a.edit.params.filmStock == b.edit.params.filmStock
+    }
+
+    func hash(into h: inout Hasher) {
+        h.combine(frame.id); h.combine(frame.picture); h.combine(edit.filmEdge.format)
+        h.combine(edit.frameSeed); h.combine(edit.params.filmStock); h.combine(bodySeed)
+    }
+}
+
+private struct FilmLabMiniatureKey: Hashable, Sendable {
+    let input: FilmLabMiniatureInput
+    let width, height: Int
+    let scale: CGFloat
+    let pixels: ObjectIdentifier?
+}
+
+struct FilmLabMiniaturePlate: Sendable {
+    let frame: UUID
+    let picture: PictureRef
+    let image: CGImage
+    let aspect: Double
+    let gate: CGRect
+    let transform: CGAffineTransform
+}
+
+@MainActor private enum FilmLabMiniatureCache {
+    final class Key: NSObject {
+        let value: FilmLabMiniatureKey
+        init(_ value: FilmLabMiniatureKey) { self.value = value }
+        override var hash: Int { value.hashValue }
+        override func isEqual(_ other: Any?) -> Bool { (other as? Key)?.value == value }
+    }
+    final class Entry {
+        weak var source: UIImage?
+        let plate: FilmLabMiniaturePlate
+        init(_ plate: FilmLabMiniaturePlate, source: UIImage) { self.plate = plate; self.source = source }
+    }
+    static let cache: NSCache<Key, Entry> = {
+        let c = NSCache<Key, Entry>()
+        c.totalCostLimit = 16 << 20
+        c.countLimit = 144
+        return c
+    }()
+
+    static func hit(_ key: FilmLabMiniatureKey, _ source: UIImage?) -> FilmLabMiniaturePlate? {
+        guard let source, let entry = cache.object(forKey: Key(key)), entry.source === source else { return nil }
+        return entry.plate
+    }
+}
+
+struct FilmLabMiniature<Content: View>: View {
+    let input: FilmLabMiniatureInput
+    let box: CGSize
+    let selected: Bool
+    @ViewBuilder var content: (FilmLabMiniaturePlate?, Bool) -> Content
+    @Environment(\.displayScale) private var scale
+    @Environment(\.filmLabColumnFrozen) private var frozen
+    @Environment(AppServices.self) private var model
+    @State private var visible = false
+    @State private var last: FilmLabMiniaturePlate?
+    @State private var lastKey: FilmLabMiniatureKey?
+
+    var body: some View {
+        let crop = (input.film ? input.edit.filmEdge.framing : nil) ?? input.edit.geometry
+        let zoom = min(4, 1 / max(0.1, min(crop.crop.width, crop.crop.height)))
+        let pixel = PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale, zoom: zoom) ?? 64
+        let active = !frozen && (visible || selected)
+        let exact = frozen ? nil : ThumbnailStore.shared.cached(input.frame.picture, maxPixel: pixel)
+        let photo = frozen ? nil : exact ?? ThumbnailStore.shared.cachedAny(input.frame.picture)
+        func key(_ photo: UIImage?) -> FilmLabMiniatureKey {
+            FilmLabMiniatureKey(input: input, width: max(8, Int(ceil(box.width * scale / 8)) * 8),
+                                height: max(8, Int(ceil(box.height * scale / 8)) * 8), scale: scale,
+                                pixels: photo.map(ObjectIdentifier.init))
+        }
+        let current = key(photo)
+        let hit = FilmLabMiniatureCache.hit(current, photo)
+        let fallback = last?.frame == input.frame.id && last?.picture == input.frame.picture ? last : nil
+        return content(hit ?? fallback, hit != nil || lastKey == current)
+            .onGeometryChange(for: Bool.self) { proxy in
+                proxy.bounds(of: .scrollView)?.intersects(CGRect(origin: .zero, size: proxy.size)) ?? true
+            } action: { visible = $0 }
+            .task(id: active ? current : nil, priority: selected ? .userInitiated : .utility) {
+                guard active else { return }
+                if let hit, exact != nil {
+                    if last?.image !== hit.image { last = hit; lastKey = current }
+                    return
+                }
+                let decoded = await PictureLoading.picture(input.frame.picture, maxPixel: pixel) ?? photo
+                guard !Task.isCancelled else { return }
+                let actual = key(decoded)
+                if let hit = FilmLabMiniatureCache.hit(actual, decoded) { last = hit; lastKey = actual; return }
+                let plate = await FilmLabMiniatureRaster.shared.raster(actual, photo: decoded, source: model.filmGeometry)
+                guard !Task.isCancelled, let plate else { return }
+                FilmLabSwitchTiming.measure("edge.miniature.publish") {
+                    if let decoded {
+                        FilmLabMiniatureCache.cache.setObject(.init(plate, source: decoded), forKey: .init(actual),
+                                                              cost: plate.image.bytesPerRow * plate.image.height)
+                    }
+                    last = plate
+                    lastKey = actual
+                }
+            }
+    }
+}
+
+private actor FilmLabMiniatureRaster {
+    static let shared = FilmLabMiniatureRaster()
+
+    func raster(_ key: FilmLabMiniatureKey, photo: UIImage?, source: any FilmGeometrySource) -> FilmLabMiniaturePlate? {
+        FilmLabSwitchTiming.measure("edge.miniature.raster") { draw(key, photo: photo, source: source) }
+    }
+
+    private func draw(_ key: FilmLabMiniatureKey, photo: UIImage?, source: any FilmGeometrySource) -> FilmLabMiniaturePlate? {
+        guard !Task.isCancelled else { return nil }
+        let input = key.input, frame = input.frame
+        let resolved = input.film ? FilmLabSwitchTiming.measure("edge.miniature.geometry") {
+            FilmEdgeResolver.resolve(frame: frame, edit: input.edit, bodySeed: input.bodySeed, source: source, forcing: true)
+        } : nil
+        guard !input.film || resolved != nil, !Task.isCancelled else { return nil }
+        let original = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
+        let framing = resolved?.framing ?? input.edit.geometry
+        let out = framing.outputSize(for: original)
+        let g = resolved?.geometry
+        let canvas = g?.canvasMM ?? out
+        guard canvas.width > 0, canvas.height > 0 else { return nil }
+        let k = min(CGFloat(key.width) / canvas.width, CGFloat(key.height) / canvas.height)
+        let w = max(1, Int((canvas.width * k).rounded())), h = max(1, Int((canvas.height * k).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let rect = CGRect(origin: .zero, size: canvas)
+        ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: CGFloat(w) / canvas.width, y: -CGFloat(h) / canvas.height)
+        let pixels = photo.flatMap { (framing.hasPerspective ? FilmPainter.reproject($0, by: framing, sourceSize: original) : $0).cgImage }
+        let transform = g?.filmToCanvas ?? .identity
+        let box = g?.pictureBox.box ?? rect
+        func path(_ path: Path) { ctx.addPath(path.applying(transform).cgPath) }
+        func picture(in opening: Path?, advance: Double = 0) {
+            ctx.saveGState()
+            defer { ctx.restoreGState() }
+            if let opening { path(opening); ctx.clip() }
+            guard let pixels else { ctx.setFillColor(gray: 0.15, alpha: 1); ctx.fill(rect); return }
+            ctx.translateBy(x: transform.a * advance, y: transform.b * advance)
+            if let place = g?.pictureBox {
+                ctx.translateBy(x: place.centre.x, y: place.centre.y)
+                ctx.rotate(by: place.tilt * .pi / 180)
+                ctx.translateBy(x: -place.centre.x, y: -place.centre.y)
+            }
+            ctx.translateBy(x: box.minX, y: box.minY)
+            ctx.scaleBy(x: box.width / max(1, out.width), y: box.height / max(1, out.height))
+            ctx.concatenate(framing.outputToSourceTransform(imageSize: original).inverted())
+            ctx.translateBy(x: 0, y: original.height); ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(pixels, in: CGRect(origin: .zero, size: original))
+        }
+        if let g {
+            let carrier = g.request.mode == .strip ? g.request.scan.look.carrier : "none"
+            if carrier != "none" {
+                ctx.setFillColor(gray: carrier == "open" ? 1 : 0, alpha: 1); ctx.fill(rect)
+                let reach = max(g.sHi - g.sLo, g.filmW) * 2
+                path(Path(CGRect(x: g.sLo - reach, y: 0, width: g.sHi - g.sLo + 2 * reach, height: g.filmW)))
+                ctx.clip()
+            }
+            ctx.setFillColor(red: 14/255, green: 11/255, blue: 9/255, alpha: 1); ctx.fill(rect)
+            picture(in: g.gateOpening)
+            for (opening, step) in zip(g.neighbourOpenings, [-g.neighbourPrev, g.neighbourNext]) {
+                picture(in: opening, advance: step)
+            }
+            if g.request.holes == .white { ctx.setFillColor(red: 246/255, green: 244/255, blue: 240/255, alpha: 1) }
+            else { ctx.setFillColor(gray: 0, alpha: 1) }
+            path(g.holesPath); ctx.fillPath()
+            if let ink = input.ink.cgColor { ctx.setFillColor(ink); path(g.edgeOutline); ctx.fillPath() }
+        } else { picture(in: nil) }
+        guard let image = ctx.makeImage() else { return nil }
+        return FilmLabMiniaturePlate(frame: frame.id, picture: frame.picture, image: image,
+                                     aspect: g?.out.aspect ?? Double(canvas.width / canvas.height),
+                                     gate: CGRect(x: box.minX / canvas.width, y: box.minY / canvas.height,
+                                                  width: box.width / canvas.width, height: box.height / canvas.height),
+                                     transform: transform)
     }
 }
 
@@ -258,6 +464,14 @@ struct FilmPainter {
         let key = "\(ObjectIdentifier(image).hashValue)|\(g.vertical)|\(g.horizontal)|\(sourceSize.width)x\(sourceSize.height)" as NSString
         // The entry holds the picture it was made of, so its address cannot be another's while it is kept.
         if let kept = correctedCache.object(forKey: key), kept.source === image { return kept.made }
+        let result = reproject(image, by: g, sourceSize: sourceSize)
+        correctedCache.setObject(Corrected(source: image, made: result), forKey: key)
+        correctedCount = min(correctedCount + 1, correctedCache.countLimit)
+        return result
+    }
+
+    // A worker rendering a static card need not mutate the interactive painter's cache or diagnostics.
+    static func reproject(_ image: UIImage, by g: Geometry, sourceSize: CGSize) -> UIImage {
         guard let cg = image.cgImage else { return image }
         let size = CGSize(width: cg.width, height: cg.height)
         let ks = g.keystone(in: sourceSize)
@@ -276,10 +490,7 @@ struct FilmPainter {
         let frame = CGRect(origin: .zero, size: size)
         guard let made = filter?.outputImage?.cropped(to: frame).clampedToExtent().cropped(to: frame),
               let out = correctedContext.createCGImage(made, from: frame) else { return image }
-        let result = UIImage(cgImage: out, scale: image.scale, orientation: .up)
-        correctedCache.setObject(Corrected(source: image, made: result), forKey: key)
-        correctedCount = min(correctedCount + 1, correctedCache.countLimit)
-        return result
+        return UIImage(cgImage: out, scale: image.scale, orientation: .up)
     }
 
     private final class Corrected {

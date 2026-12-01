@@ -42,6 +42,14 @@ enum FilmLabExportRecipe {
     static func binding(_ settings: AppSettings, _ recipes: ExportRecipeStore) -> Binding<ExportRecipe> {
         Binding(get: {
             var r = ExportRecipe.opening(settings.recipe)
+            // A check copy can exercise a specific encoder without replacing the owner's kept recipe.
+            if FilmLabCheckArgs.value("--filmlab-export-folder") != nil,
+               let word = FilmLabCheckArgs.value("--filmlab-export-format")?.uppercased(),
+               let format = ExportRecipe.Format(rawValue: word == "HEIC" ? "HEIF" : word) {
+                r.format = format
+                r.destination = .files
+                r.title = nil
+            }
             if let saved = recipes.saved(as: r)
                 ?? recipes.recipes.first(where: { ExportRecipe.opening($0).sameSettings(as: r) }) {
                 r.id = saved.id
@@ -130,11 +138,11 @@ struct ExportModeSection: View {
         let recipe = FilmLabExportRecipe.binding(settings, recipes)
         let simple = FeatureFlags.simpleWindow
         return VStack(alignment: .leading, spacing: 0) {
-            ColumnSectionHeader(title: L("What is it for?"), folded: presetsFolded, id: "export.presets", rule: false,
-                                value: presetsFolded ? (simple ? FilmLabExportPurposeUI.shared.purpose.name : recipe.wrappedValue.name) : nil) {
+            FilmLabSectionHeader(title: L("What is it for?"), folded: presetsFolded, id: "export.presets", rule: false,
+                                 value: presetsFolded ? (simple ? FilmLabExportPurposeUI.shared.purpose.name : recipe.wrappedValue.name) : nil) {
                 presetsFolded.toggle()
             }
-            if !presetsFolded {
+            FilmLabFold(open: !presetsFolded) {
                 if simple {
                     // 普通版: where it is going, not what format it is (`FilmLabExportPurpose.swift`).
                     FilmLabExportPurposeCards(frameIDs: frameIDs)
@@ -145,6 +153,8 @@ struct ExportModeSection: View {
                 }
             }
         }
+        .filmLabFoldAnimation(value: presetsFolded)
+        .filmLabFoldCheck("export", section: "export.presets", open: !presetsFolded) { presetsFolded.toggle() }
         // 预览效果 is this column's: leaving 导出 puts the photo back.
         .onDisappear { FilmLabExportPurposeUI.shared.previewing = false }
     }
@@ -159,38 +169,39 @@ struct ExportModeSection: View {
         let simple = FeatureFlags.simpleWindow
         return VStack(alignment: .leading, spacing: 0) {
             if !simple {
-                ColumnSectionHeader(title: L("File"), folded: fileFolded, id: "export.file",
-                                    value: FilmLabExportRecipe.specs(r)) { fileFolded.toggle() }
-            }
-            if !simple, !fileFolded {
-                VStack(spacing: 0) {
-                    ExportRow(label: L("Format"), height: 42) { FormatSwitch(recipe: recipe) }.modifier(Separated())
-                    QualitySliderRow(recipe: recipe).modifier(Separated())
-                    ExportRow(label: L("Size"), height: 42) {
-                        Menu {
-                            ForEach(sizes(r.size), id: \.self) { size in
-                                Button(FilmLabExportRecipe.sizeTitle(size)) { recipe.wrappedValue.size = size }
+                FilmLabSectionHeader(title: L("File"), folded: fileFolded, id: "export.file",
+                                     value: FilmLabExportRecipe.specs(r)) { fileFolded.toggle() }
+                FilmLabFold(open: !fileFolded) {
+                    VStack(spacing: 0) {
+                        ExportRow(label: L("Format"), height: 42) { FormatSwitch(recipe: recipe) }.modifier(Separated())
+                        QualitySliderRow(recipe: recipe).modifier(Separated())
+                        ExportRow(label: L("Size"), height: 42) {
+                            Menu {
+                                ForEach(sizes(r.size), id: \.self) { size in
+                                    Button(FilmLabExportRecipe.sizeTitle(size)) { recipe.wrappedValue.size = size }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(FilmLabExportRecipe.sizeTitle(r.size)).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text)
+                                    Image(systemName: "chevron.up.chevron.down").font(Theme.Font.ui(10, .semibold)).foregroundStyle(Theme.dim)
+                                }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(FilmLabExportRecipe.sizeTitle(r.size)).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text)
-                                Image(systemName: "chevron.up.chevron.down").font(Theme.Font.ui(10, .semibold)).foregroundStyle(Theme.dim)
-                            }
+                            .menuIndicator(.hidden)
+                            .accessibilityIdentifier("filmlab.export.size")
                         }
-                        .menuIndicator(.hidden)
-                        .accessibilityIdentifier("filmlab.export.size")
+                        .modifier(Separated())
+                        ColourRow(recipe: recipe)
                     }
-                    .modifier(Separated())
-                    ColourRow(recipe: recipe)
+                    .padding(.horizontal, 2)
+                    .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 2)
-                .padding(.bottom, 8)
+                FilmLabExportCreditSection()
             }
-            ColumnSectionHeader(title: L("Save to"), folded: saveFolded, id: "export.save",
-                                value: r.destination == .files ? ui.folder.map { MacExportFolder.place($0) } : r.destination.shownTitle) {
+            FilmLabSectionHeader(title: L("Save to"), folded: saveFolded, id: "export.save",
+                                 value: r.destination == .files ? ui.folder.map { MacExportFolder.place($0) } : r.destination.shownTitle) {
                 saveFolded.toggle()
             }
-            if !saveFolded {
+            FilmLabFold(open: !saveFolded) {
                 VStack(alignment: .leading, spacing: 8) {
                     SegmentedSwitch(options: ExportRecipe.Destination.allCases, selection: recipe.destination,
                                     title: \.shownTitle, height: 28, track: Theme.card)
@@ -201,6 +212,7 @@ struct ExportModeSection: View {
                 .padding(.bottom, 16)
             }
         }
+        .filmLabFoldAnimation(value: [fileFolded, saveFolded])
         .onAppear {
             if checkingFolder { saveFolded = false }
         }
@@ -215,6 +227,10 @@ struct ExportModeSection: View {
 /// then the one amber 导出; while the batch runs, its progress, its problems and Stop in the button's place.
 struct FilmLabExportFooter: View {
     let frameIDs: [LibraryFrame.ID]
+    var current: UUID? = nil
+    private var sourcePlan: FilmLabSourceExportPlan {
+        current.map { MacDevelopExport.plan(current: $0, model: model) } ?? FilmLabSourceExportPlan(requested: frameIDs, library: model.library)
+    }
 
     @Environment(AppSettings.self) private var settings
     @Environment(ExportService.self) private var exporter
@@ -254,10 +270,12 @@ struct FilmLabExportFooter: View {
                 }
                     .accessibilityIdentifier("filmlab.export.stop")
             } else {
-                button(frameIDs.count > 1 ? L("Export \(frameIDs.count) Pictures") : L("Export"),
-                       enabled: !frameIDs.isEmpty) { start(r) }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .accessibilityIdentifier("filmlab.export.go")
+                FilmLabSourceExportControls(sourcePlan) {
+                    button(frameIDs.count > 1 ? L("Export \(frameIDs.count) Pictures") : L("Export"),
+                           enabled: !frameIDs.isEmpty) { start(r) }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .accessibilityIdentifier("filmlab.export.go")
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -353,7 +371,9 @@ struct FilmLabExportFooter: View {
     }
 
     private func start(_ recipe: ExportRecipe, folder chosen: URL? = nil, checkFrames: [LibraryFrame.ID]? = nil) {
-        let frameIDs = checkFrames ?? self.frameIDs
+        let plan = checkFrames.map { FilmLabSourceExportPlan(requested: $0, library: model.library) } ?? sourcePlan
+        let frameIDs = plan.connectedIDs
+        guard !frameIDs.isEmpty else { return }
         ui.refused = nil
         let folder = chosen ?? ui.folder
         // Files with no folder yet (or one that has gone): Finder's panel first, then the batch.
@@ -367,7 +387,7 @@ struct FilmLabExportFooter: View {
         if FilmLabCheckArgs.value("--filmlab-export-folder") == nil, !FeatureFlags.simpleWindow { settings.recipe = recipe }
         let border = bordered
         FilmLabExportShow.shared.reset()
-        if !run.start(frameIDs, recipe: recipe, folder: folder, exporter: exporter) {
+        if !run.start(frameIDs, offline: sourcePlan.offlineCount, recipe: recipe, folder: folder, exporter: exporter) {
             ui.refused = L("The export could not begin. Try again in a moment.")
         } else if let border, let fits = border.fits {
             // Each picture the place would crop is laid on its chosen sheet as it is saved.

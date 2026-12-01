@@ -297,6 +297,7 @@ struct MacLibrarySidebar: View {
                     Text(projectLine(s)).font(MacMetric.font(10.5)).foregroundStyle(Theme.dim).lineLimit(1)
                 }
             }
+            if let source = store.selectedSource { FilmLabSourceTag(source: source) }
             Spacer(minLength: 0)
             if store.activity.working != nil { ProgressView().controlSize(.mini) }
         }

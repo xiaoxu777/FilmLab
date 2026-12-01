@@ -94,6 +94,8 @@ final class MacExportRun {
 
     /// The batch's pictures (those with a frame), in order: the first lines.
     private var batchCount: Int { lines.filter { $0.frameID != nil }.count }
+    /// Chosen pictures left out because their originals could not be reached; they have no line.
+    private(set) var offlineSkipped = 0
     var saved: Int { lines.filter { if case .saved = $0.state { true } else { false } }.count }
     var problems: [Line] { lines.filter { $0.problem != nil } }
     var wasStopped: Bool { lines.contains { $0.state == .stopped } }
@@ -125,14 +127,18 @@ final class MacExportRun {
     /// Begins a batch of `frames`, in order. Files needs `folder`. False when nothing was begun: a batch
     /// under way already, no folder for Files, or the service refused it (`ExportService.start`).
     @discardableResult
-    func start(_ frames: [LibraryFrame.ID], leftOut: [LeftOut] = [], recipe: ExportRecipe, folder: URL?,
+    func start(_ frames: [LibraryFrame.ID], leftOut: [LeftOut] = [], offline: Int = 0, recipe: ExportRecipe, folder: URL?,
                exporter: ExportService) -> Bool {
         guard !isRunning, !exporter.isExporting, !frames.isEmpty else { return false }
         if recipe.destination == .files, folder == nil { return false }
-        exporter.start(frames, recipe: recipe)
+        let plan = FilmLabSourceExportPlan(requested: frames)
+        plan.log()
+        guard !plan.connectedIDs.isEmpty else { return false }
+        exporter.start(plan.connectedIDs, recipe: recipe)
         // A refused batch leaves nothing under way: the service says so in its log, the page by its button.
         guard exporter.isExporting, let batch = exporter.batch else { return false }
         self.exporter = exporter
+        offlineSkipped = offline + plan.offlineCount
         self.recipe = recipe
         self.folder = recipe.destination == .files ? folder : nil
         shareFiles = []
@@ -146,7 +152,7 @@ final class MacExportRun {
         }
         // start() omits IDs no longer in the catalog; keep each missing occurrence visible.
         var remaining = batch.items.map(\.id)
-        for id in frames {
+        for id in plan.connectedIDs {
             if let i = remaining.firstIndex(of: id) { remaining.remove(at: i) }
             else { made.append(Line(id: made.count, frameID: nil, name: id.uuidString,
                                     state: .leftOut(L("Nothing to develop it from")))) }
@@ -173,6 +179,12 @@ final class MacExportRun {
                                         "format": recipe.format.rawValue, "colour": recipe.colour.rawValue,
                                         "size": recipe.size.title, "destination": recipe.destination.rawValue])
         return true
+    }
+
+    private func sourceReadFailed(_ item: ExportService.Item) {
+        if let url = item.picture.fileURL {
+            Task { await FilmLabSourceStatus.shared.readFailed(url, trigger: "export") }
+        }
     }
 
     /// Stop: the picture under way is cancelled (its file is never put in the folder), the rest are not
@@ -248,9 +260,14 @@ final class MacExportRun {
                     line.state = stopping ? .stopped : .failed(L("The file was not written"))
                     if line.ended == nil { line.ended = now }
                 case .failed:
+                    sourceReadFailed(item)
                     line.state = .failed(L("Could not develop"))
                     if line.ended == nil { line.ended = now }
+                case .notSaved("Photo original disconnected"):
+                    line.state = .failed(L("Photo original disconnected"))
+                    if line.ended == nil { line.ended = now }
                 case .notSaved(let why):
+                    sourceReadFailed(item)
                     line.state = .failed(L("Not saved") + (why.isEmpty ? "" : Fmt.dot + L(shown: why)))
                     if line.ended == nil { line.ended = now }
                 }

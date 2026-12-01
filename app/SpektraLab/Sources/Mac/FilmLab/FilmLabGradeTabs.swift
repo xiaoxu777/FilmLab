@@ -112,7 +112,7 @@ struct FilmLabFilmFormatSection: View {
                         FilmLabSectionHeader(title: L("Film format"), folded: isFolded, id: "film-format",
                                             value: Self.cardName(FilmFrame.named(session.edit.params.filmFrame)),
                                             toggleFold: { folded.toggle() })
-                        FilmLabFoldBody(open: !isFolded) {
+                        FilmLabFold(open: !isFolded) {
                             Text(L("Smaller film, coarser grain and wider halation."))
                                 .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
                                 .fixedSize(horizontal: false, vertical: true)

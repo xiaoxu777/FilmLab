@@ -664,7 +664,8 @@ struct DateStepPanel: View {
     /// 个性化 renders a value snapshot, but delayed ruler/probe actions must read today's value.
     /// Read this binding only inside control getters/actions, so the picture subtree observes no session edit.
     var liveDraft: Binding<FrameEdit>? = nil
-    private var liveBack: DateBackSettings { (liveDraft?.wrappedValue ?? draft).dateBack }
+    @Environment(\.filmLabColumnFrozen) private var frozen
+    private var liveBack: DateBackSettings { frozen ? back : (liveDraft?.wrappedValue ?? draft).dateBack }
 
     @Environment(AppServices.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -688,21 +689,25 @@ struct DateStepPanel: View {
     }
 
     private var flatBody: some View {
-        VStack(spacing: 0) {
-            DrawnBand(height: 74) {
-                ForEach(Array(DateBackFace.offered.enumerated()), id: \.element) { i, face in
-                    faceCard(face, width: faceWidth).leading(16 + CGFloat(i) * (faceWidth + 8)).top(4)
+        let first = FilmLabColumnMount.formatRows + 1
+        return VStack(spacing: 0) {
+            FilmLabStagedRow(order: first, height: 74) {
+                DrawnBand(height: 74) {
+                    ForEach(Array(DateBackFace.offered.enumerated()), id: \.element) { i, face in
+                        faceCard(face, width: faceWidth).leading(16 + CGFloat(i) * (faceWidth + 8)).top(4)
+                    }
                 }
             }
             availability
             if hasCorner {
-                positionPicker
+                FilmLabStagedRow(order: first + 1, height: 196) { positionPicker }
+                    .id("date-position")
                     .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 14)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
             Rectangle().fill(Theme.rule).frame(height: Theme.Metric.rule).padding(.horizontal, Theme.Metric.margin)
-            DrawnBand(height: 66) { sizeRuler.top(6) }
-            DrawnBand(height: 66) { brightnessRuler.top(2) }
+            FilmLabStagedRow(order: first + 2, height: 66) { DrawnBand(height: 66) { sizeRuler.top(6) } }
+            FilmLabStagedRow(order: first + 3, height: 66) { DrawnBand(height: 66) { brightnessRuler.top(2) } }
         }
         .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.4, dampingFraction: 0.82), value: hasCorner)
     }
@@ -718,43 +723,18 @@ struct DateStepPanel: View {
 
     /// FilmGeometry is the same layout the canvas draws. Photo turns/flips are already in
     /// HostCut, before the date; only its resulting shape affects the bare-frame date.
-    private var miniatureEdit: FrameEdit {
-        var edit = draft
-        // Normalise the whole date, not just its switch: slider commits then hit
-        // the same cached layout, and the miniature cannot print a second date.
-        edit.dateBack = DateBackSettings()
-        edit.dateBack.active = false
-        return edit
-    }
-
-    @ViewBuilder private var positionPicker: some View {
-        if edge.effective {
-            // A missing film layout is no licence to guess the orientation.
-            if let film = model.filmEdge(for: frame, edit: miniatureEdit) {
-                let box = film.geometry.pictureBox.box
-                let canvas = film.geometry.canvasMM
-                let gate = CGRect(x: box.minX / canvas.width, y: box.minY / canvas.height,
-                                  width: box.width / canvas.width, height: box.height / canvas.height)
-                positionPicker(aspect: film.geometry.out.aspect, transform: film.geometry.filmToCanvas,
-                               gate: gate) { size in
-                    FilmCanvasView(geometry: film.geometry, style: .developed, picture: frame.picture,
-                                   sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height),
-                                   framing: film.framing, pointSize: max(size.width, size.height),
-                                   ink: EdgeLook.of(draft.params.filmStock).ink(on: edge.format))
-                        .equatable()
-                }
+    private var positionPicker: some View {
+        let input = FilmLabMiniatureInput(frame: frame, edit: draft, bodySeed: model.settings.bodySeed, film: edge.effective)
+        let shown = frame.displaySizeUnder(draft.geometry)
+        let turned = back.camera(filmEdge: edge) == .half ? shown.width > shown.height : shown.height > shown.width
+        let bareTurn = turned ? CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0) : .identity
+        return FilmLabMiniature(input: input, box: CGSize(width: max(1, width - 32), height: 170), selected: false) { plate, current in
+            positionPicker(aspect: plate?.aspect ?? shown.aspect, transform: input.film ? plate?.transform ?? .identity : bareTurn,
+                           gate: plate?.gate ?? CGRect(x: 0, y: 0, width: 1, height: 1)) { _ in
+                if let plate { Image(decorative: plate.image, scale: 1).resizable() }
+                else { Theme.rebate.opacity(0.28) }
             }
-        } else {
-            let shown = frame.displaySizeUnder(draft.geometry)
-            let turned = back.camera(filmEdge: edge) == .half ? shown.width > shown.height : shown.height > shown.width
-            positionPicker(aspect: shown.aspect, transform: turned
-                ? CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0) : .identity) { size in
-                // The cached camera preview has no baked date; the ordinary crop
-                // painter applies this frame's crop, turns and flips exactly once.
-                CroppedPicture(picture: frame.picture, pointSize: max(size.width, size.height), contentMode: .fit,
-                               geometry: draft.geometry,
-                               sourceSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height))
-            }
+            .disabled(input.film && !current)
         }
     }
 
@@ -764,7 +744,6 @@ struct DateStepPanel: View {
         DatePositionPicker(corner: cornerBinding, face: back.style,
                            text: FilmEdgeResolver.dateText(back, frame: frame),
                            aspect: aspect, transform: transform, gate: gate, editing: editing, picture: picture)
-            .id("date-position")
     }
 
     private func setDateValue<T>(_ path: WritableKeyPath<DateBackSettings, T>, _ value: T) {
@@ -911,6 +890,7 @@ private struct DateBackRuler: View {
     @Environment(AppServices.self) private var model
     @State private var live: Double?
     @State private var idleCommit: Task<Void, Never>?
+    @Environment(\.filmLabColumnFrozen) private var frozen
 
     var body: some View {
         RulerRow(label: control.title, valueText: String(format: "%.1f×", live ?? value),
@@ -919,6 +899,7 @@ private struct DateBackRuler: View {
                  home: control == .brightness ? 1 : nil, onEditingChanged: hold)
             .accessibilityIdentifier("date-back." + control.rawValue)
             .onDisappear { hold(false) }
+            .onChange(of: frozen) { _, hidden in if hidden { hold(false) } }
             .task { await sweep() }
     }
 
@@ -1023,6 +1004,7 @@ private struct DatePositionPicker<Picture: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hover: DateBackCorner?
     @State private var dragged: DateBackCorner?
+    @Environment(\.filmLabColumnFrozen) private var frozen
 
     private func screen(_ c: DateBackCorner) -> DateBackCorner {
         c.onScreen(a: Double(transform.a), b: Double(transform.b), c: Double(transform.c), d: Double(transform.d))
@@ -1102,6 +1084,9 @@ private struct DatePositionPicker<Picture: View>: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("date-position")
+        .onChange(of: frozen) { _, hidden in
+            if hidden, dragged != nil { dragged = nil; editing(false) }
+        }
         .onDisappear { if dragged != nil { dragged = nil; editing(false) } }
     }
 

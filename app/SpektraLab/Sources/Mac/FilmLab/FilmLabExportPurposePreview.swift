@@ -38,7 +38,6 @@ struct FilmLabExportPurposePreview: View {
     @State private var photoViewers: [String: LibraryFrame.ID] = [:]
     // Async checks and both phone poses must address the same live page, just as they already do the open viewer.
     @State private var photoPages = FilmLabExportPreviewPageSelection()
-    @State private var restoreNearAfterPhoto = false
     @State private var mounted = false
     private var launchCheck: FilmLabExportPreviewLaunchCheck { .shared }
     @State private var moving = false
@@ -51,7 +50,7 @@ struct FilmLabExportPurposePreview: View {
     @State private var focusIDs: [LibraryFrame.ID] = []
     @State private var zoom: CGFloat = 0
     @State private var near = false
-    @State private var nearTouched = false
+    private var posePreference: FilmLabExportPreviewPosePreference { .shared }
     @State private var checkedBorder: FilmLabExportBorder?
     @State private var checkedPurpose: FilmLabExportPurpose.Kind?
     @State private var slowToggleTask: Task<Void, Never>?
@@ -108,8 +107,16 @@ struct FilmLabExportPurposePreview: View {
     private var photoOpen: Bool { photoViewers[displayed.screenID] != nil }
     private var captionsVisible: Bool { detailsVisible && !near && zoomSettled }
     private var settled: Bool { mounted && wanted && !moving }
-    private var leaveReady: Bool { settled && zoomSettled && zoomTask == nil }
+    private var leaveReady: Bool {
+        settled && zoomSettled && zoomTask == nil && displayed == choice && previousChoice == nil && holdID == nil
+    }
     private var openingNear: Bool { FilmLabCheckArgs.value("--filmlab-export-preview-near") != "off" }
+    // Only this resting pose may start an automatic approach. Replacing its photo or feed starts a fresh hold.
+    private var holdID: String? {
+        guard settled, zoomSettled, zoomTask == nil, displayed == choice, previousChoice == nil, !near, !photoOpen,
+              openingNear, !posePreference.whole else { return nil }
+        return "\(frame.id)-\(displayed.id)"
+    }
     private var borderWalkSeconds: Double? {
         guard let seconds = FilmLabCheckArgs.value("--filmlab-export-border-walk").flatMap(Double.init),
               seconds.isFinite, seconds > 0 else { return nil }
@@ -196,16 +203,24 @@ struct FilmLabExportPurposePreview: View {
                     checkedPurpose = kinds[index] // preview-only: do not persist a check's platform choices
                 }
             }
-            .task(id: settled) {
+            .task(id: settled ? frame.id : nil) {
                 completeLaunchPreviewIfReady()
-                guard settled, openingNear, !calm else { return }
-                // A beat at the whole-phone pose separates arrival from lifting it closer.
-                do { try await Task.sleep(for: .seconds(FilmLabExportPreviewMotion.arrivalPause)) } catch { return }
-                guard settled, !nearTouched else { return }
+                guard settled else { return }
+                trace("arrived")
+                await runPoseChecks()
+            }
+            .task(id: holdID) {
+                guard let ticket = holdID else { return }
+                trace("hold-start")
+                do { try await Task.sleep(for: .seconds(FilmLabExportPreviewMotion.wholePhoneHold)) } catch { return }
+                guard !Task.isCancelled, holdID == ticket else { return }
                 near = true
                 zoomingOut = false
+                trace("auto-close")
                 animateZoom(to: 1, animation: nearCurve)
             }
+            .onChange(of: displayed) { _, _ in trace("feed-changed") }
+            .onChange(of: frame.id) { _, _ in trace("photo-changed") }
             .task(id: leaveReady) {
                 guard leaveReady, !leaveCheckFired,
                       let seconds = FilmLabCheckArgs.value("--filmlab-export-leave").flatMap(Double.init),
@@ -226,14 +241,14 @@ struct FilmLabExportPurposePreview: View {
                 beginIfReady()
             }
             .onDisappear {
+                if mounted { trace("unmounted") }
                 revision += 1
                 feedRevision += 1; previousChoice = nil; feedMix = 1; retainedPixels.removeAll()
                 photoViewers.removeAll(); photoPages.byScreen.removeAll(); photoPages.visibleIDs.removeAll()
-                restoreNearAfterPhoto = false
                 zoomRevision += 1; zoomSettled = false
                 mounted = false; moving = false; travel = false; progress = 0; flight = nil; flightFrame = nil
                 exitPose = nil
-                near = false; nearTouched = false; zoom = 0; checkedBorder = nil; checkedPurpose = nil
+                near = false; zoom = 0; checkedBorder = nil; checkedPurpose = nil
                 slowToggleTask?.cancel(); slowToggleTask = nil
                 zoomTask?.cancel(); zoomTask = nil
                 coachVisible = false; coachArmed = false
@@ -244,6 +259,48 @@ struct FilmLabExportPurposePreview: View {
     private func completeLaunchPreviewIfReady() {
         guard settled else { return }
         launchCheck.arrived()
+    }
+
+    private func trace(_ phase: String) {
+        guard launchCheck.tracing else { return }
+        let time = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+        let line = "[preview7] t=\(time) phase=\(phase) pose=\(near ? "close" : "whole") pinned=\(posePreference.whole) feed=\(displayed.id) frame=\(frame.id)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
+    private func runPoseChecks() async {
+        guard !launchCheck.steps.isEmpty else { return }
+        let start = launchCheck.firstArrival ?? ProcessInfo.processInfo.systemUptime
+        launchCheck.firstArrival = start
+        for step in launchCheck.steps where !launchCheck.performed.contains(step.action) {
+            let remaining = start + step.seconds - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            }
+            guard !Task.isCancelled, settled, launchCheck.performed.insert(step.action).inserted else { return }
+            switch step.action {
+            case .whole, .close:
+                guard !photoOpen else { trace("click-skipped-photo-open"); continue }
+                selectPose(close: step.action == .close, simulated: true)
+            case .platform:
+                let next: FilmLabExportPurpose.Kind = choice.kind == .instagram ? .weibo : .instagram
+                // An explicit launch purpose makes the real card selection non-persistent.
+                if FilmLabCheckArgs.value("--filmlab-export-purpose").flatMap(FilmLabExportPurpose.Kind.init(rawValue:)) != nil {
+                    ui.kind = next
+                } else {
+                    checkedPurpose = next
+                }
+            case .photo:
+                guard !model.exporter.isExporting, let bar = MacShellBar.shared.develop,
+                      bar.frameID == frame.id, model.library.frames.count > 1,
+                      let index = model.library.frames.firstIndex(where: { $0.id == frame.id }) else {
+                    trace("photo-switch-unavailable")
+                    continue
+                }
+                trace("photo-switch-request")
+                bar.open(model.library.frames[(index + 1) % model.library.frames.count].id)
+            }
+        }
     }
 
     private func previewToggleIfAsked() {
@@ -258,7 +315,7 @@ struct FilmLabExportPurposePreview: View {
                 try await Task.sleep(for: .seconds(wait))
                 if !ui.purpose.isSocial { ui.kind = .moments }
                 ui.previewing = true
-                let hold = FilmLabExportPreviewMotion.duration + FilmLabExportPreviewMotion.arrivalPause
+                let hold = FilmLabExportPreviewMotion.duration + FilmLabExportPreviewMotion.wholePhoneHold
                     + FilmLabExportPreviewMotion.zoomInResponse * 1.5
                 try await Task.sleep(for: .seconds(hold))
                 ui.previewing = false
@@ -329,34 +386,28 @@ struct FilmLabExportPurposePreview: View {
         }
     }
 
-    private func dismissCoach() {
+    private func dismissCoach(remember: Bool = true) {
         guard coachArmed else { return }
         coachArmed = false
         withAnimation(.easeOut(duration: FilmLabExportPreviewMotion.fade)) { coachVisible = false }
-        coachPreference.dismiss()
+        if remember { coachPreference.dismiss() }
     }
 
     private func showChoice() {
         guard choice.purpose.isSocial else { return }
-        if displayed.screenID != choice.screenID { restoreNearAfterPhoto = false }
-        if mounted, wanted, !calm, displayed.screenID != choice.screenID || zoomTask != nil {
+        if mounted, wanted, !calm, (near || zoomTask != nil), displayed.screenID != choice.screenID {
             // Keep the old feed/aim until the phone is whole. Cancelling only the task leaves SwiftUI's
             // presentation transform intact; the latest request retargets that same transform to zero.
             zoomTask?.cancel()
-            nearTouched = true
             near = false
             zoomingOut = true
+            trace("platform-pullback")
             animateZoom(to: 0, animation: FilmLabExportPreviewMotion.zoomOut)
             zoomTask = Task { @MainActor in
                 do {
                     try await Task.sleep(for: .seconds(FilmLabExportPreviewMotion.zoomOutDuration))
                     guard wanted, !Task.isCancelled else { return }
                     installChoice()
-                    try await Task.sleep(for: .seconds(FilmLabExportPreviewMotion.platformPause))
-                    guard wanted, !Task.isCancelled else { return }
-                    zoomingOut = false
-                    near = true
-                    animateZoom(to: 1, animation: FilmLabExportPreviewMotion.near)
                     zoomTask = nil
                 } catch { return }
             }
@@ -376,16 +427,14 @@ struct FilmLabExportPurposePreview: View {
                 if moving { drive(to: true) }
                 else { showChoice() }
             } else {
-                nearTouched = false
-                near = calm && openingNear
-                zoom = near ? 1 : 0
+                near = false
+                zoom = 0
                 showChoice()
                 beginIfReady()
             }
         } else if mounted {
             launchCheck.finish()
             exitPose = phonePose
-            restoreNearAfterPhoto = false
             zoomRevision += 1; zoomSettled = false
             coachArmed = false
             withAnimation(.easeOut(duration: FilmLabExportPreviewMotion.fade)) { coachVisible = false }
@@ -406,7 +455,6 @@ struct FilmLabExportPurposePreview: View {
         retainPostPixels()
         flight = makeFlight()
         travel = flight != nil
-        zoomSettled = calm || !openingNear
         mounted = true; moving = true
         // The copy first mounts at progress zero, then its onAppear starts the move. A cross-fade needs no copy;
         // the phone already has a stable place in the tree (its invisible slot was measured before the press).
@@ -443,12 +491,13 @@ struct FilmLabExportPurposePreview: View {
         } completion: {
             guard revision == ticket, wanted == show else { return }
             moving = false
-            if !show {
+            if show {
+                zoomSettled = true
+            } else {
                 mounted = false; near = false; zoom = 0; flight = nil; flightFrame = nil
                 exitPose = nil
                 retainedPixels.removeAll(); feedRevision += 1; previousChoice = nil; feedMix = 1
                 photoViewers.removeAll(); photoPages.byScreen.removeAll(); photoPages.visibleIDs.removeAll()
-                restoreNearAfterPhoto = false
             }
             travel = false
             showChoice()
@@ -474,41 +523,26 @@ struct FilmLabExportPurposePreview: View {
 
     private func toggleNear() {
         guard settled, !photoOpen else { return }
-        dismissCoach()
-        zoomTask?.cancel(); zoomTask = nil
-        nearTouched = true
-        zoomingOut = near
-        near.toggle()
-        animateZoom(to: near ? 1 : 0, animation: nearCurve)
+        selectPose(close: !near)
+    }
+
+    private func selectPose(close: Bool, simulated: Bool = false) {
+        dismissCoach(remember: !simulated)
+        if let task = zoomTask {
+            task.cancel()
+            zoomTask = nil
+            installChoice()
+        }
+        posePreference.whole = !close
+        near = close
+        zoomingOut = !close
+        trace(close ? "click-close" : "click-whole")
+        let target: CGFloat = close ? 1 : 0
+        if zoom != target { animateZoom(to: target, animation: nearCurve) }
     }
 
     private func photoViewer(for screen: String) -> Binding<LibraryFrame.ID?> {
         Binding(get: { photoViewers[screen] }, set: { photoViewers[screen] = $0 })
-    }
-
-    private func photoOpened() {
-        guard settled else { return }
-        dismissCoach()
-        zoomTask?.cancel(); zoomTask = nil
-        restoreNearAfterPhoto = near
-        nearTouched = true
-        guard near else {
-            // A click can beat the initial automatic near pause; cancelling that pause leaves a settled whole pose.
-            if zoom == 0, !zoomingOut { zoomSettled = true }
-            return
-        }
-        near = false
-        zoomingOut = true
-        animateZoom(to: 0, animation: nearCurve)
-    }
-
-    private func photoClosed() {
-        let restore = restoreNearAfterPhoto
-        restoreNearAfterPhoto = false
-        guard restore, settled else { return }
-        near = true
-        zoomingOut = false
-        animateZoom(to: 1, animation: nearCurve)
     }
 
     private func animateZoom(to value: CGFloat, animation: Animation) {
@@ -518,6 +552,7 @@ struct FilmLabExportPurposePreview: View {
         withAnimation(animation, completionCriteria: .removed) { zoom = value } completion: {
             guard zoomRevision == ticket, mounted, wanted else { return }
             zoomSettled = true
+            trace("zoom-settled")
         }
     }
 
@@ -673,9 +708,7 @@ struct FilmLabExportPurposePreview: View {
                                       && choice.screenID == displayed.screenID,
                                   returningToCanvas: !wanted, onEmptyTap: toggleNear,
                                   onPhotoOpened: {
-                                      if content.screenID == displayed.screenID { photoOpened() }
-                                  }, onPhotoClosed: {
-                                      if content.screenID == displayed.screenID, wanted { photoClosed() }
+                                      if settled, content.screenID == displayed.screenID { selectPose(close: false) }
                                   }, viewerID: photoViewer(for: content.screenID),
                                   pageSelection: photoPages, screenID: content.screenID)
             .overlayPreferenceValue(FilmLabExportPreviewPhotoKey.self) { anchor in
@@ -765,6 +798,14 @@ final class FilmLabExportPreviewPageSelection {
     var visibleIDs: [String: [LibraryFrame.ID]] = [:]
 }
 
+// The choice belongs to this app session, across photographs and rebuilt preview overlays.
+@MainActor
+@Observable
+private final class FilmLabExportPreviewPosePreference {
+    static let shared = FilmLabExportPreviewPosePreference()
+    var whole = false
+}
+
 /// Only --filmlab-export-preview owns this one-shot request. A column entrance can tear down its presets after
 /// arrival and clear the shared UI Bool. Keep the request alive across view remounts until that entrance is over.
 @MainActor
@@ -773,6 +814,15 @@ private final class FilmLabExportPreviewLaunchCheck {
     static let shared = FilmLabExportPreviewLaunchCheck()
     private(set) var pending = CommandLine.arguments.contains("--filmlab-export-preview")
     private var graceTask: Task<Void, Never>?
+    enum Action: String, CaseIterable { case whole, close, platform, photo }
+    let steps: [(action: Action, seconds: Double)] = Action.allCases.compactMap { action in
+        guard let n = FilmLabCheckArgs.value("--filmlab-export-\(action.rawValue)-at").flatMap(Double.init),
+              n.isFinite, n >= 0 else { return nil }
+        return (action: action, seconds: n)
+    }.sorted { $0.seconds < $1.seconds }
+    let tracing = CommandLine.arguments.contains("--filmlab-export-phase-log")
+    @ObservationIgnored var firstArrival: TimeInterval?
+    @ObservationIgnored var performed: Set<Action> = []
 
     func restoreIfNeeded() {
         guard pending, FilmLabFinish.shared.page == .export else { return }
@@ -930,7 +980,35 @@ enum FilmLabPhoneMetrics {
     static let radius: CGFloat = width * 0.135
     static let screenRadius: CGFloat = radius - bezel
     static let statusHeight: CGFloat = 59
+    static let island = CGRect(x: (screenWidth - 125) / 2, y: 11, width: 125, height: 37)
     static let titleHeight: CGFloat = 44
+}
+
+private struct FilmLabPhoneStatusBar: View {
+    var body: some View {
+        let width = FilmLabPhoneMetrics.screenWidth
+        let island = FilmLabPhoneMetrics.island
+        ZStack {
+            TimelineView(.everyMinute) { tick in
+                Text(verbatim: tick.date.formatted(.dateTime.locale(.autoupdatingCurrent)
+                    .hour(.defaultDigits(amPM: .omitted)).minute(.twoDigits)))
+                    .font(.system(size: width * 0.043, weight: .semibold))
+                    .monospacedDigit()
+            }
+            .fixedSize()
+            .position(x: island.minX / 2, y: island.midY)
+            HStack(spacing: 5) {
+                Image(systemName: "cellularbars")
+                Image(systemName: "wifi")
+                Image(systemName: "battery.100").font(.system(size: 17, weight: .medium))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .fixedSize()
+            .position(x: (island.maxX + width) / 2, y: island.midY)
+        }
+        .frame(width: width, height: FilmLabPhoneMetrics.statusHeight)
+        .accessibilityHidden(true)
+    }
 }
 
 /// The hardware outline only; content is a separate, logical-size screen, ready to host another feed later.
@@ -960,7 +1038,8 @@ struct FilmLabPhoneFrame<Content: View>: View {
             content
                 .frame(width: FilmLabPhoneMetrics.screenWidth, height: FilmLabPhoneMetrics.screenHeight, alignment: .top)
                 .overlay(alignment: .top) {
-                    Capsule().fill(.black).frame(width: 125, height: 37).padding(.top, 11)
+                    let island = FilmLabPhoneMetrics.island
+                    Capsule().fill(.black).frame(width: island.width, height: island.height).padding(.top, island.minY)
                         .allowsHitTesting(false) // decorative: the same screen hit surface owns clicks below it
                         .accessibilityHidden(true)
                 }
@@ -989,7 +1068,6 @@ struct FilmLabPurposeFeed: View {
     var returningToCanvas = false
     var onEmptyTap: () -> Void = {}
     var onPhotoOpened: () -> Void = {}
-    var onPhotoClosed: () -> Void = {}
     @Binding var viewerID: LibraryFrame.ID?
     let pageSelection: FilmLabExportPreviewPageSelection
     let screenID: String
@@ -1049,21 +1127,11 @@ struct FilmLabPurposeFeed: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("9:41").font(.system(size: 15, weight: .semibold))
-                Spacer()
-                HStack(spacing: 5) {
-                    Image(systemName: "cellularbars")
-                    Image(systemName: "wifi")
-                    Image(systemName: "battery.100").font(.system(size: 17, weight: .medium))
-                }
-                .font(.system(size: 13, weight: .medium))
+            if showsPhoto {
+                FilmLabPhoneStatusBar().foregroundStyle(ink).background(paper)
+            } else {
+                Color.clear.frame(width: width, height: FilmLabPhoneMetrics.statusHeight)
             }
-            .foregroundStyle(ink)
-            .padding(.horizontal, 27)
-            .frame(height: FilmLabPhoneMetrics.statusHeight)
-            .background(paper)
-            .accessibilityHidden(true)
             Text(name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ink)
                 .frame(maxWidth: .infinity).frame(height: FilmLabPhoneMetrics.titleHeight)
                 .background(paper)
@@ -1461,14 +1529,13 @@ struct FilmLabPurposeFeed: View {
         viewerRevision += 1
         let ticket = viewerRevision
         guard viewerID != nil else { return }
-        if !animated { viewerExpanded = false; viewerID = nil; onPhotoClosed(); return }
+        if !animated { viewerExpanded = false; viewerID = nil; return }
         withAnimation(returningToCanvas ? FilmLabExportPreviewMotion.crossfade : selectionAnimation,
                       completionCriteria: .removed) {
             viewerExpanded = false
         } completion: {
             guard viewerRevision == ticket, !viewerExpanded else { return }
             viewerID = nil
-            onPhotoClosed() // shrink first; the parent restores the near pose only after this completion
         }
     }
 

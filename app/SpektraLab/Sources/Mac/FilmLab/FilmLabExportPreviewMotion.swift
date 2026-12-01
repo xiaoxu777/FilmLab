@@ -20,7 +20,8 @@ enum FilmLabExportPreviewMotion {
     // The complete phone leaves promptly; only the photograph uses the longer return curve.
     static let phoneExitDuration: Double = 0.14 * slow
     static var phoneExit: Animation { .easeOut(duration: phoneExitDuration) }
-    static let arrivalPause: Double = 0.25 * slow
+    // Reading time at the whole-phone pose, measured after motion has settled, in wall seconds.
+    static let wholePhoneHold: Double = 6
     // Check-only launch stabilisation is wall time, independent of animation slow motion.
     static let launchGraceDuration: Double = 2
     static let coachDelay: Double = 0.4 * slow
@@ -28,8 +29,6 @@ enum FilmLabExportPreviewMotion {
     static var move: Animation { .easeOut(duration: duration) }
     // Pull back on a bounded curve before replacing the feed.
     static let zoomOutDuration: Double = 0.45 * slow
-    // Hold the complete phone still so the new platform can be read.
-    static let platformPause: Double = 0.6 * slow
     // A nearly critically damped approach; no perceptible overshoot at the post.
     static let zoomInResponse: Double = 0.95 * slow
     static var zoomOut: Animation { .easeInOut(duration: zoomOutDuration) }

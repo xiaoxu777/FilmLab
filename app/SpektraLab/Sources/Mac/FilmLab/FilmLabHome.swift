@@ -332,13 +332,16 @@ struct FilmLabHomeView: View {
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
     @State private var refused: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceDeleteMotion
+    private var deletion: FilmLabProjectDelete { .shared }
 
     private var home: FilmLabHome { .shared }
 
     var body: some View {
         let store = MacLibraryUI.store(model)
-        let projects = store.sources.filter { $0.kind != .appLibrary }
+        let listed = store.sources.filter { $0.kind != .appLibrary }
             .sorted { ($0.openedAt ?? $0.addedAt) > ($1.openedAt ?? $1.addedAt) }
+        let projects = deletion.presented(listed)
         let footerIndex = projects.isEmpty ? 2 : min(4 + projects.count, HomeEntranceMotion.lastProjectIndex + 1)
         let entranceRun = home.entrance
         ZStack {
@@ -354,49 +357,76 @@ struct FilmLabHomeView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .homeEntrance(index: 1, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                 } else {
-                    ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: MacMetric.pt(24)) {
-                            // 继续冲洗 (the last project) beside 新建项目 / 导入.
-                            HStack(alignment: .top, spacing: MacMetric.pt(16)) {
-                                if let last = projects.first {
-                                    HomeContinueCard(source: last, open: { open(last, store) })
-                                        .layoutPriority(1)
-                                        .homeEntrance(index: 1, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
+                    ScrollViewReader { scroll in
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: MacMetric.pt(24)) {
+                                // 继续冲洗 (the last project) beside 新建项目 / 导入.
+                                HStack(alignment: .top, spacing: MacMetric.pt(16)) {
+                                    if let last = projects.first {
+                                        HomeContinueCard(source: last, open: { open(last, store) })
+                                            .id(FilmLabShredder.Card.featured(last.id))
+                                            .opacity(deletion.hides(.featured(last.id)) ? 0 : 1)
+                                            .contextMenu {
+                                                Button(L("Delete Project…"), role: .destructive) {
+                                                    deletion.request(last, at: .featured(last.id), projects: listed,
+                                                                     store: model.macLibrary)
+                                                }
+                                            }
+                                            .layoutPriority(1)
+                                            .homeEntrance(index: 1, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
+                                    }
+                                    newRollCard(store)
+                                        .frame(minWidth: MacMetric.pt(300), maxWidth: MacMetric.pt(380))
+                                        .homeEntrance(index: 2, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
                                 }
-                                newRollCard(store)
-                                    .frame(minWidth: MacMetric.pt(260), maxWidth: MacMetric.pt(380))
-                                    .homeEntrance(index: 2, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            HStack(alignment: .firstTextBaseline, spacing: MacMetric.pt(8)) {
-                                Text(L("All projects")).font(MacMetric.font(15, .bold)).foregroundStyle(Theme.text)
-                                Text("\(projects.count)").font(MacMetric.font(12)).monospacedDigit().foregroundStyle(Theme.dim)
-                                Spacer(minLength: 0)
-                            }
-                            .homeEntrance(index: 3, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: MacMetric.pt(200), maximum: MacMetric.pt(300)),
-                                                         spacing: MacMetric.pt(16))],
-                                      alignment: .leading, spacing: MacMetric.pt(20)) {
-                                ForEach(Array(projects.enumerated()), id: \.element.id) { i, source in
-                                    ProjectCard(source: source, selected: source.id == store.selectedSourceID,
-                                                dropping: FilmLabDrop.shared.hover == source.id,
-                                                open: { open(source, store) },
-                                                remove: { store.remove(source: source.id) })
-                                        // Its frame, in the window's points: a drag over it is told by where it is (`FilmLabDrop`).
-                                        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { FilmLabDrop.shared.cards[source.id] = $0 }
-                                        .onDisappear { FilmLabDrop.shared.cards[source.id] = nil }
-                                        .homeEntrance(index: min(4 + i, HomeEntranceMotion.lastProjectIndex), lastIndex: footerIndex,
-                                                      played: home.entrancePlayed, long: home.entranceLong)
-                                        // A new identity inserted by an import fades without resetting the visit. Lazy mounting of
-                                        // an existing ForEach identity on scroll does not insert a new project.
-                                        .transition(.opacity.animation(.easeOut(duration: HomeEntranceMotion.insertionDuration * HomeEntranceMotion.slow)))
+                                .fixedSize(horizontal: false, vertical: true)
+                                HStack(alignment: .firstTextBaseline, spacing: MacMetric.pt(8)) {
+                                    Text(L("All projects")).font(MacMetric.font(15, .bold)).foregroundStyle(Theme.text)
+                                    Text("\(projects.count)").font(MacMetric.font(12)).monospacedDigit().foregroundStyle(Theme.dim)
+                                    Spacer(minLength: 0)
+                                }
+                                .homeEntrance(index: 3, lastIndex: footerIndex, played: home.entrancePlayed, long: home.entranceLong)
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: MacMetric.pt(200), maximum: MacMetric.pt(300)),
+                                                             spacing: MacMetric.pt(16))],
+                                          alignment: .leading, spacing: MacMetric.pt(20)) {
+                                    ForEach(Array(projects.enumerated()), id: \.element.id) { i, source in
+                                        ProjectCard(source: source, selected: source.id == store.selectedSourceID,
+                                                    dropping: FilmLabDrop.shared.hover == source.id,
+                                                    open: { open(source, store) },
+                                                    remove: {
+                                                        deletion.request(source, at: .grid(source.id), projects: listed,
+                                                                         store: model.macLibrary)
+                                                    })
+                                            .opacity(deletion.hides(.grid(source.id)) ? 0 : 1)
+                                            .id(source.id)
+                                            // Its frame, in the window's points: a drag over it is told by where it is (`FilmLabDrop`).
+                                            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { FilmLabDrop.shared.cards[source.id] = $0 }
+                                            .onDisappear { FilmLabDrop.shared.cards[source.id] = nil }
+                                            .homeEntrance(index: min(4 + i, HomeEntranceMotion.lastProjectIndex), lastIndex: footerIndex,
+                                                          played: home.entrancePlayed, long: home.entranceLong)
+                                            // A new identity inserted by an import fades without resetting the visit. Lazy mounting of
+                                            // an existing ForEach identity on scroll does not insert a new project.
+                                            .transition(.opacity.animation(.easeOut(duration: HomeEntranceMotion.insertionDuration * HomeEntranceMotion.slow)))
+                                    }
                                 }
                             }
+                            .padding(.horizontal, MacMetric.pt(40))
+                            .padding(.vertical, MacMetric.pt(22))
+                            .opacity(deletion.veiled ? 0 : 1)
                         }
-                        .padding(.horizontal, MacMetric.pt(40))
-                        .padding(.vertical, MacMetric.pt(22))
+                        .scrollIndicators(.automatic)
+                        .task(id: home.shown && !home.welcome && home.entrancePlayed ? listed.map(\.id) : []) {
+                            guard let source = deletion.checkProject(in: listed) else { return }
+                            // A check may aim at the large 继续冲洗 card instead of the project's card in the grid.
+                            let large = CommandLine.arguments.contains("--filmlab-delete-featured") && source.id == projects.first?.id
+                            let card: FilmLabShredder.Card = large ? .featured(source.id) : .grid(source.id)
+                            if large { scroll.scrollTo(card, anchor: .top) } else { scroll.scrollTo(source.id, anchor: .center) }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            deletion.request(source, at: card, projects: listed,
+                                             store: model.macLibrary, check: true)
+                        }
                     }
-                    .scrollIndicators(.automatic)
                 }
                 footer(store)
                     .padding(.horizontal, MacMetric.pt(40))
@@ -407,8 +437,9 @@ struct FilmLabHomeView: View {
             }
             // Under 新建项目's sheet the page is neither pressed nor read: a press meant for the sheet (its ×, by
             // VoiceOver or Accessibility Keyboard) never lands on a card under it.
-            .accessibilityHidden(FilmLabNewProject.shared.shown)
-            .allowsHitTesting(!FilmLabNewProject.shared.shown)
+            .accessibilityHidden(FilmLabNewProject.shared.shown || deletion.busy)
+            .disabled(deletion.busy)
+            .allowsHitTesting(!FilmLabNewProject.shared.shown && !deletion.busy)
         }
         // 新建项目's sheet, over the page (not Finder's panel first: the photos are dropped onto it).
         .overlay {
@@ -416,8 +447,32 @@ struct FilmLabHomeView: View {
                 FilmLabNewProjectSheet(store: store, router: router)
             }
         }
+        .overlayPreferenceValue(FilmLabShredder.Faces.self) { faces in
+            GeometryReader { geo in
+                ZStack {
+                    if deletion.preparing { ProgressView().controlSize(.large).allowsHitTesting(false) }
+                    if let flight = deletion.flight { FilmLabShredder.Overlay(flight: flight) }
+                    if deletion.plan != nil || deletion.problem != nil {
+                        FilmLabProjectDeleteSheet(deletion: deletion) {
+                            let face = deletion.card.flatMap { faces[$0] }
+                            let shot = face.flatMap { face -> FilmLabShredder.Shot? in
+                                let rect = geo[face.bounds]
+                                guard rect.width > 0, rect.height > 0 else { return nil }
+                                return face.render(rect.size).map { .init(image: $0, frame: rect) }
+                            }
+                            deletion.confirm(store: model.macLibrary, reduce: reduceDeleteMotion, shot: shot)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .allowsHitTesting(deletion.busy)
+        }
+        .onDisappear { deletion.cancel() }
         .onAppear {
             home.homeAppeared()
+            FilmLabCheckCorner.startIfAsked()
+            FilmLabImportProbe.shared?.start(model: model) { openFolder(store) }
             // A check's launch, for `--capture-window`: the sheet with a folder in it, or the first card lit as a drag lights it.
             if let path = FilmLabCheckArgs.value("--filmlab-newproject") {
                 FilmLabNewProject.shared.open(with: [URL(fileURLWithPath: path, isDirectory: true)])
@@ -445,7 +500,7 @@ struct FilmLabHomeView: View {
             Spacer(minLength: MacMetric.pt(16))
         }
         .background {
-            if store.selectedSource != nil, !home.welcome {
+            if store.selectedSource != nil, !home.welcome, !deletion.busy {
                 Button(action: { home.hideHome() }) { Color.clear }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.escape, modifiers: [])
@@ -459,75 +514,47 @@ struct FilmLabHomeView: View {
 
     /// 新建项目 / 导入: a dashed card beside 继续冲洗 — what goes where, and the two ways in (design A).
     private func newRollCard(_ store: any MacLibraryData) -> some View {
-        VStack(spacing: MacMetric.pt(10)) {
+        VStack(spacing: MacMetric.pt(12)) {
             Image(systemName: "sdcard").font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.accent)
-            Text(L("Start a new roll")).font(MacMetric.font(15, .semibold)).foregroundStyle(Theme.text)
-            Text(L("Drop a card or folder here. 3FR, DNG, JPEG."))
-                .font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
-                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: MacMetric.pt(8)) {
-                    FilmLabNewProjectButton()
-                    openButton(store)
-                }
-                VStack(spacing: MacMetric.pt(6)) {
-                    FilmLabNewProjectButton()
-                    openButton(store)
-                }
-            }
-            storageLine
+            Text(L("Start a new roll")).font(MacMetric.font(16, .semibold)).foregroundStyle(Theme.text)
+            Text(L("Drop a card or folder")).font(MacMetric.font(13)).foregroundStyle(Theme.secondaryText)
+            Text(verbatim: "3FR · DNG · JPEG").font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
+            rollActions(store)
         }
+        .multilineTextAlignment(.center)
         .padding(MacMetric.pt(18))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
             .strokeBorder(Theme.field, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onTapGesture { FilmLabNewProject.shared.open() }
+        .background { Color.clear.contentShape(Rectangle()).onTapGesture { FilmLabNewProject.shared.open() } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("filmlab.home.newcard")
     }
 
-    /// 修改本地图片目录: one control, Finder's panel for the photo folder imports are copied into (the owner, 2026-11-25:
-    /// "内容直接改为修改本地图片目录", for a sentence and a separate Change…). The folder is its tooltip only (the owner,
-    /// 2026-11-25: "直接把后面的路径删掉"); copy or leave them where they are is its right-click menu.
-    private var storageLine: some View {
-        let imports = FilmLabImport.shared
-        let label = HStack(spacing: MacMetric.pt(5)) {
-            Image(systemName: "folder").font(MacMetric.font(11.5, .semibold))
-            Text(L("Change Local Photo Folder")).font(MacMetric.font(12, .semibold)).fixedSize()
+    private func rollActions(_ store: any MacLibraryData) -> some View {
+        HStack(spacing: MacMetric.pt(12)) {
+            CapsuleButton(title: L("Import Photos…"), height: MacMetric.pt(36)) { openFolder(store) }
+                .accessibilityIdentifier("filmlab.home.open")
+            CapsuleButton(title: L("New Project"), primary: false, height: MacMetric.pt(36)) { FilmLabNewProject.shared.open() }
+                .accessibilityIdentifier("filmlab.home.new")
         }
-        .foregroundStyle(Theme.accent)
-        return Button { Task { await imports.chooseFolder() } } label: {
-            label.contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(imports.folder.path)
-        .contextMenu {
-            Picker(L("Where should imported photos go?"), selection: Binding(get: { imports.mode }, set: { imports.mode = $0 })) {
-                Text(L("Copy to my photo folder (recommended)")).tag(FilmLabImport.Mode.copy)
-                Text(L("Leave them where they are")).tag(FilmLabImport.Mode.inPlace)
-            }
-            .pickerStyle(.inline)
-        }
-        .accessibilityLabel(L("Change Local Photo Folder"))
-        .accessibilityValue(imports.folderShown)
-        .accessibilityIdentifier("filmlab.home.storage")
     }
 
-    private func openButton(_ store: any MacLibraryData, large: Bool = false) -> some View {
-        Button { openFolder(store) } label: {
-            HStack(spacing: MacMetric.pt(8)) {
-                Image(systemName: "square.and.arrow.down").font(MacMetric.font(large ? 14 : 12, .bold))
-                Text(L("Import Photos…")).font(MacMetric.font(large ? 14 : 12.5, .semibold)).fixedSize()
-            }
-            .foregroundStyle(Theme.onSelection)
-            .padding(.horizontal, MacMetric.pt(large ? 20 : 14))
-            .frame(height: MacMetric.pt(large ? 38 : 30))
-            .background(RoundedRectangle(cornerRadius: MacMetric.pt(8), style: .continuous).fill(Theme.accent))
-            .contentShape(Rectangle())
+    private var storageLine: some View {
+        let imports = FilmLabImport.shared
+        return HStack(spacing: MacMetric.pt(5)) {
+            Text(L("Photos stored in \(imports.folderShown)"))
+                .lineLimit(1).truncationMode(.middle)
+                .help(imports.folder.path)
+            Text(verbatim: "·").accessibilityHidden(true)
+            Button(L("Change…")) { Task { await imports.chooseFolder() } }
+                .buttonStyle(.plain).fixedSize()
+                .foregroundStyle(Theme.secondaryText)
+                .accessibilityLabel(L("Change Local Photo Folder"))
+                .accessibilityValue(imports.folderShown)
+                .accessibilityIdentifier("filmlab.home.storage")
         }
-        .buttonStyle(PressScale())
-        .accessibilityIdentifier("filmlab.home.open")
+        .font(MacMetric.font(12)).foregroundStyle(Theme.dim)
     }
 
     private func emptyState(_ store: any MacLibraryData) -> some View {
@@ -537,13 +564,9 @@ struct FilmLabHomeView: View {
                 .mask(LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing))
             // The title straight over its buttons (the owner, 2026-11-25, of the line that was under it: "这行字直接删掉").
             Text(L("Your first roll")).font(MacMetric.font(20, .bold)).foregroundStyle(Theme.text)
-            HStack(spacing: MacMetric.pt(12)) {
-                FilmLabNewProjectButton()
-                openButton(store, large: true)
-            }
+            rollActions(store).frame(width: MacMetric.pt(300))
             .padding(.top, MacMetric.pt(2))
             Text(L("Or drag them onto this page.")).font(MacMetric.font(12)).foregroundStyle(Theme.dim)
-            storageLine
             if let refused {
                 Text(L(shown: refused)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
             }
@@ -565,14 +588,17 @@ struct FilmLabHomeView: View {
                     .lineLimit(2)
             }
         }
-        return HStack(spacing: MacMetric.pt(14)) {
-            ProModeSwitch(large: true)
-            tour
-            Spacer(minLength: MacMetric.pt(12))
-            refusal
-            FilmLabHomeLineView().layoutPriority(1)
+        return VStack(alignment: .leading, spacing: MacMetric.pt(4)) {
+            storageLine
+            HStack(spacing: MacMetric.pt(14)) {
+                ProModeSwitch(large: true)
+                tour
+                Spacer(minLength: MacMetric.pt(12))
+                refusal
+                FilmLabHomeLineView().layoutPriority(1)
+            }
         }
-        .padding(.top, MacMetric.pt(12))
+        .padding(.top, MacMetric.pt(6))
         .overlay(alignment: .top) { Rectangle().fill(Theme.rule.opacity(0.6)).frame(height: 0.5) }
     }
 
@@ -601,7 +627,11 @@ private struct ProjectCard: View {
     @State private var hovering = false
 
     var body: some View {
-        Button(action: open) {
+        ZStack {
+            Button(action: open) { Color.clear.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(source.name + ", " + subtitle)
+                .accessibilityIdentifier("filmlab.home.project")
             VStack(alignment: .leading, spacing: MacMetric.pt(8)) {
                 cover
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -622,37 +652,37 @@ private struct ProjectCard: View {
                     }
                     .shadow(color: .black.opacity(hovering || dropping ? 0.4 : 0.2), radius: hovering || dropping ? 14 : 6, y: hovering ? 6 : 2)
                     .scaleEffect(hovering || dropping ? 1.015 : 1)
+                    .allowsHitTesting(false).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: MacMetric.pt(2)) {
                     HStack(spacing: MacMetric.pt(6)) {
                         Text(source.name).font(MacMetric.font(13.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                        if source.status == .offline {
-                            Image(systemName: "externaldrive.badge.xmark").font(MacMetric.font(11)).foregroundStyle(Theme.dim)
-                        }
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                        FilmLabSourceTag(source: source).fixedSize()
                         Spacer(minLength: MacMetric.pt(6))
                         Text(whenText).font(MacMetric.font(11)).foregroundStyle(Theme.dim).lineLimit(1)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                     Text(countText).font(MacMetric.font(11.5)).foregroundStyle(Theme.secondaryText).lineLimit(1)
+                        .allowsHitTesting(false).accessibilityHidden(true)
                 }
                 .padding(.horizontal, MacMetric.pt(2))
             }
             .animation(.spring(duration: 0.3, bounce: 0.3), value: hovering)
             .animation(.spring(duration: 0.25, bounce: 0.3), value: dropping)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale())
+        .accessibilityElement(children: .contain)
+        .filmLabShredderCard(.grid(source.id))
         .onHover { hovering = $0 }
         .contextMenu {
             Button(L("Open")) { open() }
             if let url = source.url { Button(L("Show in Finder")) { UIApplication.shared.open(url) } }
             Divider()
-            Button(L("Remove from Home"), role: .destructive) { remove() }
+            Button(L("Delete Project…"), role: .destructive) { remove() }
         }
         // Looked at again when photos were added to it (its count or its last look changes).
-        .task(id: "\(source.path ?? "")|\(source.imageCount ?? -1)|\(source.syncedAt?.timeIntervalSince1970 ?? 0)") {
+        .task(id: "\(source.path ?? "")|\(source.imageCount ?? -1)|\(source.syncedAt?.timeIntervalSince1970 ?? 0)|\(FilmLabSourceStatus.shared.isOffline(source))") {
             info = await ProjectCovers.shared.info(for: source)
         }
-        .accessibilityLabel(source.name + ", " + subtitle)
-        .accessibilityIdentifier("filmlab.home.project")
     }
 
     private var cover: some View {
@@ -661,6 +691,7 @@ private struct ProjectCard: View {
             .overlay {
                 if let image = info?.cover {
                     Image(uiImage: image).resizable().scaledToFill()
+                        .opacity(FilmLabSourceStatus.shared.isOffline(source) ? 0.6 : 1)
                         .transition(.opacity.animation(.easeOut(duration: 0.35)))
                 } else if info != nil {
                     Image(systemName: icon).font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.dim)
@@ -734,6 +765,7 @@ private struct HomeContinueCard: View {
                     .overlay {
                         if let image = info?.cover {
                             Image(uiImage: image).resizable().scaledToFill()
+                                .opacity(FilmLabSourceStatus.shared.isOffline(source) ? 0.6 : 1)
                         } else {
                             Image(systemName: "photo.stack").font(.system(size: MacMetric.pt(26), weight: .light)).foregroundStyle(Theme.dim)
                         }
@@ -745,7 +777,10 @@ private struct HomeContinueCard: View {
             .buttonStyle(PressScale())
             VStack(alignment: .leading, spacing: MacMetric.pt(6)) {
                 Text(L("Continue developing")).font(MacMetric.font(11.5, .semibold)).tracking(0.6).foregroundStyle(Theme.accent)
-                Text(source.name).font(MacMetric.font(24, .bold)).foregroundStyle(Theme.text).lineLimit(2)
+                HStack(spacing: MacMetric.pt(6)) {
+                    Text(source.name).font(MacMetric.font(24, .bold)).foregroundStyle(Theme.text).lineLimit(2)
+                    FilmLabSourceTag(source: source).fixedSize()
+                }
                 Text(line).font(MacMetric.font(12.5)).foregroundStyle(Theme.secondaryText).lineLimit(2)
                 Spacer(minLength: MacMetric.pt(10))
                 HStack(spacing: MacMetric.pt(8)) {
@@ -776,7 +811,8 @@ private struct HomeContinueCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.panel))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.rule, lineWidth: 1))
-        .task(id: "\(source.path ?? "")|\(source.imageCount ?? -1)|\(source.syncedAt?.timeIntervalSince1970 ?? 0)") {
+        .filmLabShredderCard(.featured(source.id))
+        .task(id: "\(source.path ?? "")|\(source.imageCount ?? -1)|\(source.syncedAt?.timeIntervalSince1970 ?? 0)|\(FilmLabSourceStatus.shared.isOffline(source))") {
             info = await ProjectCovers.shared.info(for: source)
         }
         .accessibilityElement(children: .contain)
@@ -806,16 +842,24 @@ final class ProjectCovers {
         guard let path = source.path else { return Info() }
         if let i = known[path] { return i }
         let found = await Task.detached(priority: .utility) { Self.look(path) }.value
-        let info = Info(cover: found.cover.map { UIImage(cgImage: $0) }, count: found.count)
-        known[path] = info
+        // A folder that cannot be reached shows the cover kept from the last time it could (source7's thumbnails).
+        var cover = found.cover.map { UIImage(cgImage: $0) }
+        if let cover, let first = found.first {
+            await FilmLabSourceThumbs.shared.rememberCover(cover, original: first, source: source.id)
+        } else if cover == nil {
+            cover = await FilmLabSourceThumbs.shared.cover(source.id)?.image
+        }
+        let info = Info(cover: cover, count: found.count)
+        // Nothing found is not kept, so the next look reads the folder again (a drive that came back).
+        if found.first != nil { known[path] = info }
         return info
     }
 
-    private nonisolated static func look(_ path: String) -> (cover: CGImage?, count: Int?) {
+    private nonisolated static func look(_ path: String) -> (cover: CGImage?, count: Int?, first: URL?) {
         let root = URL(fileURLWithPath: path)
         let fm = FileManager.default
         guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
-                                       options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return (nil, nil) }
+                                       options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return (nil, nil, nil) }
         var first: URL?
         var count = 0
         for case let url as URL in walk {
@@ -824,13 +868,13 @@ final class ProjectCovers {
             if first == nil || url.path.localizedStandardCompare(first!.path) == .orderedAscending { first = url }
             if count > 20_000 { break }
         }
-        guard let first, let src = CGImageSourceCreateWithURL(first as CFURL, nil) else { return (nil, count == 0 ? nil : count) }
+        guard let first, let src = CGImageSourceCreateWithURL(first as CFURL, nil) else { return (nil, count == 0 ? nil : count, first) }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 720,
         ]
-        return (CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary), count)
+        return (CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary), count, first)
     }
 }
 

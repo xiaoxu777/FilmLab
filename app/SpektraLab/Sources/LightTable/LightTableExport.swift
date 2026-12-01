@@ -38,6 +38,8 @@ import UniformTypeIdentifiers
 
 /// A stop asked for from the sheet, read by the drawing on its own thread.
 final class LightTableExportCancel: @unchecked Sendable {
+    /// The sheet creates this token at the button press, before scheduling either render.
+    let credit = FilmLabExportCredit.saved()
     private let lock = NSLock()
     private var stopped = false
     func cancel() { lock.lock(); stopped = true; lock.unlock() }
@@ -150,8 +152,8 @@ final class LightTableExporter: @unchecked Sendable {
         let dpi = sheet.k * 25.4
         var props: [CFString: Any] = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi]
         if format == .jpg { props[kCGImageDestinationLossyCompressionQuality] = 0.92 }
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
-        let ok = CGImageDestinationFinalize(dest)
+        let added = (try? FilmLabExportCredit.add(image, to: dest, properties: props, credit: cancel.credit)) != nil
+        let ok = added && CGImageDestinationFinalize(dest)
         writer.finish()
         writer.footprintPeak = max(writer.footprintPeak, MemoryProbe.footprint())
         if cancel.isCancelled || writer.failed || !ok {
@@ -387,7 +389,11 @@ enum LightTableExport {
             guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
                 throw LightTableExportFailure.write
             }
-            CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+            let credit = cancel.credit
+            var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
+            // This upright poster has no camera tags. ImageIO needs an IFD to retain its TIFF Artist.
+            if credit?.name != nil { props[kCGImagePropertyOrientation] = 1 }
+            try FilmLabExportCredit.add(image, to: dest, properties: props, credit: credit)
             guard CGImageDestinationFinalize(dest) else { throw LightTableExportFailure.write }
             progress(1)
             return (url, nil)

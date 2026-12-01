@@ -175,6 +175,7 @@ struct DevelopWorkspace: View {
     }
 
     var status: DevelopStatus {
+        if let line = filmLabSourceDevelopStatus(frame.picture.fileURL) { return DevelopStatus(text: line, busy: false, progress: nil) }
         if let status = opening.status { return status }
         if !session.status.busy, case .offline = frame.original {
             return DevelopStatus(text: L("Original not connected") + Fmt.dot + L("editing its preview"), busy: false, progress: nil)

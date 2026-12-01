@@ -10,7 +10,7 @@
 //     independent count of the folder (by extension), and leaves out sidecars, movies and the rest: the
 //     Z7ii test folder, the external disk's folder, and a folder made here with a `CaptureOne/` cache, a
 //     hidden file, a "JPEG" ImageIO cannot read, a sidecar, a movie and a `.DAT`.
-//  2. **A reference import** of the external disk's folder into a new scratch `.spkcatalog`, in chunks:
+//  2. **A reference import** of the external disk's folder into a new scratch `.spkcatalog`, with per-file cancellation:
 //     every picture added, one Recent Imports album holding them all, the library showing that album,
 //     and the folder's census (name, size, mtime of every entry) the same after.
 //  3. **The same folder again**: every picture a duplicate, nothing to import; forced (duplicates not
@@ -177,7 +177,7 @@ enum MacImportCheck {
         // These scan/copy/reference cases choose their placement explicitly, independent of the owner's Settings.
         let s = MacImportSession(store: store, importMode: .inPlace)
         s.includeSubfolders = subfolders
-        s.pick(picked)
+        _ = await s.receivePicks(picked)
         await s.scanFinished()
         await s.existingRead()
         return s
@@ -252,7 +252,7 @@ enum MacImportCheck {
         }
 
         do {
-            // 2. A reference import of the external disk's folder, into a new catalog, in chunks.
+            // 2. A reference import of the external disk's folder, into a new catalog, a file at a time.
             if haveDisk {
                 let before = await snapshot(disk, hashes: false)
                 let s = await scanned(store, [disk])
@@ -273,7 +273,7 @@ enum MacImportCheck {
                     "catalog": store.selectedSource?.path ?? "-", "census_entries": before.count,
                 ])
                 r.check(res.added == s.files.count, "every picture found is added (\(res.added) of \(s.files.count))")
-                r.check(res.chunks == (s.files.count + MacImportSession.chunkSize - 1) / MacImportSession.chunkSize, "added in chunks of \(MacImportSession.chunkSize)")
+                r.check(res.chunks == res.added, "one cancellable reference transaction per file")
                 r.check(recent.count == 1 && album?.imageCount == res.added, "one Recent Imports album holds them all")
                 r.check(store.selectedSourceID == res.destination && store.selectedCollectionID == res.album, "the library shows the new catalog's import")
                 r.check(store.total == res.added, "the album lists every picture (\(store.total))")

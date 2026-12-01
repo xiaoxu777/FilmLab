@@ -20,8 +20,11 @@ import SwiftUI
 struct ShellFilmStrip: View {
     /// A double click (图库: onto the develop page). Nil where a click already opens (冲洗: the chosen row is the page's).
     var open: ((MacImage) -> Void)? = nil
+    var reportsFrame = true
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
+    /// Edged or clean thumbnails follow the mode once its columns have settled, so the cells do not redraw mid-switch.
+    @State private var heldDecorations: Bool?
 
     static var shown: Bool { MacLibraryBrowser.shared.viewerShown && !MacLibraryBrowser.shared.fullGrid }
 
@@ -31,11 +34,19 @@ struct ShellFilmStrip: View {
         // The same mode the window's bar wears. Keep this in the strip's inputs: its equatable boundary must not
         // swallow a mode change just because the library's rows have not changed.
         let mode = MacShellPath.develop(router.path) == nil ? WorkspaceMode.library : MacShellBar.shared.develop?.surface
+        let decorated = mode == .personalize || mode == .export
         let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: model.library)
         FilmStripBar(store: store, rows: visible.rows, rowsRevision: visible.revision,
-                     showsDecorations: mode == .personalize || mode == .export, open: { open?($0) })
+                     showsDecorations: heldDecorations ?? decorated, open: { open?($0) })
             .equatable()
-            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+            .task(id: decorated) {
+                guard let heldDecorations else { self.heldDecorations = decorated; return }
+                guard heldDecorations != decorated else { return }
+                await withCheckedContinuation { continuation in AfterFrame.run { continuation.resume() } }
+                do { try await Task.sleep(for: .seconds(FilmLabModeMotion.remainingColumnMotion)) } catch { return }
+                if !Task.isCancelled { self.heldDecorations = decorated }
+            }
+            .onGeometryChange(for: CGRect?.self, of: { reportsFrame ? $0.frame(in: .global) : nil }) {
                 FilmLabPhotosArea.shared.setStrip($0, develop: open == nil)
             }
             .onDisappear { FilmLabPhotosArea.shared.setStrip(nil, develop: open == nil) }
@@ -123,7 +134,7 @@ struct FilmStripBar: View, Equatable {
                 }
             }
             .minimumScaleFactor(0.8)
-            FlowLayout(spacing: MacMetric.pt(4)) {
+            FilmStripChipRows(width: MacMetric.pt(156) - 2 * MacMetric.pt(14), spacing: MacMetric.pt(4)) {
                 stripChip(L("All"), on: state.current == .all) { state.current = .all }
                 stripChip("★4+", on: state.current == .picks) { state.current = state.current == .picks ? .all : .picks }
                 stripChip(L("Kept"), on: state.current == .flagged) { state.current = state.current == .flagged ? .all : .flagged }
@@ -246,6 +257,35 @@ struct FilmStripBar: View, Equatable {
             .disabled(refused != nil)
             if let refused { Text(refused) }
         }
+    }
+}
+
+/// Wrap at a fixed width in header-local coordinates. Adding a moving, fractional window origin
+/// before the line-break comparison made an exactly fitting chip alternate between two rows.
+private struct FilmStripChipRows: Layout {
+    let width: CGFloat
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: width, height: rows(subviews, origin: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        _ = rows(subviews, origin: bounds.origin)
+    }
+
+    private func rows(_ subviews: Subviews, origin: CGPoint?) -> CGFloat {
+        var x: CGFloat = 0, y: CGFloat = 0, height: CGFloat = 0
+        for chip in subviews {
+            let size = chip.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += height + spacing; height = 0 }
+            if let origin {
+                chip.place(at: CGPoint(x: origin.x + x, y: origin.y + y), anchor: .topLeading, proposal: .init(size))
+            }
+            x += size.width + spacing
+            height = max(height, size.height)
+        }
+        return y + height
     }
 }
 

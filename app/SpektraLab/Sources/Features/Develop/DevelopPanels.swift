@@ -466,26 +466,17 @@ struct FilmSizeSection: View {
         let held = edge.effective
         // The first of the column's sections: the tool row's rule is over it already.
         VStack(spacing: 0) {
-            if !controlsOnly {
-                ColumnSectionHeader(title: L("Size"), folded: prefs.filmSizeCollapsed, id: "film-size",
-                                    toggleFold: { prefs.filmSizeCollapsed.toggle() }) {
+            if controlsOnly {
+                sizeControls
+            } else {
+                FilmLabSectionHeader(title: L("Size"), folded: prefs.filmSizeCollapsed, id: "film-size",
+                                     toggleFold: { prefs.filmSizeCollapsed.toggle() }) {
                     Text(readout(held: held)).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.dim)
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .accessibilityIdentifier("v5.develop.film-size.readout")
                 }
-            }
-            if controlsOnly || !prefs.filmSizeCollapsed {
-                VStack(spacing: 4) {
-                    StripScroller(ids: cards.map(\.id), selected: isCustom ? nil : params.filmFrame,
-                                  cardHeight: StripCard<EmptyView>.size(compact: true).height) { id in
-                        if let f = cards.first(where: { $0.id == id }) { card(f, held: held) }
-                    }
-                    customRows
-                }
-                // With a film edge on, the film's size is the film edge's own format — the engine takes the
-                // gate's millimetres, not these (`pipeline.cpp`, `overscan_gate_long_mm`).
-                .rowEnabled(!held)
-                if !controlsOnly {
+                FilmLabFold(open: !prefs.filmSizeCollapsed) {
+                    sizeControls
                     Text(PanelNotes.filmSize(edge: held ? edge.format.label : nil).joined(separator: " "))
                         .font(Theme.Font.ui(PanelNotes.size)).foregroundStyle(Theme.dim)
                         .lineLimit(2).minimumScaleFactor(0.85)
@@ -502,6 +493,18 @@ struct FilmSizeSection: View {
     }
 
     // MARK: the strip
+
+    private var sizeControls: some View {
+        VStack(spacing: 4) {
+            StripScroller(ids: cards.map(\.id), selected: isCustom ? nil : params.filmFrame,
+                          cardHeight: StripCard<EmptyView>.size(compact: true).height) { id in
+                if let f = cards.first(where: { $0.id == id }) { card(f, held: edge.effective) }
+            }
+            customRows
+        }
+        // The edge supplies the gate's millimetres while it is on.
+        .rowEnabled(!edge.effective)
+    }
 
     private func card(_ f: FilmFrame, held: Bool) -> some View {
         let selected = !isCustom && params.filmFrame == f.id

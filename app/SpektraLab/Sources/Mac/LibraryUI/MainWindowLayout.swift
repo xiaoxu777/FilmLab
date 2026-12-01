@@ -37,7 +37,8 @@ struct MacDevelopBar {
     var surface: WorkspaceMode
     /// An inline crop is open: the mode row and the actions stand down (its Cancel and Done are the way on).
     var inCrop: Bool
-    var columnShown: Bool
+    var readColumnShown: () -> Bool
+    var columnShown: Bool { readColumnShown() }
     var toggleColumn: () -> Void
     var crop: () -> Void
     var cropEnabled: Bool
@@ -89,16 +90,16 @@ enum MacShellPath {
 enum MacLibraryGo {
     /// Opens `image` on the develop page (the store makes its frame the first time). Among several chosen
     /// it carries them all, in the grid's order; alone, itself.
-    static func open(_ image: MacImage, model: AppServices) {
+    static func open(_ image: MacImage, mode: WorkspaceMode = .develop, carrySelection: Bool = true, model: AppServices) {
         let store = MacLibraryUI.store(model)
         let browser = MacLibraryBrowser.shared
         browser.lastOpened = image.id
         let chosen = browser.selection
-        let ids = chosen.count > 1 && chosen.contains(image.id) ? store.images.filter { chosen.contains($0.id) }.map(\.id) : [image.id]
-        FilmLabMotionFlight.open(image, model: model) {
-            Task {
-                do { try await store.openInDevelop(ids, focus: image.id) } catch { MacLibraryActions.shared.refusal = error.localizedDescription }
-            }
+        let ids = carrySelection && chosen.count > 1 && chosen.contains(image.id)
+            ? store.images.filter { chosen.contains($0.id) }.map(\.id) : [image.id]
+        if filmLabOpenOffline(image, ids: ids, mode: mode, model: model) { return }
+        FilmLabMotionFlight.open(image, mode: mode, model: model) {
+            do { try await store.openInDevelop(ids, focus: image.id) } catch { MacLibraryActions.shared.refusal = error.localizedDescription }
         }
     }
 
@@ -106,15 +107,13 @@ enum MacLibraryGo {
     /// picture `modePicture` resolves (the owner, 2026-10-27: a selection is not required), which also
     /// becomes the selection the browser shows.
     static func choose(_ mode: WorkspaceMode, rows: [MacImage], model: AppServices) {
-        guard mode != .library, let image = modePicture(rows) else { return }
-        FilmLabModeMotion.wanted = mode
+        let displayed = MacLibraryBrowser.shared.fullGrid ? rows
+            : FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: model.library).rows
+        guard mode != .library, let image = modePicture(displayed) else { return }
         let browser = MacLibraryBrowser.shared
+        open(image, mode: mode, carrySelection: false, model: model)
         browser.selection = [image.id]
         browser.focus = image.id
-        MacDevelopWanted.surface = mode == .edit ? .edit : .develop
-        MacDevelopWanted.step = mode == .export || mode == .personalize ? .format : mode == .develop ? .filmAndPaper : nil
-        if mode == .export || mode == .personalize { FilmLabFinish.shared.page = mode == .export ? .export : .personalize }
-        open(image, model: model)
     }
 
     /// The browser's focus, else the picture this library last opened, else the first row in the current
@@ -142,10 +141,15 @@ enum MacLibraryGo {
     /// with it on; pressed again, the viewer has the window back.
     static func fullGrid(model: AppServices) {
         let browser = MacLibraryBrowser.shared
-        browser.fullGrid.toggle()
-        guard browser.fullGrid else { return }
-        browser.viewerShown = true
-        model.router.toLibrary()
+        if browser.fullGrid { browser.fullGrid = false; return }
+        let enterGrid = {
+            browser.viewerShown = true
+            browser.fullGrid = true
+            model.router.toLibrary()
+        }
+        if MacShellPath.develop(model.router.path) != nil {
+            FilmLabMotionFlight.toLibrary(model: model, navigate: enterGrid)
+        } else { enterGrid() }
     }
 
     /// The Light Table with `images` laid on it; with none, as it is.
@@ -191,8 +195,8 @@ struct MainWindowLayout: View {
             // step — the hidden library page, its sidebar and viewer, and the grid with all its rows (2026-11-22,
             // measured: a resize stalled the main thread for seconds).
             GeometryReader { geo in
-                if browser.fullGrid {
-                    // The grid that takes the window (G): the floating panel, whole.
+                if browser.fullGrid && develop != nil {
+                    // In the library the full grid shares its page's final-width reservation and fold overlays.
                     HStack(spacing: 0) {
                         ShellContent(develop: develop, covered: FilmLabHome.shared.shown || FilmLabHome.shared.welcome)
                             .equatable()
@@ -225,7 +229,7 @@ struct MainWindowLayout: View {
         .overlay(alignment: .top) {
             OwnReads { FilmLabDropNote() }.interfaceScaled(.macPoints).allowsHitTesting(false)
         }
-        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabCheckArgs.showMisc(); FilmLabModeProbe.startIfAsked(model: model); FilmLabModeProbe.startProIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model) }
+        .onAppear { FilmLabDrop.shared.model = model; FilmLabCheckArgs.showPage(model: model); FilmLabCheckArgs.showMisc(); FilmLabModeProbe.startIfAsked(model: model); FilmLabModeProbe.startProIfAsked(model: model); FilmLabMotionPhotoProbe.startIfAsked(model: model); FilmLabSwitchStress.startIfAsked(model) }
         // What a paste just did, over the picture while 冲洗/二级调色/导出 is in front (the library says it in its sidebar).
         .overlay(alignment: .bottom) {
             if develop != nil {
@@ -312,7 +316,13 @@ struct MainWindowLayout: View {
             // not in the window's body: every step on the develop page writes its frame's edit (2.4.0 A2).
             .onChange(of: library.columnRevision) { _, _ in model.macLibrary.refreshDevelopInfoSoon() }
             // 冲洗/编辑: the open frame's row is the chosen one — unless others are chosen beside it (the batch).
-            .onChange(of: bar.develop?.frameID, initial: true) { _, _ in markOpen(rows) }
+            .onChange(of: bar.develop?.frameID, initial: true) { _, id in
+                markOpen(rows)
+                // A second press may arrive between the new route and the first published toolbar.
+                if let id, MacShellPath.develop(router.path) == .develop(id),
+                   let dev = bar.develop, let wanted = FilmLabModeRequest.shared.mode,
+                   wanted != .library, wanted != dev.surface, !dev.inCrop { dev.chooseSurface(wanted) }
+            }
             .onChange(of: rows.count) { _, _ in markOpen(rows) }
             // 冲洗/编辑: a click that leaves one row chosen opens it, as Capture One's browser does (the owner,
             // 2026-10-26: the canvas must follow "when you click a new image"). A ⌘/⇧ batch leaves the open
@@ -394,16 +404,7 @@ struct MainWindowLayout: View {
                 // The pill moves on the key, as on a click. 图库 prepares its flight before any browser mutation;
                 // editing modes follow a display opportunity (`FilmLabModeRequest`).
                 FilmLabModeRequest.shared.ask(mode, reduce: FilmLabModeMotion.calm) {
-                    if mode == .library {
-                        FilmLabMotionFlight.toLibrary(model: model)
-                    } else {
-                        browser.fullGrid = false
-                        if let dev {
-                            if !dev.inCrop { dev.chooseSurface(mode) }
-                        } else {
-                            MacLibraryGo.choose(mode, rows: rows, model: model)
-                        }
-                    }
+                    Self.chooseMode(mode, rows: rows, dev: dev, inDevelop: MacShellPath.develop(router.path) != nil, model: model)
                 }
             }
         }
@@ -507,12 +508,12 @@ struct MainWindowLayout: View {
         FilmLabMotionPhotoProbe.value("develop", "owner=\(dev.map { String(describing: $0.owner) } ?? "nil") photo=\(dev?.frameID.uuidString ?? "nil") mode=\(dev?.surface.rawValue ?? "nil") crop=\(dev?.inCrop ?? false) cropEnabled=\(dev?.cropEnabled ?? false) undo=\(dev?.canUndo ?? false) redo=\(dev?.canRedo ?? false) compareEnabled=\(dev?.compareEnabled ?? false) title=\(store.selectedSource?.name ?? "")")
         // 导出, at the bar's end (design A): to the 导出 mode, from 图库 or the develop page; none in 导出 itself.
         let exportGo: (() -> Void)? = {
-            if let dev {
-                guard dev.surface != .export, !dev.inCrop else { return nil }
-                return { browser.fullGrid = false; dev.chooseSurface(.export) }
+            guard dev?.surface != .export, dev?.inCrop != true, dev != nil || !rows.isEmpty else { return nil }
+            return {
+                FilmLabModeRequest.shared.ask(.export, reduce: reduceMotion) {
+                    Self.chooseMode(.export, rows: rows, dev: dev, inDevelop: inDevelop, model: model)
+                }
             }
-            guard !rows.isEmpty else { return nil }
-            return { browser.fullGrid = false; MacLibraryGo.choose(.export, rows: rows, model: model) }
         }()
         // What 复制 copies from: the open frame, or in 图库 the first chosen picture that is a frame already.
         let copySource = dev?.frameID ?? browser.primary(rows)?.develop.map(\.frameID).flatMap { library.containsFrame($0) ? $0 : nil }
@@ -674,11 +675,13 @@ struct MainWindowLayout: View {
     @ViewBuilder private func sharedControls(_ store: any MacLibraryData, _ rows: [MacImage], _ dev: MacDevelopBar?,
                                             compact: Bool, meter: WindowBarMeter) -> some View {
             HStack(spacing: MacMetric.pt(8)) {
-                MacSharedControls(store: store, browser: browser, columnShown: dev?.columnShown ?? browser.sidebarShown,
-                                  toggleColumn: { if let dev { dev.toggleColumn() } else { browser.sidebarShown.toggle() } },
-                                  lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
-                                  fullGrid: { MacLibraryGo.fullGrid(model: model) },
-                                  crop: nil, cropping: dev?.inCrop ?? false, cropEnabled: dev?.cropEnabled ?? false, sort: false)
+                OwnReads {
+                    MacSharedControls(store: store, browser: browser, columnShown: dev?.columnShown ?? browser.sidebarShown,
+                                      toggleColumn: { if let dev { dev.toggleColumn() } else { browser.sidebarShown.toggle() } },
+                                      lightTable: { MacLibraryGo.putOnLightTable($0, model: model) },
+                                      fullGrid: { MacLibraryGo.fullGrid(model: model) },
+                                      crop: nil, cropping: dev?.inCrop ?? false, cropEnabled: dev?.cropEnabled ?? false, sort: false)
+                }
                     .fixedSize()
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { meter.report(.sidebar, $0) }
                     .filmLabBarProbe("sidebar")
@@ -718,18 +721,21 @@ struct MainWindowLayout: View {
         let open: (WorkspaceMode) -> Bool = { mode in inDevelop || mode == .library || !rows.isEmpty }
         MacModeSwitch(current: current, enabled: open,
                       unavailable: { mode in open(mode) ? nil : L("There is no picture to open") },
-                      choose: { mode in
-                          if !inDevelop {
-                              browser.fullGrid = false
-                              MacLibraryGo.choose(mode, rows: rows, model: model)
-                          } else if mode == .library {
-                              FilmLabMotionFlight.toLibrary(model: model)
-                          } else {
-                              browser.fullGrid = false      // a surface wants the picture: the viewer comes back
-                              dev?.chooseSurface(mode)
-                          }
-                      })
+                      choose: { Self.chooseMode($0, rows: rows, dev: dev, inDevelop: inDevelop, model: model) })
             .rowEnabled(!(inDevelop && (dev?.inCrop ?? false)))
+    }
+
+    // The bar and its check drivers commit through the same closure after FilmLabModeRequest's display fence.
+    static func chooseMode(_ mode: WorkspaceMode, rows: [MacImage], dev: MacDevelopBar?, inDevelop: Bool, model: AppServices) {
+        if mode == .library {
+            FilmLabMotionFlight.toLibrary(model: model)
+        } else if MacShellPath.develop(model.router.path) == nil {
+            MacLibraryGo.choose(mode, rows: rows, model: model)
+        } else if let bar = MacShellBar.shared.develop ?? (inDevelop ? dev : nil), !bar.inCrop {
+            FilmLabMotionFlight.current?.supersede(with: mode)
+            MacLibraryBrowser.shared.fullGrid = false
+            bar.chooseSurface(mode)
+        }
     }
 
     // MARK: the browser
@@ -769,8 +775,8 @@ struct MainWindowLayout: View {
     /// A row opened (a double click, Return in the grid): in 图库 into Develop; in 冲洗/编辑 onto the page,
     /// made a frame first if the library has never opened it.
     private func openRow(_ row: MacImage, store: any MacLibraryData) {
-        browser.fullGrid = false
         if let dev = bar.develop, MacShellPath.develop(router.path) != nil {
+            browser.fullGrid = false
             MacDevelopOpening.open(row, store: store) { dev.open($0) }
         } else {
             MacLibraryGo.open(row, model: model)
@@ -897,7 +903,7 @@ private struct ShellContent: View, Equatable {
 /// closures, which never compare equal: made again at every step of a window resize, `MacLibraryGrid` re-ran its body
 /// — every row's aspect and the lazy stack's rows — while its width, the panel's, had not moved. The acts reach the
 /// shell's shared objects, the same from one making to the next.
-private struct ShellBrowserGrid: View, Equatable {
+struct ShellBrowserGrid: View, Equatable {
     let store: any MacLibraryData
     let rows: [MacImage]
     let rowsRevision: MacLibraryRowsRevision
