@@ -1008,7 +1008,9 @@ struct StockCardButton<Face: View>: View {
         // The chosen card again changes nothing (`StockPreviewRules.pick`).
         let p = session.edit.params
         switch StockPreviewRules.pick(card, film: p.filmStock, paper: StockPreviewRules.chosenPaper(p)) {
-        case .film(let film): session.change { $0.params.load(film: film) }
+        case .film(let film):
+            session.change { $0.params.load(film: film) }
+            if let stock = catalog.stock(film) { FilmLabTelemetry.send(.stockApplied, ["stock": stock.shortName]) }
         case .paper(let paper): session.change { $0.params.print(on: paper) }
         case .digitalIntermediate: session.change { $0.params.scanFilm = false; $0.params.digitalIntermediate = true }
         // The paper stays as it was: "which paper" and "is there a paper" are two questions, as for the DI.

@@ -705,6 +705,7 @@ final class MacImportSession {
                                       "failed": out.failed.count, "chunks": out.chunks, "seconds": out.seconds]
             Log.note(.library, "mac import: done", facts)
             FilmLabCheckArgs.importFinished(facts)
+            if out.added > 0 { FilmLabTelemetry.send(.photosImported, ["count": "\(out.added)"]) }
             return out
         } catch {
             problem = error.localizedDescription

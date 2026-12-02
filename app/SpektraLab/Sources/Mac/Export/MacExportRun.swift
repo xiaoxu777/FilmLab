@@ -287,6 +287,7 @@ final class MacExportRun {
             lines[i].ended = Date()
         }
         if FilmLabExportOptions.timeLog { serviceItems = exporter.retainedBatch(token)?.items ?? serviceItems }
+        if saved > 0, !stopping, !Task.isCancelled { FilmLabTelemetry.send(.exportDone, ["format": recipe.format.rawValue.lowercased()]) }
         isRunning = false
         stopping = false
         // Capture the final service state before clearing it; unlike an observation callback this

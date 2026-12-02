@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MacSettingsGeneral: View {
     private var imports: FilmLabImport { .shared }
+    @State private var telemetryEnabled = FilmLabTelemetry.enabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: MacMetric.pt(MacSettingsMetric.gap)) {
@@ -30,6 +31,14 @@ struct MacSettingsGeneral: View {
                                         selection: Binding(get: { imports.mode }, set: { imports.mode = $0 }))
                 }
                 .macSettingsItem("On import")
+            }
+            MacSettingsGroup(title: nil) {
+                MacSettingsRow(label: L("Send anonymous usage stats"),
+                               caption: L("Only counts launches and which features are used. No photos or file names."), last: true) {
+                    MacSettingsCheckbox(label: L("Send anonymous usage stats"),
+                                        on: Binding(get: { telemetryEnabled }, set: { telemetryEnabled = $0; FilmLabTelemetry.enabled = $0 }))
+                }
+                .macSettingsItem("Usage stats")
             }
         }
     }

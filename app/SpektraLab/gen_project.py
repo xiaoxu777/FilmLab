@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gen_project.py -- write SpektraLab.xcodeproj (and its shared scheme) from this file.
 
-    gen_project.py [--team TEAMID] [--bundle-id ID] [--no-engine] [--version 2.7.0] [--build N]
+    gen_project.py [--team TEAMID] [--bundle-id ID] [--no-engine] [--version 2.7.1] [--build N]
                    [--mac-idiom pad|mac] [--unhardened] [--greeting-name NAME] [--greeting-style A|B]
                    [--greeting-font PATH] [--greeting-font-name POSTSCRIPT_NAME]
 
@@ -190,8 +190,8 @@ def main() -> None:
                     help="font's PostScript name; default: --greeting-font basename without its extension")
     ap.add_argument("--no-engine", action="store_true",
                     help="do not link the engine even where tools/build_engine_mac.sh has built it")
-    ap.add_argument("--version", default="2.7.0", help="the app's version (CFBundleShortVersionString)")
-    ap.add_argument("--build", default="4", help="the build's number (CFBundleVersion): higher for every release")
+    ap.add_argument("--version", default="2.7.1", help="the app's version (CFBundleShortVersionString)")
+    ap.add_argument("--build", default="5", help="the build's number (CFBundleVersion): higher for every release")
     ap.add_argument("--update-feed", default="https://spektralab.app/updates/mac.json",
                     help="where Check for Updates reads the latest Mac release's manifest (Info.plist SPKUpdateFeedURL)")
     ap.add_argument("--mac-idiom", choices=("pad", "mac"), default="pad",

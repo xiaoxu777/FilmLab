@@ -23,6 +23,7 @@ enum MacSettingsCoverage {
         "Settings": .shown(.general), "Done": .shown(.general),
         "Language": .shown(.general), "Edition": .shown(.general),
         "Photo location": .shown(.general), "On import": .shown(.general),
+        "Usage stats": .shown(.general),
         "Appearance": .shown(.appearance), "Mode": .shown(.appearance),
         "System": .shown(.appearance), "Light": .shown(.appearance), "Dark": .shown(.appearance),
         "Background": .shown(.appearance), "Interface scale": .shown(.appearance),

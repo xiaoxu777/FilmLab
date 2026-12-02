@@ -65,6 +65,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             exit(0)
         }
         MacWindowCapture.startIfAsked()      // `--capture-window <dir>` (Sources/Mac)
+        FilmLabTelemetry.launched()
         return true
     }
 }
