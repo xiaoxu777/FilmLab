@@ -13,7 +13,8 @@ adding a source file needs no project edit:
   * `Resources/Assets.xcassets`, the Icon Composer document `Resources/SpektraLab.icon`
     (the desktop app's own logo: `actool` compiles it, and
     `ASSETCATALOG_COMPILER_APPICON_NAME` selects it by name), `Resources/StockCatalog.json`,
-    `Resources/Supporters.json` (Settings' Supporters);
+    `Resources/Supporters.json` (Settings' Supporters),
+    `Resources/ReleaseHistory.json` (FilmLab's update history);
   * `build/SampleFrames`, the demo library's pictures, copied here from
     `SampleSources/` (the owner's own photographs, already in the repository).
 
@@ -232,6 +233,7 @@ def main() -> None:
         ("Resources/StockCatalog.json", "text.json"),
         # The people Settings › General › About › Supporters thanks (Model/Supporters.swift).
         ("Resources/Supporters.json", "text.json"),
+        ("Resources/ReleaseHistory.json", "text.json"),
         # The Digital Intermediate's view: 1.x's Cineon -> ProPhoto 3D LUT, read by Engine/CineonView.swift.
         ("Resources/DIView-Cineon-to-ProPhoto.cube", "text"),
         # What the app reads of the system that Apple asks a reason for.

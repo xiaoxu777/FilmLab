@@ -501,7 +501,7 @@ final class MacLibraryActions {
         }
         let before = Dictionary(library.compactMap { id in model.library.frame(id).map { (id, $0.edit) } }, uniquingKeysWith: { a, _ in a })
         // One step of history on each frame the paste changed (`pasteOntoLibrary`).
-        let redo = Set(model.pasteOntoLibrary(clip, onto: library))
+        let redo = Set(clip.pasteOntoLibrary(library, model: model))
         // What must be developed again: what `paste` says (a film-side change), and a frame with no develop
         // of its own whose edit the paste changed at all — Edit's layer alone has nothing to lie on there
         // (`Layer2Copies` copies a develop). In the order pasted (the grid's), so the tiles fill in order.

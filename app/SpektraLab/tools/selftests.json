@@ -289,7 +289,9 @@
     "$src/FilmEdge/FilmEdgeStock.swift",
     "$src/FilmEdge/FilmGeometry.swift",
     "$src/FilmEdge/FilmLayout.swift",
+    "$src/FilmEdge/EdgeOnlyComposite.swift",
     "$src/Features/FilmEdge/FilmEdgeJourney.swift",
+    "$src/Model/SettingsClipboard.swift",
     "$here/tools/film_edge_steps_selftest.swift"
    ],
    "run": "\"$out/film_edge_steps_selftest\"",
@@ -1012,6 +1014,18 @@
     "$here/tools/filmlab_update_selftest.swift"
    ],
    "run": "\"$out/filmlab_update_selftest\""
+  },
+  {
+   "id": "filmlab_whatsnew_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/filmlab_whatsnew_selftest",
+    "$src/Mac/Update/FilmLabWhatsNewDecision.swift",
+    "$here/tools/filmlab_whatsnew_selftest.swift"
+   ],
+   "run": "\"$out/filmlab_whatsnew_selftest\""
   },
   {
    "id": "agent_selftest",

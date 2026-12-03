@@ -24,7 +24,18 @@ import SwiftUI
 /// made first if the library has never opened it (`CatalogSourcesStore.frames(for:)`).
 @MainActor
 enum MacDevelopOpening {
+    private static var pending: Task<Void, Never>?
+    private static var openingWithoutThumbnail: OpenFrameSession?
+
+    static func cancelPending() {
+        pending?.cancel(); pending = nil
+        openingWithoutThumbnail?.leave(); openingWithoutThumbnail = nil
+    }
+
     static func open(_ image: MacImage, store: any MacLibraryData, into open: @escaping (LibraryFrame.ID) -> Void) {
+        let perf = FilmLabPerfTour.begin("open browser row")
+        defer { FilmLabPerfTour.end(perf) }
+        cancelPending()
         if FilmLabSourceStatusCheck.restoringSingle == image.id { return }
         #if targetEnvironment(macCatalyst) && SPK_ENGINE
         if !FilmLabSourceStatus.shared.isOffline(image.url) { MacDevelopProxyPrefetch.current?.moving(to: image, in: store) }
@@ -32,17 +43,96 @@ enum MacDevelopOpening {
         // The picture this library last opened: a mode press with nothing chosen opens it
         // (`MacLibraryPage.modePicture`).
         MacLibraryBrowser.shared.lastOpened = image.id
-        if let id = image.develop?.frameID { open(id); return }
-        guard let macStore = store as? CatalogSourcesStore else { return }
-        Task {
-            guard let made = try? await macStore.frames(for: [image.id]), let id = made.frames[image.id] else {
+        let macStore = store as? CatalogSourcesStore
+        let from = MacShellBar.shared.develop
+        let path = macStore?.model?.router.path
+        let sourceID = store.selectedSourceID
+        let selection = MacLibraryBrowser.shared.selection
+        func stillOnPage() -> Bool {
+            let now = MacShellBar.shared.develop
+            return !Task.isCancelled && macStore?.model?.router.path == path
+                && now?.owner == from?.owner && now?.surface == from?.surface && now?.inCrop == from?.inCrop
+                && store.selectedSourceID == sourceID && MacLibraryBrowser.shared.selection == selection
+                && !FilmLabHome.shared.shown && !FilmLabHome.shared.welcome
+        }
+        func switchTo(_ id: UUID) { FilmLabPerfTour.mark("switch frame") { open(id) } }
+        func show(_ id: UUID) {
+            #if targetEnvironment(macCatalyst)
+            guard let model = macStore?.model, let frame = model.library.frame(id), from?.surface == .develop,
+                  from?.frameID != id, !model.isSnapshot else { switchTo(id); return }
+            let thumbnails = ThumbnailStore.shared
+            let kept = frame.shownDevelop
+            let primary = Layer2Copies.shared.served(frame) ?? kept?.picture ?? frame.picture
+            let edit = OpenFrameSession.shownEdit(OpenFrameSession.pageEdit(of: frame), showsFilmEdge: false)
+            var refs = [primary]
+            if let kept, !refs.contains(kept.picture) { refs.append(kept.picture) }
+            if !refs.contains(frame.picture) { refs.append(frame.picture) }
+            if model.openSession(id)?.developed != nil || refs.contains(where: { thumbnails.pinIfCached($0, for: id) })
+                || OpenFrameSession.cachedCanvas(for: frame, edit: edit, darkroom: model.darkroom) != nil {
+                switchTo(id)
+                return
+            }
+            for ref in refs {
+                if let pixels = FilmLabMotionFlight.current?.retainedImage(for: ref, row: image.id, frame: id) {
+                    thumbnails.pin(pixels, picture: ref, for: id)
+                    switchTo(id)
+                    return
+                }
+            }
+            // A remounted canvas starts with empty view state. Leave the old page on screen while a
+            // cold kept preview (or the camera thumbnail) decodes on ThumbnailStore's workers.
+            pending = Task {
+                for ref in refs {
+                    guard stillOnPage() else { return }
+                    if ref == frame.picture, macStore?.sourceStatus.isOffline(image.url) == true { continue }
+                    let decoded = await thumbnails.image(ref, maxPixel: 768)
+                    guard stillOnPage() else { return }
+                    guard let current = model.library.frame(id) else { return }
+                    let currentRef = Layer2Copies.shared.served(current) ?? current.shownDevelop?.picture ?? current.picture
+                    if current.shownDevelop != kept || current.picture != frame.picture || currentRef != primary {
+                        show(id)
+                        return
+                    }
+                    if let decoded {
+                        thumbnails.pin(decoded, picture: ref, for: id)
+                        switchTo(id)
+                        return
+                    }
+                }
+                guard stillOnPage() else { return }
+                if macStore?.sourceStatus.isOffline(image.url) == true { switchTo(id); return }
+                let session = model.session(for: id)
+                session.enter()
+                openingWithoutThumbnail = session
+                let ready = await session.firstCanvasForSwitch()
+                guard !Task.isCancelled, openingWithoutThumbnail === session else { return }
+                openingWithoutThumbnail = nil
+                guard stillOnPage() else { session.leave(); return }
+                if ready {
+                    switchTo(id)
+                    AfterFrame.run(after: 2) { session.leave() }
+                } else {
+                    session.leave()
+                    MacLibraryActions.shared.refusal = MacLibraryError.unreadable(image.fileName).localizedDescription
+                }
+            }
+            #else
+            switchTo(id)
+            #endif
+        }
+        if let id = image.develop?.frameID { show(id); return }
+        guard let macStore else { return }
+        pending = Task {
+            let made = try? await macStore.frames(for: [image.id])
+            guard stillOnPage() else { return }
+            guard let id = made?.frames[image.id] else {
                 if macStore.sourceStatus.isOffline(image.url) {
                     macStore.model?.router.toLibrary()
                     macStore.sourceStatus.nudge()
                 }
                 return
             }
-            open(id)
+            show(id)
         }
     }
 }
@@ -88,7 +178,8 @@ enum MacDevelopOpening {
     }
 
     func landed(_ id: UUID) {
-        guard let model, !model.isSnapshot, model.darkroom.makesPictures, model.openSession(id) != nil else { return }
+        guard DevicePolicy.current.limits.rawProxyNeighbourPrefetch,
+              let model, !model.isSnapshot, model.darkroom.makesPictures, model.openSession(id) != nil else { return }
         // A second canvas pass/readback of this same photo does not invalidate its neighbour.
         if anchor == id { observe(); schedule(); return }
         cancel(reason: "different photo landed")
@@ -226,6 +317,8 @@ enum MacDevelopOpening {
                 if let event = report.proxy { model.originals.copies.noteProxy(event.url, bytes: event.bytes) }
                 if stop.isCancelled || Task.isCancelled { record("cancelled", decoder: report.how) }
                 else { record(report.proxy == nil ? "notWritten" : "ready", decoder: report.how) }
+            } catch SpkEngine.ProxyPrefetchSkip.decodeBusy {
+                record("busy")
             } catch {
                 record(Task.isCancelled || stop.isCancelled ? "cancelled" : "failed", message: String(describing: error))
             }

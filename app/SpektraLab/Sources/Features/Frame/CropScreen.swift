@@ -202,7 +202,7 @@ private struct CropPage: View {
         self.close = close
         _geometry = State(initialValue: opened)
         _turns = State(initialValue: ((opened.quarterTurns % 4) + 4) % 4)
-        let kept = target == .source ? frame.edit.filmEdge.framing : nil
+        let kept = target == .source && frame.edit.appliesFilm ? frame.edit.filmEdge.framing : nil
         _framing = State(initialValue: kept)
         _macHistory = State(initialValue: MacFlowHistory(Step(geometry: opened, turns: ((opened.quarterTurns % 4) + 4) % 4,
                                                               framing: kept)))
@@ -216,7 +216,7 @@ private struct CropPage: View {
     /// the film's gate, and the picture is placed under it here — the Frame step's hand, brought into the
     /// crop (the owner, 2026-10-25: "the crop frame is replaced by the film overscan frames (as selected),
     /// note that this does not affect the edit crop frame"). Edit's crop (`.finished`) is never this.
-    private var heldByFilm: Bool { target == .source && frame.edit.filmEdge.effective }
+    private var heldByFilm: Bool { target == .source && frame.edit.appliesFilm && frame.edit.filmEdge.effective }
     private var dials: [Dial] { allowsPerspective ? Dial.allCases : [.straighten] }
     private var glide: Animation? { calm ? nil : .spring(response: 0.38, dampingFraction: 0.86) }
 

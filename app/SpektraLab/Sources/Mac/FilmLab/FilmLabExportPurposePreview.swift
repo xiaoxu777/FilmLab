@@ -107,6 +107,7 @@ struct FilmLabExportPurposePreview: View {
     private var photoOpen: Bool { photoViewers[displayed.screenID] != nil }
     private var captionsVisible: Bool { detailsVisible && !near && zoomSettled }
     private var settled: Bool { mounted && wanted && !moving }
+    private var canToggleNear: Bool { settled && !photoOpen }
     private var leaveReady: Bool {
         settled && zoomSettled && zoomTask == nil && displayed == choice && previousChoice == nil && holdID == nil
     }
@@ -114,7 +115,7 @@ struct FilmLabExportPurposePreview: View {
     // Only this resting pose may start an automatic approach. Replacing its photo or feed starts a fresh hold.
     private var holdID: String? {
         guard settled, zoomSettled, zoomTask == nil, displayed == choice, previousChoice == nil, !near, !photoOpen,
-              openingNear, !posePreference.whole else { return nil }
+              openingNear, !posePreference.manual else { return nil }
         return "\(frame.id)-\(displayed.id)"
     }
     private var borderWalkSeconds: Double? {
@@ -219,6 +220,14 @@ struct FilmLabExportPurposePreview: View {
                 trace("auto-close")
                 animateZoom(to: 1, animation: nearCurve)
             }
+            .task(id: settled) {
+                guard settled, let seconds = FilmLabExportPreviewMotion.deviceClickInterval else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                    guard !Task.isCancelled, settled else { return }
+                    toggleNear(simulated: true)
+                }
+            }
             .onChange(of: displayed) { _, _ in trace("feed-changed") }
             .onChange(of: frame.id) { _, _ in trace("photo-changed") }
             .task(id: leaveReady) {
@@ -264,7 +273,7 @@ struct FilmLabExportPurposePreview: View {
     private func trace(_ phase: String) {
         guard launchCheck.tracing else { return }
         let time = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
-        let line = "[preview7] t=\(time) phase=\(phase) pose=\(near ? "close" : "whole") pinned=\(posePreference.whole) feed=\(displayed.id) frame=\(frame.id)\n"
+        let line = "[preview7] t=\(time) phase=\(phase) pose=\(near ? "close" : "whole") pinned=\(posePreference.manual) feed=\(displayed.id) frame=\(frame.id)\n"
         FileHandle.standardError.write(Data(line.utf8))
     }
 
@@ -281,6 +290,7 @@ struct FilmLabExportPurposePreview: View {
             switch step.action {
             case .whole, .close:
                 guard !photoOpen else { trace("click-skipped-photo-open"); continue }
+                posePreference.manual = true
                 selectPose(close: step.action == .close, simulated: true)
             case .platform:
                 let next: FilmLabExportPurpose.Kind = choice.kind == .instagram ? .weibo : .instagram
@@ -521,21 +531,21 @@ struct FilmLabExportPurposePreview: View {
         return FilmLabExportPreviewPose(whole: whole, focus: focus?.rect, viewport: viewport, fittingSize: area)
     }
 
-    private func toggleNear() {
-        guard settled, !photoOpen else { return }
-        selectPose(close: !near)
+    private func toggleNear(simulated: Bool = false) {
+        guard canToggleNear else { return }
+        posePreference.manual = true
+        selectPose(close: !near, simulated: simulated)
     }
 
-    private func selectPose(close: Bool, simulated: Bool = false) {
+    private func selectPose(close: Bool, simulated: Bool = false, openingPhoto: Bool = false) {
         dismissCoach(remember: !simulated)
         if let task = zoomTask {
             task.cancel()
             zoomTask = nil
             installChoice()
         }
-        posePreference.whole = !close
         near = close
-        zoomingOut = !close
+        zoomingOut = openingPhoto
         trace(close ? "click-close" : "click-whole")
         let target: CGFloat = close ? 1 : 0
         if zoom != target { animateZoom(to: target, animation: nearCurve) }
@@ -659,7 +669,7 @@ struct FilmLabExportPurposePreview: View {
     private func positionedPhone(content: FilmLabExportPreviewChoice, rect: CGRect,
                                  measuresGeometry: Bool = true) -> some View {
         let choices = previousChoice.map { [$0, content] } ?? [content]
-        return FilmLabPhoneFrame(onEmptyTap: toggleNear) {
+        return FilmLabPhoneFrame(tappable: canToggleNear, onEmptyTap: { toggleNear() }) {
             ZStack {
                 Color(white: content.dark ? 0.07 : 1)
                 ZStack {
@@ -670,6 +680,7 @@ struct FilmLabExportPurposePreview: View {
                             .blendMode(.normal)
                             .compositingGroup()
                             .opacity(Double(item.screenID == content.screenID ? feedMix : 1 - feedMix))
+                            .allowsHitTesting(item.screenID == content.screenID)
                             .blendMode(.plusLighter)
                             .animation(FilmLabExportPreviewMotion.crossfade, value: feedMix)
                     }
@@ -690,7 +701,6 @@ struct FilmLabExportPurposePreview: View {
         // Layout and hit testing always use the same logical body. Only one uniform scale/offset changes pose;
         // a second, scaled layout frame can feed a different size back into Catalyst's native view hierarchy.
         .frame(width: FilmLabPhoneMetrics.width, height: FilmLabPhoneMetrics.height, alignment: .topLeading)
-        .contentShape(Rectangle())
         .scaleEffect(rect.width / FilmLabPhoneMetrics.width, anchor: .topLeading)
         .offset(x: rect.minX, y: rect.minY - Self.barHeight)
         .accessibilityIdentifier("filmlab.export.preview.phone")
@@ -706,9 +716,12 @@ struct FilmLabExportPurposePreview: View {
                                   ownsCheckTask: measuresGeometry,
                                   interactive: settled && content.screenID == displayed.screenID
                                       && choice.screenID == displayed.screenID,
-                                  returningToCanvas: !wanted, onEmptyTap: toggleNear,
+                                  returningToCanvas: !wanted, isNear: near, onEmptyTap: { toggleNear() },
+                                  onPhotoClicked: { posePreference.manual = true },
                                   onPhotoOpened: {
-                                      if settled, content.screenID == displayed.screenID { selectPose(close: false) }
+                                      if settled, content.screenID == displayed.screenID {
+                                          selectPose(close: false, openingPhoto: true)
+                                      }
                                   }, viewerID: photoViewer(for: content.screenID),
                                   pageSelection: photoPages, screenID: content.screenID)
             .overlayPreferenceValue(FilmLabExportPreviewPhotoKey.self) { anchor in
@@ -798,16 +811,19 @@ final class FilmLabExportPreviewPageSelection {
     var visibleIDs: [String: [LibraryFrame.ID]] = [:]
 }
 
-// The choice belongs to this app session, across photographs and rebuilt preview overlays.
+// Once the person has clicked the device, the zoom is theirs for the rest of this app session: no preview
+// approaches on its own again (the owner, 2026-12-03: 手动控制放大).
 @MainActor
 @Observable
 private final class FilmLabExportPreviewPosePreference {
     static let shared = FilmLabExportPreviewPosePreference()
-    var whole = false
+    var manual = false
 }
 
 /// Only --filmlab-export-preview owns this one-shot request. A column entrance can tear down its presets after
 /// arrival and clear the shared UI Bool. Keep the request alive across view remounts until that entrance is over.
+/// With an existing frame in ordinary mode: --develop --filmlab-mode export --filmlab-export-purpose instagram
+/// --filmlab-export-preview. In a check copy add --filmlab-export-device-click 3 to repeat the device click.
 @MainActor
 @Observable
 private final class FilmLabExportPreviewLaunchCheck {
@@ -1014,10 +1030,13 @@ private struct FilmLabPhoneStatusBar: View {
 /// The hardware outline only; content is a separate, logical-size screen, ready to host another feed later.
 struct FilmLabPhoneFrame<Content: View>: View {
     let content: Content
+    let tappable: Bool
     let onEmptyTap: () -> Void
+    @State private var pointing = false
 
-    init(onEmptyTap: @escaping () -> Void = {}, @ViewBuilder content: () -> Content) {
+    init(tappable: Bool, onEmptyTap: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.content = content()
+        self.tappable = tappable
         self.onEmptyTap = onEmptyTap
     }
 
@@ -1034,7 +1053,6 @@ struct FilmLabPhoneFrame<Content: View>: View {
                         .frame(width: FilmLabPhoneMetrics.width, height: FilmLabPhoneMetrics.height)
                         .allowsHitTesting(false)
                 }
-                .onTapGesture(perform: onEmptyTap)
             content
                 .frame(width: FilmLabPhoneMetrics.screenWidth, height: FilmLabPhoneMetrics.screenHeight, alignment: .top)
                 .overlay(alignment: .top) {
@@ -1049,7 +1067,58 @@ struct FilmLabPhoneFrame<Content: View>: View {
                 .overlay { screen.stroke(.black, lineWidth: 3).allowsHitTesting(false) }
         }
         .frame(width: FilmLabPhoneMetrics.width, height: FilmLabPhoneMetrics.height)
+        .overlay {
+            // The bezel owns its ring above the glass, with a hole for the native scroll view and photo gestures.
+            Color.clear
+                .contentShape(FilmLabPhoneBezel(), eoFill: true)
+                .onTapGesture(perform: onEmptyTap)
+                .allowsHitTesting(tappable)
+                .accessibilityHidden(true)
+        }
         .clipShape(shell)
+        .contentShape(shell)
+        #if targetEnvironment(macCatalyst)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active where tappable:
+                pointing = true
+                MacCursor.previewPointingHand()
+            default:
+                clearPointer()
+            }
+        }
+        .onChange(of: tappable) { _, enabled in
+            if !enabled { clearPointer() }
+        }
+        .onDisappear { clearPointer() }
+        #endif
+    }
+
+    private func clearPointer() {
+        guard pointing else { return }
+        pointing = false
+        MacCursor.arrow()
+    }
+}
+
+private struct FilmLabPhoneBezel: Shape {
+    func path(in rect: CGRect) -> Path {
+        let inset = FilmLabPhoneMetrics.bezel
+        var path = RoundedRectangle(cornerRadius: FilmLabPhoneMetrics.radius, style: .continuous).path(in: rect)
+        path.addPath(RoundedRectangle(cornerRadius: FilmLabPhoneMetrics.screenRadius, style: .continuous)
+            .path(in: rect.insetBy(dx: inset, dy: inset)))
+        return path
+    }
+}
+
+private extension MacCursor {
+    // Catalyst uses the same AppKit cursor lookup as the divider and colour wheel.
+    static func previewPointingHand() {
+        guard let cls = NSClassFromString("NSCursor") else { return }
+        let selector = NSSelectorFromString("pointingHandCursor")
+        guard (cls as AnyObject).responds(to: selector),
+              let cursor = (cls as AnyObject).perform(selector)?.takeUnretainedValue() else { return }
+        _ = cursor.perform(NSSelectorFromString("set"))
     }
 }
 
@@ -1066,7 +1135,10 @@ struct FilmLabPurposeFeed: View {
     var ownsCheckTask = true
     var interactive = true
     var returningToCanvas = false
+    var isNear = true
     var onEmptyTap: () -> Void = {}
+    /// A real click on a thumbnail was taken: from here the zoom is the person's.
+    var onPhotoClicked: () -> Void = {}
     var onPhotoOpened: () -> Void = {}
     @Binding var viewerID: LibraryFrame.ID?
     let pageSelection: FilmLabExportPreviewPageSelection
@@ -1108,6 +1180,7 @@ struct FilmLabPurposeFeed: View {
     // Wall-time input debounce, not a motion duration: a completed drag must never become a click.
     private static let dragTapGuard: TimeInterval = 0.18
     private var tapAllowed: Bool { Date().timeIntervalSince(lastDragAt) > Self.dragTapGuard }
+    private var canTapFeed: Bool { interactive && viewerID == nil && !horizontalDragging && !verticalDragging && tapAllowed }
     private static let feedSpace = "filmlab.preview.feed"
     // iOS 17's proxy targets view IDs. These non-layout markers approximate the check's requested offset.
     private static let feedMarkerStep: CGFloat = 32
@@ -1127,15 +1200,19 @@ struct FilmLabPurposeFeed: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if showsPhoto {
-                FilmLabPhoneStatusBar().foregroundStyle(ink).background(paper)
-            } else {
-                Color.clear.frame(width: width, height: FilmLabPhoneMetrics.statusHeight)
+            VStack(spacing: 0) {
+                if showsPhoto {
+                    FilmLabPhoneStatusBar().foregroundStyle(ink).background(paper)
+                } else {
+                    Color.clear.frame(width: width, height: FilmLabPhoneMetrics.statusHeight)
+                }
+                Text(name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ink)
+                    .frame(maxWidth: .infinity).frame(height: FilmLabPhoneMetrics.titleHeight)
+                    .background(paper)
+                    .overlay(alignment: .bottom) { hairline.frame(height: 1) }
             }
-            Text(name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ink)
-                .frame(maxWidth: .infinity).frame(height: FilmLabPhoneMetrics.titleHeight)
-                .background(paper)
-                .overlay(alignment: .bottom) { hairline.frame(height: 1) }
+            .contentShape(Rectangle())
+            .onTapGesture { if canTapFeed { onEmptyTap() } }
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
@@ -1146,6 +1223,9 @@ struct FilmLabPurposeFeed: View {
                         .frame(minHeight: height * 1.8, alignment: .top)
                         .padding(.bottom, 60)
                         .background(feedPaper)
+                        // Keep the fallback tap inside the native scroll view. Photo taps have child priority.
+                        .contentShape(Rectangle())
+                        .onTapGesture { if canTapFeed { onEmptyTap() } }
                         .background(alignment: .topLeading) {
                             FilmLabPreviewFeedScrollProbe(handle: scrollHandle).frame(width: 0, height: 0)
                         }
@@ -1205,9 +1285,6 @@ struct FilmLabPurposeFeed: View {
             .allowsHitTesting(false)
         }
         .coordinateSpace(name: Self.feedSpace)
-        .onTapGesture {
-            if interactive, viewerID == nil, !horizontalDragging, !verticalDragging, tapAllowed { onEmptyTap() }
-        }
         .animation(calm ? nil : FilmLabExportPreviewMotion.near, value: shot.border)
         .onChange(of: viewerID) { _, id in
             // openPhoto already set the shared page. A pose becoming visible must not reset it to the opening ID.
@@ -1331,7 +1408,7 @@ struct FilmLabPurposeFeed: View {
                                              bottomTrailingRadius: bottomRadius, topTrailingRadius: radius,
                                              style: .continuous))
             .contentShape(Rectangle())
-            .onTapGesture { openPhoto(source.frame.id) }
+            .onTapGesture { openPhoto(source.frame.id, clicked: true) }
             .anchorPreference(key: FilmLabExportPreviewPhotoKey.self, value: .bounds) {
                 source.frame.id == shot.frame.id
                     ? FilmLabExportPreviewPhotoAnchor(bounds: $0, frameID: source.frame.id,
@@ -1371,8 +1448,7 @@ struct FilmLabPurposeFeed: View {
                 .overlay(alignment: .topTrailing) { pageCounter.padding(9) }
                 .contentShape(Rectangle())
                 .simultaneousGesture(pageGesture(width: w))
-                // Consume photo clicks here, so only empty feed clicks toggle the phone's zoom.
-                .onTapGesture { }
+                .onTapGesture { if canTapFeed { onEmptyTap() } }
                 .accessibilityLabel(L("Post", as: "export preview"))
                 .accessibilityValue("\(page + 1)/\(shots.count)")
                 .accessibilityAdjustableAction { direction in
@@ -1507,10 +1583,15 @@ struct FilmLabPurposeFeed: View {
         FileHandle.standardError.write(Data(line.utf8))
     }
 
-    private func openPhoto(_ id: LibraryFrame.ID) {
+    /// `clicked` is the person's own click; a check's scripted opening says nothing about who holds the zoom.
+    private func openPhoto(_ id: LibraryFrame.ID, clicked: Bool = false) {
         let liveIDs = currentIDs
-        guard interactive, !horizontalDragging, !verticalDragging, tapAllowed,
-              let index = liveIDs.firstIndex(of: id) else { return }
+        guard canTapFeed, let index = liveIDs.firstIndex(of: id) else { return }
+        if clicked {
+            // On the whole phone a thumbnail is too small to mean itself: the click brings the screen up close.
+            guard isNear else { onEmptyTap(); return }
+            onPhotoClicked()
+        }
         _ = scrollHandle.beginDrag() // catch any native bounce at its visible offset before opening the thumbnail
         pageID = liveIDs[index]
         if kind == .instagram || kind == .xiaohongshu {

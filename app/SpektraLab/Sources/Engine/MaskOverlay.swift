@@ -82,7 +82,11 @@ final class MaskOverlay {
 
     /// The picture for `ask`, made off the main actor; nil puts it away.
     func want(_ ask: Ask?) {
-        guard let ask else { wanted = nil; pending = nil; made = nil; plane = nil; lastAsk = nil; MaskLive.shared.uncover(); return }
+        guard let ask else {
+            wanted = nil; pending = nil
+            if made != nil { made = nil }
+            plane = nil; lastAsk = nil; MaskLive.shared.uncover(); return
+        }
         lastAsk = ask
         MaskLive.shared.asked(ask.planeKey)
         wanted = ask.key

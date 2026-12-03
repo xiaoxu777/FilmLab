@@ -71,7 +71,7 @@ struct MacLibraryGrid: View, Equatable {
     @State private var notMade: String?
 
     var body: some View {
-        let _ = menuCache.rowsChanged(rows, revision: rowsRevision)
+        let _ = FilmLabPerfTour.mark("grid menu index") { menuCache.rowsChanged(rows, revision: rowsRevision) }
         VStack(spacing: 0) {
             switch bar {
             case .full: header
@@ -315,7 +315,7 @@ struct MacLibraryGrid: View, Equatable {
     /// landscape. The arithmetic, not hit-testing, answers the marquee and the empty click.
     private var grid: some View {
         GeometryReader { geo in
-            let layout = geometryCache.layout(width: geo.size.width, cell: browser.cell, rows: rows, revision: rowsRevision, library: library, model: model)
+            let layout = FilmLabPerfTour.mark("library grid geometry") { geometryCache.layout(width: geo.size.width, cell: browser.cell, rows: rows, revision: rowsRevision, library: library, model: model) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: layout.spacing) {
@@ -344,7 +344,7 @@ struct MacLibraryGrid: View, Equatable {
                     .overlay(alignment: .topLeading) { MacMarquee.drawn(marquee) }
                     .overlay(alignment: .top) { Color.clear.frame(height: 0).id("library.scroll.top") }
                     .padding(.bottom, MacMetric.pt(24))
-                    .background { if MacPerfProbe.enabled { MacPerfGridAnchor() } }
+                    .background { if MacPerfProbe.enabled || FilmLabPerfTour.enabled { MacPerfGridAnchor() } }
                 }
                 .scrollIndicators(.automatic)
                 .background(Theme.well)
@@ -1179,6 +1179,7 @@ struct MacStableLibraryPicture: View {
                     FrameThumbnail(source: source, pointSize: max(box.width, box.height))
                 } else {
                     FrameView(frame: shown, pointSize: max(box.width, box.height), contentMode: .fit)
+                        .transformPreference(FilmLabFlightPixels.self) { $0?.frame = shown }
                 }
             }
         }

@@ -7,7 +7,8 @@
 //      turn: across | upright | auto (forget the explicit orientation; follow the photo).
 //      mode: strip | thin. Unknown keys/values are ignored; omitted fields stay as kept.
 //      scan: clean | natural | strong (also writes that preset's fog and spool leaks).
-//    --filmlab-open edge | edge-detail | date | mark
+//    --filmlab-open edge | edge-detail | edge-roll | date | mark   (edge-roll: 普通版's hole colour and edge number card)
+//    --filmlab-edge also takes holes=white|black, tint=#RRGGBB, number=0|N and film=off (N brought into the roll's range)
 //      Expand and scroll to the section without changing its switch. edge-detail opens More details in 专业.
 //    --filmlab-mark "text=Your name;style=print;face=Baskerville;shadow=on"
 //      style: hand | print (default print); face: any installed PostScript name; shadow: on | off.
@@ -41,13 +42,36 @@ import Foundation
 import SwiftUI
 import UIKit
 
+// The app's no-argument entry forwards to its ordinary launch, so the proof can observe
+// the opened session in any Develop mode, including frames without a personalization panel.
+extension AppServices {
+    static func launch() -> AppServices {
+        var args = CommandLine.arguments
+        let flags = ["--filmlab-edge-batch-proof", "--filmlab-edge-only-proof"]
+        guard FilmLabCheckCopy.isOne, let flag = flags.first(where: args.contains) else { return launch(arguments: args) }
+        FilmLabPersonalizeEdgeOnlyProof.guardExit()
+        guard let dir = FilmLabCheckArgs.value(flag), !dir.isEmpty, !dir.hasPrefix("--") else {
+            FileHandle.standardError.write(Data(("Supply an output directory for " + flag + ".\n").utf8))
+            exit(EXIT_FAILURE)
+        }
+        let output = FilmLabPersonalizeEdgeOnlyProof.output(dir)
+        // Only the proof opens a frame, after checking where that catalog keeps its previews.
+        args.removeAll { $0 == "--develop" }
+        if let i = args.firstIndex(of: "--frame") { args.removeSubrange(i..<min(args.count, i + 2)) }
+        let model = launch(arguments: args)
+        if flag == "--filmlab-edge-batch-proof" { FilmLabPersonalizeEdgeBatchProof.start(model, output: output) }
+        else { FilmLabPersonalizeEdgeOnlyProof.start(model, output: output) }
+        return model
+    }
+}
+
 @MainActor
 enum FilmLabPersonalizeCheck {
-    enum Section: String { case edge, edgeDetail = "edge-detail", date, mark }
+    enum Section: String { case edge, edgeDetail = "edge-detail", edgeRoll = "edge-roll", date, mark }
     enum Action: Hashable { case edge, mark, scroll, signature, fontPicker, signatureUse }
     private static var consumed: Set<Action> = []
 
-    static let edge = FilmLabCheckArgs.value("--filmlab-edge")
+    static let edge = FilmLabCheckCopy.isOne ? FilmLabCheckArgs.value("--filmlab-edge") : nil
     static let edgeFields = fields(edge)
     static let open = FilmLabCheckArgs.value("--filmlab-open").flatMap(Section.init(rawValue:))
     static let markFields = fields(FilmLabCheckArgs.value("--filmlab-mark"))
@@ -76,6 +100,7 @@ enum FilmLabPersonalizeCheck {
         // A pad must have its section in view even when no --filmlab-open was given.
         if signaturePad || fontPicker != nil || mark != nil { return "watermark" }
         switch open {
+        case .edgeRoll: return "filmlab.personalize.edge.roll"
         case .edge, .edgeDetail: return "film-edge"
         case .date: return "date-back"
         case .mark: return "watermark"
@@ -87,7 +112,7 @@ enum FilmLabPersonalizeCheck {
         if let walk, id == (walk.row == "textstyle" ? "watermark" : "film-edge") { return true }
         if signaturePad || fontPicker != nil || mark != nil || markControls, id == "watermark" { return true }
         switch open {
-        case .edge, .edgeDetail: return id == "film-edge"
+        case .edge, .edgeDetail, .edgeRoll: return id == "film-edge"
         case .date: return id == "date-back"
         case .mark: return id == "watermark"
         case nil: return false
@@ -144,13 +169,15 @@ enum FilmLabPersonalizeCheck {
     }
 
     static func applyEdge(_ session: OpenFrameSession, frame: LibraryFrame, body: Int) async {
+        guard FilmLabCheckCopy.isOne, edge != nil else { return }
         walkTrace("edge setup start consumed=\(consumed.contains(.edge))")
         defer { walkTrace("edge setup end cancelled=\(Task.isCancelled) consumed=\(consumed.contains(.edge))") }
-        guard edge != nil, await settle(session, frameID: frame.id),
-              session.edit.appliesFilm, frame.pair == nil, session.pair == nil, consume(.edge) else { return }
+        guard await settle(session, frameID: frame.id),
+              (session.edit.appliesFilm || frame.allowsEdgeOnly), frame.pair == nil, session.pair == nil, consume(.edge) else { return }
         let aspect = frame.originalSize.aspect
         let shownAspect = session.edit.geometry.quarterTurns % 2 == 0 ? aspect : 1 / max(aspect, 0.0001)
         session.change { edit in
+            if edgeFields["film"] == "off", frame.allowsEdgeOnly { edit.setAppliesFilm(false) }
             FilmLabEdgeSection.setFilmEdge(edge != "off", in: &edit, pictureAspect: shownAspect, body: body)
             guard edge != "off" else { return }
             if let raw = edgeFields["format"], let format = FilmEdgeFormat(rawValue: raw) {
@@ -162,6 +189,18 @@ enum FilmLabPersonalizeCheck {
             }
             if edgeFields["numbers"] == "reroll" { FilmLabEdgeSection.rollNumbers(in: &edit) }
             if edgeFields["camera"] == "reroll" { FilmLabEdgeSection.rollBody(in: &edit) }
+            // round 9: 普通版's hole colour and edge number (holes=white|black; number=0|N).
+            if let holes = edgeFields["holes"].flatMap(FilmEdgeHoles.init(rawValue:)) { edit.filmEdge.holes = holes }
+            if let fit = edgeFields["fit"].flatMap(EdgeOnlyFit.init(rawValue:)) { edit.filmEdge.edgeOnlyFit = fit }
+            if let tint = edgeFields["tint"] { edit.filmEdge.holesTint = tint.isEmpty ? nil : tint.uppercased() }
+            if let text = edgeFields["number"] {
+                let roll = edit.filmEdge.roll(stockID: edit.params.filmStock)
+                if let p = roll.position(for: text) { roll.set(p, on: &edit.filmEdge) }
+                else if let n = Int(text) {
+                    edit.filmEdge.frameNumber = FilmEdgeSettings.kept(n, on: edit.filmEdge.format)
+                    edit.filmEdge.halfA = false
+                }
+            }
             if let scan = edgeFields["scan"].flatMap(FilmEdgeScan.init(rawValue:)) { edit.filmEdge.chooseScan(scan) }
             switch edgeFields["mode"] {
             case "strip": edit.filmEdge.mode = .strip

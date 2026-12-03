@@ -12,6 +12,28 @@ import CoreGraphics
 import Foundation
 
 struct ExportPlan: Equatable, Sendable {
+    /// The digital picture is decoded at its own size. Only the stand-in goes through the engine.
+    struct Edge: Equatable, Sendable {
+        var picture, standIn, engine, shown: PixelSize
+        var rect: CGRect
+        var turns, bodySeed: Int
+
+        /// Buffers beside the engine's own render. Row alignment matters on narrow pictures.
+        func scratchBytes(scan: Bool, scene: Bool) -> UInt64 {
+            func rgba16(_ s: PixelSize) -> UInt64 { UInt64((s.width * 8 + 255) / 256 * 256) * UInt64(s.height) }
+            var bytes = rgba16(engine) + rgba16(picture)
+            if scan { bytes += rgba16(engine) }
+            if scene { bytes += UInt64(picture.width * picture.height) * 16 }
+            #if targetEnvironment(simulator)
+            bytes += rgba16(engine) + rgba16(picture)
+            if scan { bytes += rgba16(engine) }
+            #endif
+            return bytes
+        }
+    }
+    var edgeOnly: Edge?
+    var unavailable = false
+
     /// What an export is asked of.
     struct Ask: Equatable, Sendable {
         /// A film edge on the frame: the film's framing of the picture, and
@@ -23,6 +45,10 @@ struct ExportPlan: Equatable, Sendable {
             var hostCut: Geometry
             /// Quarter turns, clockwise, the host gives the engine's canvas.
             var hostTurns: Int
+            #if canImport(UIKit)
+            // The app supplies the actual gate. The standalone export harness supplies its layout to edgeOnly.
+            var edgeRequest: FilmEdgeRequest?
+            #endif
         }
 
         /// The picture that can be decoded, whole and upright: the original,
@@ -77,7 +103,8 @@ struct ExportPlan: Equatable, Sendable {
     /// (`engineCuts`), whose frame is the whole decode. The full tier's price does not read it (`CostModel`), so
     /// no job's cost moves; below the full tier it prices the open as the frame it is.
     var opens: PixelSize? {
-        frame.width * frame.height > engineCanvas.width * engineCanvas.height ? frame : nil
+        if edgeOnly != nil { return frame }
+        return frame.width * frame.height > engineCanvas.width * engineCanvas.height ? frame : nil
     }
 
     /// The engine's range for `film_format_mm` (`engine/src/core/params.cpp`): `FilmParams.filmFormatRange`,
@@ -88,6 +115,11 @@ struct ExportPlan: Equatable, Sendable {
     /// of a given size — the engine's own layout, as the page's film is drawn
     /// from (`FilmGeometrySource`); it is asked only under a film edge.
     static func make(_ ask: Ask, canvas: (PixelSize) -> PixelSize? = { _ in nil }) -> ExportPlan {
+        #if canImport(UIKit)
+        if let r = ask.film?.edgeRequest {
+            return edgeOnly(ask) { EdgeOnlyComposite.plan(r, picture: $0)?.exportLayout }
+        }
+        #endif
         let source = ask.source
         /// The file Edit's crop leaves of a finished picture this large.
         func printed(_ finished: PixelSize) -> PixelSize {
@@ -195,6 +227,57 @@ struct ExportPlan: Equatable, Sendable {
             }
         }
         return plan
+    }
+
+    /// Full keeps every digital pixel. For a named size, search over the actual integer layout:
+    /// the edge, its safe inset and the final print crop each round independently.
+    static func edgeOnly(_ ask: Ask, layout: (PixelSize) -> Edge?) -> ExportPlan {
+        func candidate(_ longEdge: Int) -> ExportPlan? {
+            let reduced = ask.source.scaled(toLongEdge: longEdge)
+            let decoded = PixelSize(width: max(1, reduced.width), height: max(1, reduced.height))
+            let picture = ask.photo.isIdentity ? decoded : pixels(HostCut.map(ask.photo, imageSize:
+                CGSize(width: decoded.width, height: decoded.height)).size)
+            guard let edge = layout(picture) else { return nil }
+            let size = CGSize(width: edge.shown.width, height: edge.shown.height)
+            let output = ask.printCrop.isIdentity ? edge.shown : pixels(ask.printCrop.onFinished(size).outputSize(for: size))
+            return ExportPlan(edgeOnly: edge, decodeLongEdge: decoded == ask.source ? nil : longEdge,
+                              decoded: decoded, cut: nil, frame: edge.standIn, engineCanvas: edge.engine,
+                              output: output, turnsAfter: edge.turns, printCrop: ask.printCrop.isIdentity ? nil : ask.printCrop)
+        }
+        func affordable(_ p: ExportPlan) -> Bool {
+            max(p.decoded.megapixels, p.frame.megapixels, p.engineCanvas.megapixels) <= ask.capMegapixels &&
+                max(p.frame.longEdge, p.engineCanvas.longEdge) <= 16_384
+        }
+        func fits(_ p: ExportPlan) -> Bool {
+            guard affordable(p) else { return false }
+            switch ask.size {
+            case .full: return true
+            case .preview: return p.frame.longEdge <= 3400
+            case .longEdge(let n): return p.output.longEdge <= n
+            case .shortEdge(let n): return p.output.shortEdge <= n
+            case .megapixels(let mp): return !exceeds(p.output.megapixels, mp)
+            }
+        }
+        let full = candidate(ask.source.longEdge)
+        if let full, fits(full) { return full }
+        if ask.size != .full {
+            var low = 1, high = ask.source.longEdge - 1, best: ExportPlan?
+            while low <= high {
+                let mid = low + (high - low) / 2
+                if let p = candidate(mid), fits(p) {
+                    best = p; low = mid + 1
+                } else { high = mid - 1 }
+            }
+            if var best {
+                if let next = candidate(best.decoded.longEdge + 1) { best.isCapped = !affordable(next) }
+                return best
+            }
+        }
+        var refused = full ?? ExportPlan(decodeLongEdge: nil, decoded: ask.source, cut: nil, frame: ask.source,
+                                         engineCanvas: ask.source, output: ask.source)
+        refused.unavailable = true
+        refused.isCapped = true
+        return refused
     }
 
     /// A size named in megapixels is a camera's: "12 MP" is 4,032 × 3,024,

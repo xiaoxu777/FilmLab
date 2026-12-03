@@ -197,6 +197,7 @@ struct OverscanParams {
     // black (a black backing, or a darkroom print of the strip).
     std::string gate = "auto";       // auto | square | rounded | eared | shouldered | kicked
     std::string holes = "white";     // white (a scan: its light) | black (a black backing, or a print)
+    std::string holes_rgb;           // sRGB #RRGGBB; empty uses holes (API-SPEC §21.10)
     // The frame's number as the edge print carries it (owner, 2026-10-03):
     // 0 = the frame seed's draw, as before; 1..99 = this number, on every
     // mark that is the frame's (135: "N" and "NA"; 120: the digit by the

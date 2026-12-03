@@ -238,6 +238,12 @@ enum EdgeWords {
 }
 
 extension FilmEdgeSettings {
+    func roll(stockID: String) -> Roll {
+        // The numbered half is always 135. Resolve known edge words even while the catalog is loading.
+        let words = EdgeWords.table[stockID]?.k135 ?? StockCatalog.shared.stock(stockID)?.edgeText ?? stockID.uppercased()
+        return roll(edgeText: words)
+    }
+
     /// "Film 90° · name on the right", for the film that is loaded: where the
     /// turn puts the band its name is printed on. `turnText` says it for a
     /// name on the near band; a film that prints it on the far one (HB5 Plus

@@ -91,6 +91,7 @@ struct FilmEdgeRequest: Equatable, Sendable {
     var mode = FilmEdgeView.strip
     var gate = FilmEdgeGate.auto
     var holes = FilmEdgeHoles.white
+    var holesTint: String?
     var cameraSeed = 1
     var frameSeed = 1
     var frameNumber = 0
@@ -109,6 +110,11 @@ struct FilmEdgeRequest: Equatable, Sendable {
     /// Low-level layout requests retain the engine's no-holder default. The app's resolver passes
     /// the photo's effective scan explicitly (old photo settings mean Natural).
     var scan = FilmEdgeScan.clean
+    var edgeOnlyFit = EdgeOnlyFit.fill
+    /// Framing on the already corrected digital picture, normalised, top-left.
+    var edgeOnlyWindow: CGRect?
+    var edgeOnlySource = ""
+    var edgeOnlyOriginal: PixelSize?
 }
 
 /// One mark exposed onto the film, in film millimetres: `s` along the film,
@@ -178,6 +184,10 @@ struct FilmGeometry: Equatable, Sendable {
     var quads: [GateQuad] = []
     var topRecess = 0.0
     var penumbra = 0.0
+    var wobble = [0.0, 0.0, 0.0, 0.0]
+    var roughness = 0.0
+    /// The digital photo's pixel edges on the turned canvas, only for edge-only.
+    var digitalBox: CGRect?
 
     /// A 135 layout (its fog, its edge print).
     var perforated = false
@@ -260,6 +270,10 @@ struct FilmGeometry: Equatable, Sendable {
     /// The picture's upright box on the shown canvas (mm), the scan's residual
     /// tilt in degrees, and the gate's centre it turns about.
     var pictureBox: (box: CGRect, tilt: Double, centre: CGPoint) {
+        if let digitalBox {
+            let box = digitalBox.applying(CGAffineTransform(scaleX: px, y: px))
+            return (box, 0, CGPoint(x: box.midX, y: box.midY))
+        }
         let m = filmToCanvas
         let angle = atan2(Double(m.b), Double(m.a)) * 180 / .pi
         let q = (angle / 90).rounded()

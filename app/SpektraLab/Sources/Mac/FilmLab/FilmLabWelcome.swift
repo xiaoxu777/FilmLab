@@ -16,6 +16,9 @@ enum WelcomeCheck {
     static let page: Int? = FilmLabOpeningCheck.value("--filmlab-welcome").flatMap { Int($0) }
     static var on: Bool { page != nil }
     static var storage: FilmLabImport.Mode? { FilmLabOpeningCheck.value("--filmlab-welcome-storage").flatMap(FilmLabImport.Mode.init(rawValue:)) }
+    /// `--filmlab-welcome-turn <seconds>` turns a page every that long, up to the last, as clicks on Next would: a
+    /// page reached by turning is not the same as one the check starts on.
+    static var turnAfter: Double? { FilmLabOpeningCheck.value("--filmlab-welcome-turn").flatMap(Double.init) }
 }
 
 @MainActor
@@ -68,10 +71,18 @@ struct FilmLabWelcome: View {
         // MainWindowLayout keeps its cover mounted; only the surface's instance can draw during a lease.
         if FilmLabOpeningSnapshot.requested {
             immersiveGroup()
-        } else if immersive || !FilmLabOpening.shared.active {
+        } else if immersive || (!FilmLabOpening.shared.active && !FilmLabWhatsNew.shared.replayPending) {
             Group {
                 if immersive { immersiveTour }
                 else { windowedTour }
+            }
+            .task {
+                guard let seconds = WelcomeCheck.turnAfter else { return }
+                while page < Self.pages - 1 {
+                    try? await Task.sleep(for: .seconds(seconds))
+                    if Task.isCancelled { return }
+                    go(page + 1)
+                }
             }
             .task(id: RevealKey(page: page, calm: calm)) {
                 guard calm else { return }
@@ -138,7 +149,7 @@ struct FilmLabWelcome: View {
             let layout = FilmLabOpeningLayout.metrics(real: real, natural: naturalGroup, normal: normal, tall: tall)
             let unit = MacMetric.scale
             ZStack(alignment: .topTrailing) {
-                immersiveGroup(storageLimit: storageLimit(room: room, screenWidth: (FilmLabOpeningLayout.fakeScreen ?? real).width))
+                immersiveGroup()
                     .background {
                         GeometryReader { group in
                             Color.clear.onChange(of: group.size, initial: true) { _, size in
@@ -185,32 +196,24 @@ struct FilmLabWelcome: View {
         }
     }
 
-    // The storage page includes a 187.5 pt diagram plus folder controls. Keep its text and
-    // the navigation buttons readable on a laptop; only excess page content needs to scroll.
-    private func storageLimit(room: CGSize, screenWidth: CGFloat) -> CGFloat {
-        // No scrolling: the page keeps its whole height and the card's scale shrinks to fit the
-        // main window instead (FilmLabOpeningLayout.metrics, tall).
-        10_000
-    }
-
-    @ViewBuilder private func immersiveContent(storageLimit: CGFloat?) -> some View {
-        if page == Self.pages - 1, let storageLimit {
-            ScrollView(.vertical) {
-                content(page)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { storageHeight = $0 }
-            }
-            .frame(height: min(storageHeight > 0 ? storageHeight : storageLimit, storageLimit))
-            .scrollBounceBehavior(.basedOnSize)
+    // No scrolling on any page: the storage page keeps its whole height and the card's scale shrinks to fit the
+    // main window instead (FilmLabOpeningLayout.metrics, tall). Its height is measured for the layout report.
+    // It is not wrapped in a scroll view: one with no measured height yet laid the arriving page out thousands of
+    // points tall, so the card blinked out and jumped as the page was turned to.
+    @ViewBuilder private var immersiveContent: some View {
+        if page == Self.pages - 1 {
+            content(page)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { storageHeight = $0 }
         } else {
             content(page)
         }
     }
 
-    private func immersiveGroup(storageLimit: CGFloat? = nil) -> some View {
+    private func immersiveGroup() -> some View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
-                immersiveContent(storageLimit: storageLimit)
+                immersiveContent
                     .transaction { if calm { $0.animation = nil; $0.disablesAnimations = true } }
                     .opacity(!calm || calmPageVisible ? 1 : 0)
                     .id(page)

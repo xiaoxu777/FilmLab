@@ -85,10 +85,14 @@ extension CatalogSourcesStore {
                 if edited { conflicts.insert(photo.item.id); break }
                 if frame.edit != .default {
                     let url = URL(fileURLWithPath: path, isDirectory: false)
-                    let probe = await Task.detached(priority: .utility) { ImportService.probe(url) }.value
+                    let probe = await Task.detached(priority: .utility) { ImportService.probe(url, measuresDark: true) }.value
                     var baseline = probe.map { ImportService(model: model).proxyFrame($0).edit }
                     baseline?.frameSeed = frame.edit.frameSeed
-                    if baseline != frame.edit { conflicts.insert(photo.item.id); break }
+                    // Untouched is either baseline: with the dark lift a frame made now starts with (`RawDarkness`), or
+                    // without it, as every frame made before it (and every frame that is not very dark) was made.
+                    var unlifted = baseline
+                    unlifted?.params.exposureCompensationEV = 0
+                    if baseline != frame.edit, unlifted != frame.edit { conflicts.insert(photo.item.id); break }
                 }
             }
         }

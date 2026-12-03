@@ -46,7 +46,7 @@ struct MacLibraryPage: View {
         // The flags' files are found through the store's sources (`FilmLabFlags`).
         FilmLabFlags.shared.attach(store)
         // Stable row metadata keeps preview-column refreshes out of the lazy grid; the filter reads live membership flags.
-        let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: library)
+        let visible = FilmLabPerfTour.mark("library page rows") { FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: library) }
         return presentations(OwnReads { window(store, visible.rows, revision: visible.revision) }, store)
     }
 

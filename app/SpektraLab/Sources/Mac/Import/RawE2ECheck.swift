@@ -59,7 +59,15 @@ private struct RawCheckError: LocalizedError {
 enum RawE2ECheck {
     static let flag = "--raw-e2e-check"
     // Running the default stock last also leaves its kept develop in the project.
-    private static let stages = ["import", "tile", "film_off", "film_on_named", "film_on", "export", "film_on_system", "export_system"]
+    private static let baseStages = ["import", "tile", "film_off", "film_on_named", "film_on", "export", "film_on_system", "export_system"]
+    /// `--raw-e2e-ev-sweep`: the default stock again, LibRaw, at a film exposure of −4, −2 and +2 EV and with the
+    /// balanced meter on, so a dark frame's look can be told apart from its decode (raw9). Check copies only, like the
+    /// rest of this file.
+    static let sweepFlag = "--raw-e2e-ev-sweep"
+    private static let sweepStages = ["film_on_ev+0", "film_on_ev-4", "film_on_ev-2", "film_on_ev+2", "film_on_ae"]
+    private static var stages: [String] {
+        CommandLine.arguments.contains(sweepFlag) ? baseStages + sweepStages : baseStages
+    }
     private struct Stage: Codable {
         var status = "PASS"
         var reason: String?
@@ -75,6 +83,11 @@ enum RawE2ECheck {
         var systemFallbackRecipe: String?
         var stock: String?
         var job: UUID?
+        /// The new frame's 胶片曝光 as import made it (`RawDarkness`: above 0 only for a very dark RAW).
+        var filmExposureEV: Double?
+        /// The darkness measure's own reading of the file (`RawDarkness.inputMedianEV`), taken for every RAW in a check
+        /// whatever its preview, so the Core Image and LibRaw routes are both seen.
+        var filmInputMedianEV: Double?
     }
     private struct Row: Codable {
         let file: String
@@ -113,6 +126,8 @@ enum RawE2ECheck {
                 let cells = stages.map { key in
                     guard let stage = row.stages[key] else { return "FAIL (unreached)" }
                     let details = [stage.reason, stage.decoder, stage.stock, stage.size.map { "\($0.width)×\($0.height)" },
+                                   stage.filmExposureEV.map { String(format: "胶片曝光 %+.1f", $0) },
+                                   stage.filmInputMedianEV.map { String(format: "median %+.2f EV", $0) },
                                    stage.seconds.map { String(format: "%.2f s", $0) }].compactMap { $0 }
                     return cell(([stage.status] + details).joined(separator: " · "))
                 }
@@ -198,6 +213,8 @@ enum RawE2ECheck {
                         case "import":
                             try fm.createDirectory(at: dir, withIntermediateDirectories: false)
                             frame = try await adopt(file, model, projectParent: projectParent, source: &source, row: &row, gridRow: &gridRow)
+                            stage.filmExposureEV = frame?.edit.params.exposureCompensationEV
+                            stage.filmInputMedianEV = await Task.detached(priority: .utility) { RawDarkness.inputMedianEV(file) }.value
                         case "tile":
                             guard let gridRow else { throw RawCheckError("No catalog grid row") }
                             try await tile(gridRow.url, dir: dir, stage: &stage)
@@ -222,6 +239,12 @@ enum RawE2ECheck {
                                 let named = edit.params.filmStock == "kodak_ektar_100" ? "kodak_portra_400" : "kodak_ektar_100"
                                 guard StockCatalog.shared.stock(named) != nil else { throw RawCheckError("Stock unavailable: " + named) }
                                 edit.params.load(film: named)
+                            }
+                            if key.hasPrefix("film_on_ev"), let ev = Double(key.dropFirst("film_on_ev".count)) {
+                                edit.params.exposureCompensationEV = ev
+                                AEMethod.custom.apply(to: &edit.params)
+                            } else if key == "film_on_ae" {
+                                AEMethod.metered(.balanced).apply(to: &edit.params)
                             }
                             stage.stock = edit.appliesFilm ? edit.params.filmStock : nil
                             if choice == .system {

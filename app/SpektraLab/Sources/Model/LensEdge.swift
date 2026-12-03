@@ -32,6 +32,8 @@ enum EngineFeatures {
         case fullWidth135 = "overscan_falloff"
         /// `overscan_perforation = ks65` (API-SPEC §21.3).
         case keyholes = "overscan_perforation"
+        /// Custom sRGB light through the perforations (API-SPEC §21.10).
+        case holesColour = "overscan_holes_rgb"
         /// `leak_*` (API-SPEC §21.1).
         case leaks = "leak_kind"
         /// **漏光's 随机 and 光斑 on every format** (API-SPEC §21.8, 2026-11-15): `leak_seed`. One feature for the two:

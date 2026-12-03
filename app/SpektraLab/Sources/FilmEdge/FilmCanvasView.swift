@@ -66,7 +66,7 @@ struct FilmCanvasView: View, Animatable, Equatable {
     nonisolated static func developedGeometryIdentity(_ geometry: FilmGeometry) -> FilmGeometry {
         var g = geometry
         if g.request.mode != .strip { g.request.scan = .clean }
-        if !g.holed { g.request.holes = .white }
+        if !g.holed { g.request.holes = .white; g.request.holesTint = nil }
         return g
     }
 
@@ -126,6 +126,7 @@ struct FilmLabMiniatureInput: Hashable, Sendable {
     let bodySeed: Int
     let film: Bool
     let ink: Color
+    var source: PictureRef { film && !edit.appliesFilm ? frame.originalPicture ?? frame.picture : frame.picture }
 
     init(frame: LibraryFrame, edit: FrameEdit, bodySeed: Int, film: Bool) {
         self.frame = frame
@@ -139,14 +140,16 @@ struct FilmLabMiniatureInput: Hashable, Sendable {
     }
 
     static func == (a: Self, b: Self) -> Bool {
-        a.frame.id == b.frame.id && a.frame.picture == b.frame.picture && a.frame.originalSize == b.frame.originalSize
+        a.frame.id == b.frame.id && a.source == b.source && a.frame.originalSize == b.frame.originalSize
             && a.frame.exposure == b.frame.exposure && a.bodySeed == b.bodySeed && a.film == b.film && a.ink == b.ink
+            && a.edit.appliesFilm == b.edit.appliesFilm && a.frame.allowsEdgeOnly == b.frame.allowsEdgeOnly
             && a.edit.geometry == b.edit.geometry && a.edit.filmEdge == b.edit.filmEdge
             && a.edit.frameSeed == b.edit.frameSeed && a.edit.params.filmStock == b.edit.params.filmStock
     }
 
     func hash(into h: inout Hasher) {
-        h.combine(frame.id); h.combine(frame.picture); h.combine(edit.filmEdge.format)
+        h.combine(edit.appliesFilm); h.combine(frame.allowsEdgeOnly)
+        h.combine(frame.id); h.combine(source); h.combine(edit.filmEdge.format)
         h.combine(edit.frameSeed); h.combine(edit.params.filmStock); h.combine(bodySeed)
     }
 }
@@ -205,12 +208,12 @@ struct FilmLabMiniature<Content: View>: View {
     @State private var lastKey: FilmLabMiniatureKey?
 
     var body: some View {
-        let crop = (input.film ? input.edit.filmEdge.framing : nil) ?? input.edit.geometry
+        let crop = (input.film && input.edit.appliesFilm ? input.edit.filmEdge.framing : nil) ?? input.edit.geometry
         let zoom = min(4, 1 / max(0.1, min(crop.crop.width, crop.crop.height)))
         let pixel = PictureLoading.maxPixel(points: max(box.width, box.height), scale: scale, zoom: zoom) ?? 64
         let active = !frozen && (visible || selected)
-        let exact = frozen ? nil : ThumbnailStore.shared.cached(input.frame.picture, maxPixel: pixel)
-        let photo = frozen ? nil : exact ?? ThumbnailStore.shared.cachedAny(input.frame.picture)
+        let exact = frozen ? nil : ThumbnailStore.shared.cached(input.source, maxPixel: pixel)
+        let photo = frozen ? nil : exact ?? ThumbnailStore.shared.cachedAny(input.source)
         func key(_ photo: UIImage?) -> FilmLabMiniatureKey {
             FilmLabMiniatureKey(input: input, width: max(8, Int(ceil(box.width * scale / 8)) * 8),
                                 height: max(8, Int(ceil(box.height * scale / 8)) * 8), scale: scale,
@@ -218,7 +221,8 @@ struct FilmLabMiniature<Content: View>: View {
         }
         let current = key(photo)
         let hit = FilmLabMiniatureCache.hit(current, photo)
-        let fallback = last?.frame == input.frame.id && last?.picture == input.frame.picture ? last : nil
+        let fallback = lastKey?.input == input && lastKey?.width == current.width &&
+            lastKey?.height == current.height && lastKey?.scale == scale ? last : nil
         return content(hit ?? fallback, hit != nil || lastKey == current)
             .onGeometryChange(for: Bool.self) { proxy in
                 proxy.bounds(of: .scrollView)?.intersects(CGRect(origin: .zero, size: proxy.size)) ?? true
@@ -229,7 +233,7 @@ struct FilmLabMiniature<Content: View>: View {
                     if last?.image !== hit.image { last = hit; lastKey = current }
                     return
                 }
-                let decoded = await PictureLoading.picture(input.frame.picture, maxPixel: pixel) ?? photo
+                let decoded = await PictureLoading.picture(input.source, maxPixel: pixel) ?? photo
                 guard !Task.isCancelled else { return }
                 let actual = key(decoded)
                 if let hit = FilmLabMiniatureCache.hit(actual, decoded) { last = hit; lastKey = actual; return }
@@ -281,9 +285,18 @@ private actor FilmLabMiniatureRaster {
         func picture(in opening: Path?, advance: Double = 0) {
             ctx.saveGState()
             defer { ctx.restoreGState() }
-            if let opening { path(opening); ctx.clip() }
+            if g?.digitalBox != nil {
+                if g?.request.edgeOnlyFit == .fill, let opening {
+                    path(opening)
+                    ctx.clip()
+                } else {
+                    guard advance == 0 else { return }
+                    ctx.clip(to: box)
+                }
+            } else if let opening { path(opening); ctx.clip() }
             guard let pixels else { ctx.setFillColor(gray: 0.15, alpha: 1); ctx.fill(rect); return }
             ctx.translateBy(x: transform.a * advance, y: transform.b * advance)
+            if g?.digitalBox != nil, g?.request.edgeOnlyFit == .fill { ctx.clip(to: box) }
             if let place = g?.pictureBox {
                 ctx.translateBy(x: place.centre.x, y: place.centre.y)
                 ctx.rotate(by: place.tilt * .pi / 180)
@@ -308,13 +321,14 @@ private actor FilmLabMiniatureRaster {
             for (opening, step) in zip(g.neighbourOpenings, [-g.neighbourPrev, g.neighbourNext]) {
                 picture(in: opening, advance: step)
             }
-            if g.request.holes == .white { ctx.setFillColor(red: 246/255, green: 244/255, blue: 240/255, alpha: 1) }
+            if let tint = g.request.holesTint, let color = Color(hexString: tint).cgColor { ctx.setFillColor(color) }
+            else if g.request.holes == .white { ctx.setFillColor(red: 246/255, green: 244/255, blue: 240/255, alpha: 1) }
             else { ctx.setFillColor(gray: 0, alpha: 1) }
             path(g.holesPath); ctx.fillPath()
             if let ink = input.ink.cgColor { ctx.setFillColor(ink); path(g.edgeOutline); ctx.fillPath() }
         } else { picture(in: nil) }
         guard let image = ctx.makeImage() else { return nil }
-        return FilmLabMiniaturePlate(frame: frame.id, picture: frame.picture, image: image,
+        return FilmLabMiniaturePlate(frame: frame.id, picture: input.source, image: image,
                                      aspect: g?.out.aspect ?? Double(canvas.width / canvas.height),
                                      gate: CGRect(x: box.minX / canvas.width, y: box.minY / canvas.height,
                                                   width: box.width / canvas.width, height: box.height / canvas.height),
@@ -406,7 +420,7 @@ struct FilmPainter {
             if image != nil { drawPicture(&gate) } else { gate.fill(Path(canvasRect), with: .color(gateFill)) }
             drawNeighbours(&inside, toCanvas: toCanvas)
             inside.fill(g.holesPath.applying(toCanvas),
-                        with: .color(g.request.holes == .white ? Self.holeWhite : Self.holeBlack))
+                        with: .color(g.request.holesTint.map { Color(hexString: $0) } ?? (g.request.holes == .white ? Self.holeWhite : Self.holeBlack)))
             inside.fill(g.edgeOutline.applying(toCanvas), with: .color(ink))
             if !g.date.isEmpty {
                 var light = inside
@@ -421,6 +435,7 @@ struct FilmPainter {
     /// after. Nothing on any other format (`neighbourOpenings` is empty there).
     private func drawNeighbours(_ c: inout GraphicsContext, toCanvas: CGAffineTransform) {
         let g = geometry
+        guard g.digitalBox == nil || g.request.edgeOnlyFit == .fill else { return }
         for (opening, along) in zip(g.neighbourOpenings, [-g.neighbourPrev, g.neighbourNext]) {
             var nb = c
             nb.clip(to: opening.applying(toCanvas))
@@ -441,6 +456,7 @@ struct FilmPainter {
         let out = framing.outputSize(for: sourceSize)
         var p = c
         p.translateBy(x: shift.width, y: shift.height)
+        if geometry.digitalBox != nil { p.clip(to: Path(box)) }
         p.translateBy(x: nudgeMM.width, y: nudgeMM.height)
         p.translateBy(x: centre.x, y: centre.y)
         p.rotate(by: .degrees(tilt))

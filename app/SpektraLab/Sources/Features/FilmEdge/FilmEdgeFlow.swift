@@ -193,6 +193,7 @@ private struct FilmEdgeFlowPage: View {
                 draft.filmEdge.gate = d.gate; draft.filmEdge.holes = d.holes
                 draft.filmEdge.fog = d.fog; draft.filmEdge.leaks = d.leaks
                 draft.filmEdge.frameNumber = d.frameNumber
+                draft.filmEdge.halfA = false
             }
             commit()
         }
@@ -608,6 +609,7 @@ private struct FilmEdgeFlowPage: View {
         // One step of the frame's history, the flow's (PRD-F §3.3).
         session.recording(.flow, .filmEdge) {
             session.change {
+                if draft.filmOff?.liveEdgeVersion == 1 && edge.active { $0.setFilmEdgeActive(true) }
                 $0.filmEdge = edge; $0.dateBack = date; $0.frameSeed = seed
                 if $0.geometry.angle != angle { $0.geometry = $0.geometry.straightened(to: angle, in: src) }
             }
@@ -621,10 +623,14 @@ private struct FilmEdgeFlowPage: View {
     /// The frame's film edge and date, as they were when the flow opened.
     private func cancel() {
         if snapshot == nil, session.edit.filmEdge != opened.filmEdge || session.edit.dateBack != opened.dateBack
+            || session.edit.filmOff?.liveEdgeVersion != opened.filmOff?.liveEdgeVersion
             || session.edit.frameSeed != opened.frameSeed || session.edit.geometry.angle != opened.geometry.angle {
             let (edge, date, seed, geometry) = (opened.filmEdge, opened.dateBack, opened.frameSeed, opened.geometry)
             session.recording(.flow, .filmEdge) {
-                session.change { $0.filmEdge = edge; $0.dateBack = date; $0.frameSeed = seed; $0.geometry = geometry }
+                session.change {
+                    if let original = opened.filmOff { $0.filmOff?.liveEdgeVersion = original.liveEdgeVersion }
+                    $0.filmEdge = edge; $0.dateBack = date; $0.frameSeed = seed; $0.geometry = geometry
+                }
             }
         }
         router.dismissCover()

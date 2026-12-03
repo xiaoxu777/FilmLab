@@ -16,7 +16,8 @@
 //  the export lays them (`Layer2Export`: the same functions, the vignette over
 //  the whole picture before the host's turn). At 1,180 × 1,250 screen pixels
 //  that is a read of at most four times them (the half size's own rounding)
-//  and a picture of them: 25-50 MB for a moment, 12 MB kept while shown.
+//  and a picture of them: 25-50 MB for a moment, 12 MB kept while shown. An untouched edge-only
+//  page also holds the source picture and its gate mask while zoomed, for colour-managed tiles.
 //
 //  - **Edited, it is let go at once**: any change the render is of (film,
 //    paper, exposure, crop of the picture, film edge, decode) cancels the job
@@ -90,6 +91,10 @@ final class FullView {
     @ObservationIgnored private let scheduler: RenderQueue
     @ObservationIgnored private let darkroom: EngineRouter?
     @ObservationIgnored private var kept: (ask: FullRender.Ask, reader: FullRender.Reader)?
+    // Only the zoomed edge-only page holds its source crop and gate mask across pans.
+    @ObservationIgnored private var edgeSource: (ask: FullRender.Ask, task: Task<EdgeOnlyComposite.OriginalPicture?, Error>)?
+    /// The one page holding an edge-only source decode (a 45 MP JPEG's is ~360 MB): another page taking one lets it go.
+    @ObservationIgnored private static weak var edgeHolder: FullView?
     @ObservationIgnored private var job: (id: UUID, stamp: String)?
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var bringing: Task<Void, Never>?
@@ -173,6 +178,7 @@ final class FullView {
     /// The canvas is back within its preview: nothing more is asked for. A
     /// render under way goes on — it is the zoom's next time — and is kept.
     func unwant() {
+        edgeSource?.task.cancel(); edgeSource = nil
         zoomed = false
         asked = nil
         detail = nil
@@ -182,6 +188,7 @@ final class FullView {
     /// The edit changed what the render is of: the job goes, the detail comes
     /// off, and — still zoomed — it is asked for again once the edit rests.
     func editChanged() {
+        edgeSource?.task.cancel(); edgeSource = nil
         cancelJob()
         bringing?.cancel(); bringing = nil
         kept = nil
@@ -276,6 +283,7 @@ final class FullView {
     /// A memory warning, the page not on screen: the part of the picture it holds goes (it is drawn
     /// again from the file when the page asks).
     func releaseDetail() {
+        edgeSource?.task.cancel(); edgeSource = nil
         detail = nil
         asked = nil
     }
@@ -285,10 +293,34 @@ final class FullView {
 
     // MARK: the detail
 
+    private func original(for render: FullRender.Ask, tile: Ask, darkroom: EngineRouter) -> Task<EdgeOnlyComposite.OriginalPicture?, Error>? {
+        // A low-tier Mac holds no source decode for the zoom: its tiles stay the engine's picture (a small colour
+        // difference from the fit view and the file, on saturated colours only).
+        guard DevicePolicy.current.tier != .low else { return nil }
+        guard let frame = library.frame(frameID), frame.usesEdgeOnly(frame.edit), frame.edit.geometry.isIdentity,
+              !Layer2Local.acts(tile.adjustments, tile.layers) else { return nil }
+        if let edgeSource, edgeSource.ask == render { return edgeSource.task }
+        if let other = Self.edgeHolder, other !== self { other.edgeSource?.task.cancel(); other.edgeSource = nil }
+        Self.edgeHolder = self
+        guard let made = FullRenderJobs.made(frame, darkroom: darkroom), made.ask == render,
+              darkroom.sceneAsk(frame, edit: frame.edit, longEdge: made.plan.decodeLongEdge, cut: frame.edit.geometry) == nil,
+              let plan = EdgeOnlyComposite.export(made.plan, frame: frame) else { return nil }
+        let source = made.source, reduced = plan.picture != frame.originalSize
+        let task = Task.detached(priority: .userInitiated) { () throws -> EdgeOnlyComposite.OriginalPicture? in
+            try Task.checkCancellation()
+            // The same upright crop and opening as Full; Quartz converts its source ICC into the tile's P3.
+            do { return try plan.originalPicture(source: source, bits: 16, preview: reduced) }
+            catch EdgeOnlyComposite.PasteFailure.colour { return nil }
+        }
+        edgeSource = (render, task)
+        return task
+    }
+
     private func draw() {
         guard !drawing, let ask = asked, let kept, let darkroom else { return }
         drawing = true
         let reader = kept.reader
+        let preparation = original(for: kept.ask, tile: ask, darkroom: darkroom)
         Task { [weak self] in
             let made: CGImage?
             do {
@@ -296,9 +328,10 @@ final class FullView {
                 // The layers' planes first, off the main actor (`MaskBaker`, kept by key): no detail is drawn without
                 // them — the one shown stays until this one is made (RFC-052 §7).
                 let planes = try await ask.layers?.planes(device: renderer.device)
+                let edge = try await preparation?.value
                 made = try await Task.detached(priority: .userInitiated) {
                     try renderer.render(reader, rect: ask.rect, pixels: ask.pixels, adjustments: ask.adjustments,
-                                        layers: ask.layers, planes: planes ?? [], marks: ask.marks)
+                                        layers: ask.layers, planes: planes ?? [], marks: ask.marks, edge: edge)
                 }.value
             } catch {
                 self?.log.error("the detail could not be made: \(String(describing: error), privacy: .public)")
@@ -372,7 +405,8 @@ final class FullDetail: @unchecked Sendable {
     /// has it — in Display P3, 16 bits a channel, with `adjustments` laid on, and `layers` (their `planes`, baked)
     /// where there are.
     func render(_ reader: FullRender.Reader, rect: CGRect, pixels: PixelSize, adjustments: Adjustments,
-                layers: FinishedLayers? = nil, planes: [MaskPlane] = [], marks: WatermarkComposite.Laid? = nil) throws -> CGImage {
+                layers: FinishedLayers? = nil, planes: [MaskPlane] = [], marks: WatermarkComposite.Laid? = nil,
+                edge: EdgeOnlyComposite.OriginalPicture? = nil) throws -> CGImage {
         let h = reader.header
         let (fw, fh) = h.finished
         // On the finished picture, in its pixels.
@@ -443,6 +477,13 @@ final class FullDetail: @unchecked Sendable {
         commands.commit()
         commands.waitUntilCompleted()
         if let error = commands.error { throw EngineError.failed("the detail's pass failed: \(error.localizedDescription)") }
+
+        if let edge {
+            guard let tile = CGContext(data: out.contents(), width: ow, height: oh, bitsPerComponent: 16,
+                                       bytesPerRow: ow * 8, space: OutputTransformer.Target.displayP3.colorSpace,
+                                       bitmapInfo: edge.info) else { throw EdgeOnlyComposite.PasteFailure.raster }
+            edge.draw(in: tile, origin: r.origin, step: step)
+        }
 
         // The image holds the buffer for as long as it lives; nothing is copied.
         let held = Unmanaged.passRetained(out as AnyObject)

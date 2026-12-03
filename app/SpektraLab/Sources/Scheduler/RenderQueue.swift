@@ -333,6 +333,10 @@ final class RenderQueue {
 
     @discardableResult
     func submit(_ asked: RenderJob) -> UUID {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin(asked.kind == .stockPreview ? "submit film card" : "render queue submit")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         if outcomes[asked.id] != nil || snapshot(jobID: asked.id) != nil { return asked.id } // a job identity is submitted once
         #if targetEnvironment(macCatalyst) && SPK_ENGINE
         MacDevelopProxyPrefetch.current?.scheduled(asked, in: self)
@@ -340,6 +344,7 @@ final class RenderQueue {
         // The scheduler must know what an open holds before the job runs: a composed open is priced as one
         // (`CostModel.seed`, a double exposure's).
         var job = asked.composition == nil ? (composition?(asked)).map { asked.composed($0) } ?? asked : asked
+        if let pricing = engine as? any EdgeOnlyJobPricing { job = pricing.pricedEdge(job) }
         if job.watermarkBytes == 0, let bytes = marks?(job), bytes > 0 { job = job.marked(bytes) }
         if job.kind.isCanvas {
             // Latest wins: an older canvas job for this frame that has not
@@ -537,6 +542,10 @@ final class RenderQueue {
     // MARK: - the loop
 
     private func pump() {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("render queue admission")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         guard running == nil else { return }
         guard !queue.isEmpty else { idle(); return }
         let reading = readMemory()
@@ -554,8 +563,7 @@ final class RenderQueue {
         // Not the library's own develops of other frames, nor thumbnails: those come after the page's cards.
         let othersQueued = queue.contains { $0.kind != .stockPreview && $0.kind != .importDevelop && $0.kind != .thumbnail }
         for job in ordered {
-            // A hot host lowers cadence, never the effects (S6).
-            if job.kind == .canvasReprint, let hold = cadenceHold() {
+            if job.kind == .canvasReprint, let hold = cadenceHold(for: job.frameID) {
                 soonest = min(soonest ?? hold, hold)
                 continue
             }
@@ -660,16 +668,24 @@ final class RenderQueue {
         return min(1, cut.factor + (1 - cut.factor) * back)
     }
 
-    /// Print-side updates at most 8 a second on a `serious` host and 4 on a
-    /// `critical` one (§6.7). The seconds still to hold, or nil to go.
-    private func cadenceHold() -> Double? {
-        let interval: Double
+    /// Use the stricter of the Develop drag cadence and the thermal cadence (§6.7).
+    private func cadenceHold(for frame: UUID) -> Double? {
+        var interval: Double
         switch frontend.thermal {
-        case .nominal, .fair: return nil
+        case .nominal, .fair: interval = 0
         case .serious: interval = 1.0 / 8
         case .critical: interval = 1.0 / 4
         }
-        guard let last = lastReprintStart else { return nil }
+        if let rate = costModel.policy.limits.dragReprintsPerSecond, case .dragging = frontend.interaction {
+            #if targetEnvironment(macCatalyst)
+            if let page = MacShellBar.shared.develop, page.surface == .develop, page.frameID == frame {
+                interval = max(interval, 1 / rate)
+            }
+            #else
+            interval = max(interval, 1 / rate)
+            #endif
+        }
+        guard interval > 0, let last = lastReprintStart else { return nil }
         let since = Date().timeIntervalSince(last)
         return since >= interval ? nil : interval - since
     }
@@ -725,7 +741,8 @@ final class RenderQueue {
     }
 
     private func decodeAhead(beside running: RenderJob, _ plan: RenderPlan) {
-        guard decodesAhead, !running.kind.isCanvas, running.kind != .stockPreview,
+        let limits = costModel.policy.limits
+        guard decodesAhead, limits.speculativeDecodeSlots > 0, !running.kind.isCanvas, running.kind != .stockPreview,
               frontend.scene == .active, !frontend.cameraLive else { dropAhead(); return }
         let ordered = queue.sorted { precedes($0, $1) }
         // A memory-blocked preview first drains speculative decodes; do not refill them
@@ -735,10 +752,8 @@ final class RenderQueue {
                 waitingForMemorySince[job.id].map { Date().timeIntervalSince($0) >= (forceAnywayAfter ?? 5) } == true
         }) { dropAhead(); return }
         guard let first = ordered.first else { dropAhead(); return }
-        // Three future library-preview slots. The engine limits actual foreground + speculative
-        // decodes together to three; exports/full views retain a single speculative slot.
         let library = first.kind == .importDevelop && first.tier == .preview
-        let limit = library ? 3 : 1
+        let limit = library ? limits.libraryFollowUps : limits.otherFollowUps
         let live = budgetNow().budget
         let appLimit = min(plan.budget.appBytes, live.appBytes)
         let phoneLimit = min(plan.budget.phoneBytes, live.phoneBytes)

@@ -98,13 +98,21 @@ enum RawPreviewColour {
 final class ThumbnailStore: @unchecked Sendable {
     static let shared = ThumbnailStore()
 
-    private let cache = NSCache<NSString, UIImage>()
-    /// At most four decodes at once (perf5, item 37): an unbounded concurrent queue started a thread per visible tile
+    private final class Pixels {
+        let image: UIImage
+        let stamp: String?
+        let source: String?
+        init(_ image: UIImage, stamp: String? = nil, source: String? = nil) {
+            self.image = image; self.stamp = stamp; self.source = source
+        }
+    }
+    private let cache = NSCache<NSString, Pixels>()
+    /// Bound the decodes (perf5, item 37): an unbounded concurrent queue started a thread per visible tile
     /// of a 2,053-photo folder — dozens of HEIC/RAW-preview decodes at once, ~300% CPU, beside the scroll.
     private let workers: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.spektralab.thumbnails"
-        q.maxConcurrentOperationCount = 4
+        q.maxConcurrentOperationCount = DevicePolicy.current.limits.thumbnailDecodes
         q.qualityOfService = .userInitiated
         return q
     }()
@@ -115,9 +123,10 @@ final class ThumbnailStore: @unchecked Sendable {
     /// of them; this only says where to look.
     private let lock = NSLock()
     private var sizes: [String: Set<Int>] = [:]
+    private var opening: (frame: UUID, picture: PictureRef, image: UIImage)?
 
-    /// 64 MB of decoded pixels: about 110 tiles at 3×, or four canvases.
-    init(byteLimit: Int = 64 << 20) {
+    /// The regular 64 MiB budget holds about 110 tiles at 3×, or four canvases.
+    init(byteLimit: Int = DevicePolicy.current.limits.thumbnailCacheBytes) {
         cache.totalCostLimit = byteLimit
     }
 
@@ -154,21 +163,50 @@ final class ThumbnailStore: @unchecked Sendable {
     /// page that changes the size it asks for — a pinch, a new cut — would
     /// otherwise show its ground for the length of a decode.
     func cachedAny(_ picture: PictureRef) -> UIImage? {
-        if case .rendered(let id) = picture { return RenderedPictures.shared.image(id) }
+        if case .rendered(let id) = picture, let image = RenderedPictures.shared.image(id) { return image }
         lock.lock()
         let known = sizes[Self.name(picture)] ?? []
+        let pinned = opening?.picture == picture ? opening?.image : nil
         lock.unlock()
         for size in known.sorted(by: >) {
-            if let hit = cache.object(forKey: Self.key(picture, size)) { return hit }
+            if let hit = cache.object(forKey: Self.key(picture, size)) { return hit.image }
         }
-        return nil
+        return pinned
+    }
+
+    /// NSCache can evict between the press and SwiftUI's first body. One incoming photograph
+    /// owns its first pixels through that handoff, even if the outgoing session caches its develop.
+    func pinIfCached(_ picture: PictureRef, for frame: UUID) -> Bool {
+        guard let image = cachedAny(picture) else { return false }
+        pin(image, picture: picture, for: frame)
+        return true
+    }
+    func pin(_ image: UIImage, picture: PictureRef, for frame: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        opening = (frame, picture, image)
+    }
+    func unpin(_ frame: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if opening?.frame == frame { opening = nil }
     }
 
     /// A picture already in the cache, without waiting. A develop held in
     /// memory is served as it is, at its own size: it is already a picture.
     func cached(_ picture: PictureRef, maxPixel: Int) -> UIImage? {
         if case .rendered(let id) = picture { return RenderedPictures.shared.image(id) }
-        return cache.object(forKey: Self.key(picture, maxPixel))
+        return cache.object(forKey: Self.key(picture, maxPixel))?.image
+    }
+
+    /// Reopening a photo can precede its asynchronous keep on disk. Share the thumbnail byte budget
+    /// and trim path with these real engine pixels, including bare develops never written to disk.
+    func rememberCanvas(_ image: UIImage, frame: UUID, stamp: String, source: String) {
+        guard let cg = image.cgImage else { return }
+        cache.setObject(Pixels(image, stamp: stamp, source: source), forKey: "canvas:\(frame)" as NSString, cost: cg.bytesPerRow * cg.height)
+    }
+
+    func lastCanvas(_ frame: UUID) -> (image: UIImage, stamp: String, source: String)? {
+        guard let entry = cache.object(forKey: "canvas:\(frame)" as NSString), let stamp = entry.stamp, let source = entry.source else { return nil }
+        return (entry.image, stamp, source)
     }
 
     /// The picture with its long edge at `maxPixel` pixels at most.
@@ -211,9 +249,13 @@ final class ThumbnailStore: @unchecked Sendable {
     /// The same, on the calling thread. The snapshot harness uses it, so a page
     /// is complete when it is captured; a page never should.
     func load(_ picture: PictureRef, maxPixel: Int) -> UIImage? {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("decode thumbnail")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         if case .rendered(let id) = picture { return RenderedPictures.shared.image(id) }
         let key = Self.key(picture, maxPixel)
-        if let hit = cache.object(forKey: key) { return hit }
+        if let hit = cache.object(forKey: key) { return hit.image }
         guard let url = Self.url(for: picture) else { return nil }
         return autoreleasepool {
             let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
@@ -223,7 +265,7 @@ final class ThumbnailStore: @unchecked Sendable {
             #endif
             let cg = preview.image
             let image = UIImage(cgImage: cg)
-            cache.setObject(image, forKey: key, cost: cg.bytesPerRow * cg.height)
+            cache.setObject(Pixels(image), forKey: key, cost: cg.bytesPerRow * cg.height)
             lock.lock()
             sizes[Self.name(picture), default: []].insert(maxPixel)
             lock.unlock()
@@ -237,6 +279,7 @@ final class ThumbnailStore: @unchecked Sendable {
         cache.removeAllObjects()
         lock.lock()
         sizes.removeAll()
+        opening = nil
         lock.unlock()
     }
 }
@@ -293,23 +336,62 @@ struct FramePicture: View {
     /// The develop page's canvas draws this one (`TransitionMarks.drew`), not the browser's cells.
     @Environment(\.pageCanvas) private var pageCanvas
     #endif
-    @State private var image: UIImage?
+    #if targetEnvironment(macCatalyst)
+    @Environment(\.filmLabCanvasSource) private var canvasSource
+    #endif
+    @State private var loaded: (picture: PictureRef, image: UIImage)?
 
     private var maxPixel: Int? { PictureLoading.maxPixel(points: pointSize, scale: scale) }
 
+    private func measuringProof<T>(_ work: () -> T) -> T {
+        #if targetEnvironment(macCatalyst)
+        FilmLabPerfTour.mark("canvas gamut proof", work)
+        #else
+        work()
+        #endif
+    }
+
     var body: some View {
+        let store = ThumbnailStore.shared
+        let current = loaded?.picture == picture ? loaded?.image : nil
+        #if targetEnvironment(macCatalyst)
+        let source = canvasSource.flatMap { $0.served == picture ? $0 : nil }
+        let base = source?.frame.shownDevelop?.picture
+        #else
+        let base: PictureRef? = nil
+        #endif
+        let pixels = current ?? store.cachedAny(picture)
+            ?? base.flatMap { $0 == picture ? nil : store.cachedAny($0) }
+            ?? (isSnapshot ? maxPixel.flatMap { store.load(picture, maxPixel: $0) } : nil)
         ZStack {
             Theme.plot
-            if let shown = image ?? ThumbnailStore.shared.cachedAny(picture) ?? (isSnapshot ? maxPixel.flatMap { ThumbnailStore.shared.load(picture, maxPixel: $0) } : nil) {
+            if let shown = pixels ?? loaded?.image {
                 #if DEBUG && SPK_ENGINE
                 let _ = pageCanvas ? TransitionMarks.drew(picture) : ()
                 #endif
-                if hdrLook != nil, shown.imageOrientation == .up, let cg = shown.cgImage {
-                    HDRImage(image: GamutProof.shared.proofed(cg, gamutProof), contentMode: contentMode)
-                } else {
-                    Image(uiImage: GamutProof.shared.proofed(shown, gamutProof)).resizable().aspectRatio(contentMode: contentMode)
+                Group {
+                    if hdrLook != nil, shown.imageOrientation == .up, let cg = shown.cgImage {
+                        HDRImage(image: measuringProof { GamutProof.shared.proofed(cg, gamutProof) }, contentMode: contentMode)
+                    } else {
+                        Image(uiImage: measuringProof { GamutProof.shared.proofed(shown, gamutProof) }).resizable().aspectRatio(contentMode: contentMode)
+                    }
                 }
+                #if targetEnvironment(macCatalyst)
+                .filmLabFlightBitmap(pixels, picture: picture)
+                .background {
+                    if FilmLabPerfTour.enabled {
+                        FilmLabPerfBitmap(picture: picture, image: shown, pixels: maxPixel)
+                    }
+                }
+                #endif
             }
+            #if targetEnvironment(macCatalyst)
+            if pixels == nil, let source, store.cachedAny(source.frame.picture) != nil {
+                // The thumbnail is uncut. Reuse the camera/film drawing inside the existing print crop.
+                DevelopedFrameView(frame: source.cameraFrame, edit: source.edit, pointSize: pointSize, cropsPrint: false)
+                    .environment(\.filmLabCanvasSource, nil)
+            }
+            #endif
         }
         .task(id: "\(picture)-\(maxPixel ?? 0)") {
             guard !isSnapshot, let maxPixel else { return }
@@ -319,7 +401,7 @@ struct FramePicture: View {
                 #if DEBUG && SPK_ENGINE
                 TransitionMarks.mark("picture.landed")
                 #endif
-                image = made
+                loaded = (picture, made)
             }
         }
     }

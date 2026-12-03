@@ -33,6 +33,9 @@ private struct FilmLabFoldLayout: Layout {
         if !open, let size = cache.openSize, size.width == proposal.width {
             return CGSize(width: size.width, height: size.height * visible)
         }
+        if !open, visible == 0, let width = proposal.width {
+            return CGSize(width: width, height: 0)
+        }
         let size = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
         return CGSize(width: proposal.width ?? size.width,
                       height: max(0, expandedHeight ?? size.height) * visible)

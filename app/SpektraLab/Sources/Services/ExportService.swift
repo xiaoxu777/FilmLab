@@ -110,7 +110,7 @@ final class ExportService {
     @ObservationIgnored private var jobs: [UUID: LibraryFrame.ID] = [:]
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
-    @ObservationIgnored private var planned: (frame: LibraryFrame, size: ExportRecipe.Size, cap: Double, cropIsFrame: Bool, made: Prepared)?
+    @ObservationIgnored private var planned: (frame: LibraryFrame, size: ExportRecipe.Size, cap: Double, cropIsFrame: Bool, edgeBody: Int?, made: Prepared)?
     /// Settings' *Crop re-maps the frame* (`AppSettings.cropRemapsFrame`), set by the app's model: the
     /// film's size the plan follows the cut from is the one the develop page was sent
     /// (`FrameEdit.wireFilmFormatMM`), so an export is at the page's pitch.
@@ -203,7 +203,9 @@ final class ExportService {
         // This device's ceiling: a long or short edge is held to it.
         let cap = ceiling ?? DevicePolicy.current.developCapMegapixels
         let cropIsFrame = self.cropIsFrame()
-        if let planned, planned.frame == frame, planned.size == size, planned.cap == cap, planned.cropIsFrame == cropIsFrame { return planned.made }
+        let edgeFilm = frame.usesEdgeOnly(frame.edit) ? film(frame) : nil
+        if let planned, planned.frame == frame, planned.size == size, planned.cap == cap,
+           planned.cropIsFrame == cropIsFrame, planned.edgeBody == edgeFilm?.ask.edgeRequest?.cameraSeed { return planned.made }
         let filmFormatMM = frame.isPair ? frame.edit.params.filmFormatMM
             : frame.edit.wireFilmFormatMM(photo: frame.originalSize, cropIsFrame: cropIsFrame)
         var ask = ExportPlan.Ask(source: fromPreview ? frame.previewSize : frame.originalSize, photo: frame.edit.geometry,
@@ -212,7 +214,8 @@ final class ExportService {
         // Edit's crop of the finished picture; a pair's is its own page's, and has none.
         if !frame.isPair { ask.printCrop = frame.edit.printCrop }
         var canvas: (PixelSize) -> PixelSize? = { _ in nil }
-        if let film = film(frame) {
+        let resolvedFilm = edgeFilm ?? film(frame)
+        if let film = resolvedFilm {
             ask.film = film.ask
             canvas = film.canvas
         }
@@ -222,10 +225,16 @@ final class ExportService {
         // A double exposure is made of photographs as a pair is, and asks the router too — never its guide's file.
         let source = frame.isComposite ? darkroom?.exportSource(frame)
             : frame.isDemo ? nil : (fromPreview ? nil : frame.developSource) ?? frame.picture.fileURL
-        let made = Prepared(plan: ExportPlan.make(ask, canvas: canvas), size: size,
+        let plan: ExportPlan
+        if frame.usesEdgeOnly(frame.edit), ask.film?.edgeRequest == nil {
+            plan = ExportPlan.edgeOnly(ask, layout: { _ in nil })
+        } else {
+            plan = ExportPlan.make(ask, canvas: canvas)
+        }
+        let made = Prepared(plan: plan, size: size,
                             source: source.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil },
                             isRAW: fromPreview ? false : frame.developsFromRAW, fromPreview: fromPreview)
-        planned = (frame, size, cap, cropIsFrame, made)
+        planned = (frame, size, cap, cropIsFrame, edgeFilm?.ask.edgeRequest?.cameraSeed, made)
         return made
     }
 
@@ -334,6 +343,13 @@ final class ExportService {
             let c = scheduler.costModel.estimate(f.job, mode: .whole)
             price.peakBytes += c.peakBytes; price.phoneBytes += c.phoneBytes
         }
+        // The registered job acquires this charge at submit. Overlap is decided earlier.
+        for flight in [next] + flights {
+            let extra = flight.made.plan.edgeOnly?.scratchBytes(scan: flight.frame.edit.filmEdge.scanLook != .clean,
+                                                               scene: flight.job.scenePlanes > 0) ?? 0
+            price.peakBytes += extra
+            price.phoneBytes += extra
+        }
         // Owned output plus codec scratch can overlap the queued decodes/renders.
         let outputs = ([next] + flights).reduce(UInt64(0)) { $0 + UInt64($1.made.plan.output.width * $1.made.plan.output.height) * 24 + (64 << 20) }
         price.peakBytes += outputs; price.phoneBytes += outputs
@@ -418,12 +434,21 @@ final class ExportService {
             guard !Task.isCancelled else { return nil }
             if let now = library.frame(item.id) { frame = now }
         }
+        frame.edit.resolveFilmOffEdge(eligible: frame.allowsEdgeOnly)
         // Its lens correction resolved, as its page resolves it (`LensResolver`), so the file is the canvas's picture.
         if let darkroom { _ = await darkroom.resolveLens(frame) }
         guard !Task.isCancelled else { return nil }
         // Planned afresh: what the sheet planned may be of a file that was not here then.
         planned = nil
         let made = prepared(frame, recipe)
+        if frame.usesEdgeOnly(frame.edit), recipe.size == .full, made.fromPreview {
+            set(i, .notSaved("Photo original disconnected"))
+            return nil
+        }
+        if made.plan.unavailable {
+            set(i, .notSaved(L("Full film edge exceeds the device limit.")))
+            return nil
+        }
         // Enable HDR (the export round, D8): a gain map of the curve the export's own
         // render gives, or a slide's second rendition (`HDRGain`); neither, no map, and the log says why.
         let hdr = HDRGain.export(for: frame.edit, format: recipe.format)
@@ -469,6 +494,9 @@ final class ExportService {
                                     hdrLayout: recipe.hdrLayoutInEffect)
             if allowsPipeline(frame), !made.fromPreview {
                 var reserve = scheduler.costModel.estimate(job, mode: .whole)
+                let extra = made.plan.edgeOnly?.scratchBytes(scan: frame.edit.filmEdge.scanLook != .clean,
+                                                            scene: job.scenePlanes > 0) ?? 0
+                reserve.peakBytes += extra; reserve.phoneBytes += extra
                 reserve.peakBytes *= 2; reserve.phoneBytes *= 2
                 order.encodingAdmission = ExportEncodingAdmission(reserve: reserve, frontend: scheduler.frontend, tuning: scheduler.tuning)
             }

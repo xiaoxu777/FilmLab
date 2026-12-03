@@ -520,6 +520,10 @@ NATIVE_ONLY = {
         "path": "print_render.edr_amount", "type": "float", "layer": "print",
         "default": 1.0, "live": False, "range": [0.0, 1.0],
     },
+    "overscan_holes_rgb": {
+        "path": "film_render.overscan.holes_rgb", "type": "str", "layer": "shoot",
+        "default": '', "live": False, "range": None,
+    },
 }
 
 

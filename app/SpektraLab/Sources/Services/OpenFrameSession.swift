@@ -186,10 +186,14 @@ final class OpenFrameSession {
 
     /// The edit as the page shows it: `edit`, with 片边 and 日期后背 off and no watermark while `showsFilmEdge` is false.
     var shownEdit: FrameEdit {
-        if Self.edgeCheck, showsFilmEdge, !edit.filmEdge.active { var e = edit; e.filmEdge.active = true; return e }
+        Self.shownEdit(edit, showsFilmEdge: showsFilmEdge)
+    }
+
+    static func shownEdit(_ edit: FrameEdit, showsFilmEdge: Bool) -> FrameEdit {
+        if Self.edgeCheck, showsFilmEdge, edit.appliesFilm, !edit.filmEdge.active { var e = edit; e.filmEdge.active = true; return e }
         guard !showsFilmEdge, edit.filmEdge.active || edit.dateBack.active || !edit.watermarks.isEmpty else { return edit }
         var e = edit
-        e.filmEdge.active = false
+        e.filmEdge.active = !edit.appliesFilm && edit.filmEdge.active
         e.dateBack.active = false
         e.watermarks = []
         return e
@@ -374,6 +378,7 @@ final class OpenFrameSession {
     /// compare (`revision(of:darkroom:)`).
     static func pageEdit(of frame: LibraryFrame) -> FrameEdit {
         var current = frame.edit.held(to: frame.originalSize)
+        current.resolveFilmOffEdge(eligible: frame.allowsEdgeOnly)
         if let pair = frame.pair {
             current = current.asPairLook
             pair.hold(&current.params)
@@ -494,9 +499,23 @@ final class OpenFrameSession {
 
     /// A page has taken the session up.
     func enter() {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("session enter")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         if holders == 0 {
             let now = Date()
             visit = Visit(began: now, edit: edit, settled: edit, pair: pair, settledPair: pair, clock: SurfaceClock(on: surface, at: now))
+            #if targetEnvironment(macCatalyst)
+            if developed == nil, let frame, let darkroom,
+               let last = Self.cachedCanvas(for: frame, edit: shownEdit, darkroom: darkroom) {
+                // Only a real develop of exactly this wire can take the native canvas path (including
+                // its geometry and live Layer 2). open() still opens the engine for subsequent edits.
+                setDeveloped(last.image, stamp: last.stamp)
+                pictureOf = shownEdit
+                rendered = shownEdit
+            }
+            #endif
             // A page taken up again: the layer is drawn on what the page shows until its develop lands.
             layer2.show(adjustments: edit.adjustments)
             showFinished(edit)
@@ -505,29 +524,69 @@ final class OpenFrameSession {
         holders += 1
     }
 
+    #if targetEnvironment(macCatalyst)
+    static func cachedCanvas(for frame: LibraryFrame, edit: FrameEdit, darkroom: EngineRouter) -> (image: UIImage, stamp: String)? {
+        guard let last = ThumbnailStore.shared.lastCanvas(frame.id),
+              last.source == darkroom.sourceKey(frame, edit: edit, longEdge: frame.previewDevelopLongEdge(edit)),
+              last.stamp == darkroom.stamp(frame, edit: edit, longEdge: frame.previewDevelopLongEdge(edit)) else { return nil }
+        return (last.image, last.stamp)
+    }
+
+    /// A RAW can be developable without a usable embedded picture. The browser keeps the old
+    /// page while this session makes its first canvas, then the destination takes the same holder.
+    func firstCanvasForSwitch() async -> Bool {
+        open()
+        while let bringing, !Task.isCancelled { await bringing.value }
+        if developed != nil { return true }
+        guard !Task.isCancelled, let id = asked?.id, case .finished = await scheduler.outcome(of: id) else { return false }
+        if developed == nil {
+            // The engine posts pixel delivery and job completion separately on the main queue.
+            await withCheckedContinuation { done in AfterFrame.run { done.resume() } }
+        }
+        return developed != nil
+    }
+    #endif
+
     /// A page has left. The last one out closes it: nothing of the frame's
     /// canvas work stays queued and the engine's session on it is given back.
     func leave() {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("session leave")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         guard holders > 0 else { return }
         holders -= 1
         guard holders == 0 else { return }
+        #if targetEnvironment(macCatalyst)
+        ThumbnailStore.shared.unpin(frameID)
+        #endif
         visit?.settling?.cancel()
         endHistoryTransaction()
         // What was read rather than set while the page was open (a placement solved, the frame picked on a pair)
         // is the cursor's state as the page leaves it: the next page's guard sees no change that is none.
         amendHistory()
-        settle()
-        if let visit {
+        if let visit, Log.store != nil {
             // The log's line for the visit: how long, what of the edit it touched, what it left changed,
             // and how long it spent on each surface.
             let now = Date()
-            Log.developVisit(frame, from: visit.edit, to: edit, pairFrom: visit.pair, pairTo: pair, touched: visit.touched,
-                             picked: visit.picked, seconds: now.timeIntervalSince(visit.began), pictures: visit.pictures,
-                             surfaces: visit.clock.logged(at: now), endedOn: visit.clock.surface)
+            let frame = frame, after = edit, pairAfter = pair
+            Self.visitLogQueue.async {
+                var touched = visit.touched
+                if visit.settled != after || visit.settledPair != pairAfter {
+                    touched.formUnion(Log.editChanges(from: visit.settled, to: after, ofPair: pairAfter != nil))
+                    touched.formUnion(Log.pairChanges(from: visit.settledPair, to: pairAfter))
+                }
+                Log.developVisit(frame, from: visit.edit, to: after, pairFrom: visit.pair, pairTo: pairAfter, touched: touched,
+                                 picked: visit.picked, seconds: now.timeIntervalSince(visit.began), pictures: visit.pictures,
+                                 surfaces: visit.clock.logged(at: now), endedOn: visit.clock.surface)
+            }
         }
         visit = nil
         close()
     }
+
+    // Log.developVisit encodes and compares two edit JSON trees even for an unedited visit.
+    private static let visitLogQueue = DispatchQueue(label: "com.spektralab.visit-log", qos: .utility)
 
     /// A visit to the page, for the log: when it began, the edit it began
     /// with, how many pictures the engine has made for it, and the settings
@@ -535,7 +594,7 @@ final class OpenFrameSession {
     /// what has differed from one pause to the next. On a half-frame pair,
     /// the piece beside its look (what a frame has for itself is the piece's),
     /// and the layers the visit picked.
-    private struct Visit {
+    private struct Visit: Sendable {
         var began: Date
         var edit: FrameEdit
         var pictures = 0
@@ -613,6 +672,10 @@ final class OpenFrameSession {
     /// reference device) or develop it again (0.24 s) instead of each opening the
     /// frame (0.5 s). Priced as what it is: a develop that decodes first.
     func open() {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("session open")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         guard !opened, let darkroom, darkroom.makesPictures, let frame else { return }
         opened = true
         // Nothing to develop from (an original that is away): nothing to measure.
@@ -720,19 +783,30 @@ final class OpenFrameSession {
         }
     }
 
-    /// The engine finished a develop of this page's.
-    func landed(_ image: UIImage, stamp: String) {
+    private func setDeveloped(_ image: UIImage, stamp: String) {
         let old = developed
         developed = DevelopedPicture(picture: RenderedPictures.shared.put(image),
                                      size: PixelSize(width: Int(image.size.width * image.scale), height: Int(image.size.height * image.scale)),
                                      stamp: stamp)
         developedImage = image
+        RenderedPictures.shared.remove(old?.picture)
+        #if targetEnvironment(macCatalyst)
+        ThumbnailStore.shared.unpin(frameID)
+        #endif
+    }
+
+    /// The engine finished a develop of this page's.
+    func landed(_ image: UIImage, stamp: String) {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("session land canvas")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
+        setDeveloped(image, stamp: stamp)
         // Its curve, in the same turn as the picture (`hdrLanded`).
         if let coming = hdrComing {
             hdrComing = nil
             if coming.stamp == stamp { takeCurve(coming.answer, stamp: stamp); hdrTaken &+= 1 }
         }
-        RenderedPictures.shared.remove(old?.picture)
         visit?.pictures += 1
         // The picture is of the edit whose develop has its stamp: the job in flight, the last one finished, or the edit
         // as it stands (a frame's kept develop); none of them known, the edit as it stands.
@@ -1101,6 +1175,7 @@ final class OpenFrameSession {
         // is scanned, not printed (`Stock.swift`, "the film decides"), and the
         // film's long edge is this photograph's (`FilmParams.heldToItsPhoto`).
         var next = wanted.held(to: frame?.originalSize ?? PixelSize(width: 0, height: 0))
+        if let frame { next.resolveFilmOffEdge(eligible: frame.allowsEdgeOnly) }
         if let pair = frame?.pair {
             next = next.asPairLook
             pair.hold(&next.params)
@@ -1461,6 +1536,11 @@ final class OpenFrameSession {
         notBrought = nil
         asked = nil
         askedSource = nil
+        #if targetEnvironment(macCatalyst)
+        if let developed, let developedImage, let renderedSource {
+            ThumbnailStore.shared.rememberCanvas(developedImage, frame: frameID, stamp: developed.stamp, source: renderedSource)
+        }
+        #endif
         renderedSource = nil
         measuring?.cancel(); measuring = nil
         fitting?.cancel(); fitting = nil
@@ -1828,6 +1908,10 @@ final class OpenFrameSession {
     }
 
     private func ask(_ frame: LibraryFrame, target: FrameEdit, layers: Set<ParamLayer>, opening: Bool) {
+        #if targetEnvironment(macCatalyst)
+        let perf = FilmLabPerfTour.begin("prepare canvas job")
+        defer { FilmLabPerfTour.end(perf) }
+        #endif
         // With a film edge the canvas is the film, not the picture, and is
         // priced as that (`FrameEdit.canvas`; a pair's piece, `LibraryFrame.canvas`).
         let canvas = frame.canvas(target)

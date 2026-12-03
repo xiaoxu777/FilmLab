@@ -22,6 +22,14 @@ enum FilmLabExportPreviewMotion {
     static var phoneExit: Animation { .easeOut(duration: phoneExitDuration) }
     // Reading time at the whole-phone pose, measured after motion has settled, in wall seconds.
     static let wholePhoneHold: Double = 6
+    // From preview arrival, then at the same wall-time interval. Pair with --filmlab-export-preview-near off
+    // to capture the first manual approach even when the interval exceeds the automatic hold.
+    @MainActor static let deviceClickInterval: Double? = {
+        guard FilmLabCheckCopy.isOne,
+              let seconds = FilmLabCheckArgs.value("--filmlab-export-device-click").flatMap(Double.init),
+              seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }()
     // Check-only launch stabilisation is wall time, independent of animation slow motion.
     static let launchGraceDuration: Double = 2
     static let coachDelay: Double = 0.4 * slow

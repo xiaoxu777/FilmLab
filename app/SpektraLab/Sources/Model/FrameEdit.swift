@@ -388,17 +388,24 @@ struct FrameEdit: Codable, Equatable, Sendable {
     /// **Apply Film Emulation** off (the owner, 2026-10-21: "just a on / off switch under film exposure
     /// called 'apply film emulation', and if that's toggled off, we simply grey out any film-related
     /// features in both develop and edit and the photos goes back to apple stock decode"): the frame
-    /// is Apple's own decode of its file, cut by its crop, with Edit on top — no film, no paper, no
-    /// engine (`EngineHost.digital`). What the film edge and the date back were is kept here while it
-    /// is off, and given back when it is on again (`setAppliesFilm`): every other film setting stays
-    /// where it was, unused. Nil — the film applies — for every edit before the switch existed.
+    /// is Apple's own decode of its file, cut by its crop, with Edit on top — no film, no paper.
+    /// **只加片边** (round 9, the owner: "要支持普通照片导入后添加片边的功能"): on an ordinary photo the film edge can be switched
+    /// on while the film is off, drawn round the untouched picture (`EdgeOnlyComposite`); the date back is kept
+    /// here and given back when the film is on again (`setAppliesFilm`). Nil — the film applies — for every edit
+    /// before the switch existed.
     var filmOff: FilmOff? = nil
+
+    /// A page resolves paste eligibility in its commit. Remember the recipient’s film switch until then.
+    enum FilmBeforePaste: Equatable, Sendable { case on, off(FilmOff) }
+    var filmBeforePaste: FilmBeforePaste?   // Transaction-local, never encoded.
 
     struct FilmOff: Codable, Equatable, Sendable {
         /// The keys as they are written: renaming a property must not move its key.
-        enum CodingKeys: String, CodingKey { case filmEdgeActive = "filmEdgeActive", dateBackActive = "dateBackActive" }
+        enum CodingKeys: String, CodingKey { case filmEdgeActive = "filmEdgeActive", dateBackActive = "dateBackActive", liveEdgeVersion = "liveEdgeVersion" }
         var filmEdgeActive: Bool
         var dateBackActive: Bool
+        /// Absent on old saves. Only version 1 records an explicit edge-only switch.
+        var liveEdgeVersion: Int? = 0
     }
 
     /// **Enable HDR** (the owner, 2026-11-03: a per-image toggle, chosen over an app-wide switch;
@@ -490,11 +497,36 @@ struct FrameEdit: Codable, Equatable, Sendable {
     /// Whether the film is applied: the switch's state.
     var appliesFilm: Bool { filmOff == nil }
 
-    /// The switch moved: off keeps the film edge's and the date back's own switches and turns both off
-    /// (the engine draws them, and no engine runs); on puts them back as they were.
+    /// Resolve the saved choice once the frame's original type is known (also after a paste).
+    mutating func resolveFilmOffEdge(eligible: Bool) {
+        if let prior = filmBeforePaste {
+            filmBeforePaste = nil
+            if !eligible {
+                switch prior {
+                case .on: filmOff = nil
+                case .off(let suspended): filmOff = suspended
+                }
+            }
+        }
+        guard var off = filmOff else { return }
+        if !eligible && off.liveEdgeVersion == 1 {
+            off.filmEdgeActive = filmEdge.active
+            off.liveEdgeVersion = 0
+        }
+        if off.liveEdgeVersion != 1 { filmEdge.active = false }
+        dateBack.active = false
+        filmOff = off
+    }
+
+    /// Only an explicit edge switch (or an edge-only paste) releases the suspended switch.
+    mutating func setFilmEdgeActive(_ on: Bool) {
+        if on, filmOff != nil { filmOff?.liveEdgeVersion = 1 }
+        filmEdge.active = on
+    }
+
     mutating func setAppliesFilm(_ on: Bool) {
         if on, let off = filmOff {
-            filmEdge.active = off.filmEdgeActive
+            if off.liveEdgeVersion != 1 { filmEdge.active = off.filmEdgeActive }
             dateBack.active = off.dateBackActive
             filmOff = nil
         } else if !on, filmOff == nil {
@@ -539,6 +571,11 @@ struct FrameEdit: Codable, Equatable, Sendable {
         rawExposureFacts = try c.decodeIfPresent(RawExposureFacts.self, forKey: .rawExposureFacts)
         printCrop = try c.decodeIfPresent(Geometry.self, forKey: .printCrop) ?? .default
         filmOff = try c.decodeIfPresent(FilmOff.self, forKey: .filmOff)
+        if filmOff != nil { dateBack.active = false }
+        if let off = filmOff, off.liveEdgeVersion != 1 {
+            filmEdge.active = false
+            filmOff?.liveEdgeVersion = 0
+        }
         hdrChoice = try c.decodeIfPresent(Bool.self, forKey: .hdr)
         params.yieldsToHDR = hdrChoice == true      // an initialiser's own assignment runs no observer
         hdrPeakStops = try c.decodeIfPresent(Double.self, forKey: .hdrPeak)

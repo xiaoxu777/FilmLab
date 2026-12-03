@@ -83,7 +83,10 @@ extension LibraryFrame {
     /// its preview size is its frame's, `DoubleKeeping`'s `ownSize`).
     func canvas(_ edit: FrameEdit) -> PixelSize {
         if let double { return double.canvas(piece: previewSize, look: edit) }
-        guard let pair else { return edit.canvas(preview: previewSize) }
+        guard let pair else {
+            if usesEdgeOnly(edit) { return previewEdgeCanvas(edit) }
+            return edit.canvas(preview: previewSize)
+        }
         return pair.canvas(piece: previewSize, look: edit)
     }
 }

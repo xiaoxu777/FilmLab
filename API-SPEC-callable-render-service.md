@@ -1756,6 +1756,17 @@ burn — is matched, except that this engine's 120 edge print sits ~1.5–2.5 mm
 already orange-brown, so the print stays legible through it at amounts 1 and 2 (seen) rather than being swallowed; the colour is the print stage's, and was not retuned (AGENTS.md: do not pollute the
 material model).
 
+### 21.10 Custom perforation light
+
+| field | path | type | default | values |
+|---|---|---|---|---|
+| `overscan_holes_rgb` | `film_render.overscan.holes_rgb` | str | `""` | Empty uses `overscan_holes`. Otherwise use `#RRGGBB` with exactly six hexadecimal digits, in either case. |
+
+The field is native-only, SHOOT and non-live. The tint is display-referred sRGB. The scan decodes the sRGB
+transfer function and converts from D65 to the selected linear output RGB space, using CAT02 when the white
+points differ. The lit-hole shoulder and flare apply when the tint's sRGB relative luminance exceeds 0.18.
+Darker tints use the black-backing path and keep their colour inside the perforations.
+
 ## 22. `spk_trim_pool` — the render pool given back on the host's word (2026-11-13, branch `mac/memory-16gb-2026-11-13`)
 
 ```c

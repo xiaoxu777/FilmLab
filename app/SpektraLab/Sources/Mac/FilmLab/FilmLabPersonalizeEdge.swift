@@ -39,6 +39,7 @@ struct FilmLabEdgeSection: View, Equatable {
     private var edge: FilmEdgeSettings { edit.filmEdge }
     private var controlEdit: FrameEdit { frozen ? edit : session.edit }
     private var appliesFilm: Bool { edit.appliesFilm }
+    private var canPlace: Bool { appliesFilm || (frame.usesEdgeOnly(edit) && edge.edgeOnlyFit == .fill) }
     private var pro: Bool { !FeatureFlags.simpleWindow }
 
     @State private var diceTurns = 0.0
@@ -59,9 +60,10 @@ struct FilmLabEdgeSection: View, Equatable {
 
     var body: some View {
         FilmLabPersonalizeSection(title: L("Film Edge"), symbol: "film",
-                                  value: edge.format.everydayName + Fmt.dot + edge.view.everydayLabel,
-                                  isOn: Binding(get: { controlEdit.filmEdge.active && controlEdit.appliesFilm }, set: { setFilmEdge($0) }),
-                                  enabled: appliesFilm, id: "film-edge") {
+                                  value: appliesFilm ? edge.format.everydayName + Fmt.dot + edge.view.everydayLabel : L("Original · edge only"),
+                                  offValue: frame.rawEdgeSource && !appliesFilm ? L("Turn on film for RAW edges.") : nil,
+                                  isOn: Binding(get: { controlEdit.filmEdge.active && (controlEdit.appliesFilm || frame.allowsEdgeOnly) }, set: { setFilmEdge($0) }),
+                                  enabled: appliesFilm || frame.allowsEdgeOnly, id: "film-edge") {
             VStack(alignment: .leading, spacing: 12) {
                 FilmLabPersonalizeLabel(L("Camera"))
                 Group {
@@ -78,8 +80,11 @@ struct FilmLabEdgeSection: View, Equatable {
                     }
                 }
                 styleGrid
+                if frame.usesEdgeOnly(edit) { fitChoice }
                 direction
                 anotherCamera
+                // 普通版's hole colour and edge number (round 9); 专业版 has them in 更多细节.
+                if !pro { FilmLabEdgeRollCard(session: session, edit: controlEdit) }
                 HStack(spacing: 10) {
                     FilmLabPersonalizeLabel(L("Show"))
                     // Greyed where the format draws one view whatever is kept (135 Full Width: Strip).
@@ -105,11 +110,34 @@ struct FilmLabEdgeSection: View, Equatable {
                         .accessibilityIdentifier("filmlab.personalize.edge.scan")
                         .id("filmlab.personalize.walk.scan")
                 }
-                more
+                if pro || canPlace { more }
             }
             .padding(.horizontal, 16)
         }
-        .task(id: frame.id) { await FilmLabPersonalizeCheck.applyEdge(session, frame: frame, body: settings.bodySeed) }
+        .task(id: frame.id) {
+            if FilmLabCheckCopy.isOne { await FilmLabPersonalizeCheck.applyEdge(session, frame: frame, body: settings.bodySeed) }
+        }
+    }
+
+    private var fitChoice: some View {
+        HStack(spacing: 4) {
+            ForEach(EdgeOnlyFit.allCases, id: \.self) { fit in
+                let selected = controlEdit.filmEdge.edgeOnlyFit == fit
+                Button { session.change { $0.filmEdge.edgeOnlyFit = fit } } label: {
+                    Text(fit == .fill ? L("Fill") : L("Whole"))
+                        .font(Theme.Font.ui(14, .semibold))
+                        .foregroundStyle(selected ? Theme.text : Theme.secondaryText)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(selected ? Theme.card : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("filmlab.personalize.edge.fit." + fit.rawValue)
+            }
+        }
+        .padding(3)
+        .background(Theme.card.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
     }
 
     // MARK: 换一台相机
@@ -328,15 +356,17 @@ struct FilmLabEdgeSection: View, Equatable {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("filmlab.personalize.edge.more")
                 }
-                Spacer(minLength: 0)
-                Button { router.show(.crop(frame.id)) } label: {
-                    Label(L("Move the picture"), systemImage: "crop").font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
-                        .padding(.horizontal, 10).frame(height: 26)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .contentShape(Rectangle())
+                if canPlace {
+                    Spacer(minLength: 0)
+                    Button { router.show(appliesFilm ? .crop(frame.id) : .filmEdge(frame.id, .frame)) } label: {
+                        Label(L("Move the picture"), systemImage: "crop").font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("filmlab.personalize.edge.framing")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("filmlab.personalize.edge.framing")
             }
             FilmLabFoldBody(open: pro && detailsShown) {
                 FilmLabStagedRow(order: FilmLabColumnMount.formatRows + 5,
@@ -373,7 +403,7 @@ struct FilmLabEdgeSection: View, Equatable {
             e.filmEdge.cameraSeed = body
             if e.filmEdge.format.is120 { e.filmEdge.perforation = FilmEdgePerforation.starting(stockID: e.params.filmStock) }
         }
-        e.filmEdge.active = on
+        e.setFilmEdgeActive(on)
     }
 
     private func pick(_ format: FilmEdgeFormat) {

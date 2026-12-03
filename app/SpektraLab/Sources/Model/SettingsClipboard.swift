@@ -215,8 +215,10 @@ enum ClipboardGroup: String, CaseIterable, Codable, Sendable, Identifiable {
 struct SettingsClip: Codable, Equatable, Sendable {
     /// The keys as they are written: renaming a property must not move its key.
     enum CodingKeys: String, CodingKey {
-        case groups = "groups", settings = "settings", sourceName = "sourceName", sourceAspect = "sourceAspect"
+        case groups = "groups", settings = "settings", sourceName = "sourceName", sourceAspect = "sourceAspect", edgeOnly = "edgeOnly"
     }
+    private(set) var edgeOnly = false
+    private var recipientAllowsEdgeOnly: Bool?    // Only set on a clip for identified recipients.
     var groups: Set<ClipboardGroup>
     /// The source frame's settings when it was copied.
     var settings: FrameEdit
@@ -234,16 +236,24 @@ struct SettingsClip: Codable, Equatable, Sendable {
     init(groups: Set<ClipboardGroup>, settings: FrameEdit, sourceName: String, sourceAspect: Double? = nil) {
         self.groups = ClipboardGroup.expanded(groups)
         self.settings = Self.withoutLayers(settings)
+        edgeOnly = self.groups.contains(.filmEdgeAndDateBack) && settings.filmOff?.liveEdgeVersion == 1 && settings.filmEdge.active
         self.sourceName = sourceName
         self.sourceAspect = sourceAspect
     }
 
+    /// Plain edge pastes keep the recipient's film switch, including on RAWs and composite frames.
+    func forRecipient(allowsEdgeOnly: Bool) -> Self {
+        var clip = self
+        clip.recipientAllowsEdgeOnly = allowsEdgeOnly
+        return clip
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        groups = ClipboardGroup.expanded(try c.decode(Set<ClipboardGroup>.self, forKey: .groups))
-        settings = Self.withoutLayers(try c.decode(FrameEdit.self, forKey: .settings))
-        sourceName = try c.decode(String.self, forKey: .sourceName)
-        sourceAspect = try c.decodeIfPresent(Double.self, forKey: .sourceAspect)
+        try self.init(groups: c.decode(Set<ClipboardGroup>.self, forKey: .groups),
+                      settings: c.decode(FrameEdit.self, forKey: .settings), sourceName: c.decode(String.self, forKey: .sourceName),
+                      sourceAspect: c.decodeIfPresent(Double.self, forKey: .sourceAspect))
+        edgeOnly = try c.decodeIfPresent(Bool.self, forKey: .edgeOnly) ?? edgeOnly
     }
 
     func encode(to encoder: Encoder) throws {
@@ -251,6 +261,7 @@ struct SettingsClip: Codable, Equatable, Sendable {
         try c.encode(ClipboardGroup.stored(groups), forKey: .groups)
         try c.encode(Self.withoutLayers(settings), forKey: .settings)
         try c.encode(sourceName, forKey: .sourceName)
+        if edgeOnly { try c.encode(true, forKey: .edgeOnly) }
         try c.encodeIfPresent(sourceAspect, forKey: .sourceAspect)
     }
 
@@ -284,8 +295,15 @@ struct SettingsClip: Codable, Equatable, Sendable {
     func applied(to target: FrameEdit, picture: PixelSize) -> FrameEdit {
         // A picture of no size yet (a frame not probed) has no shape to place the film on: the turn travels
         // as it was copied, as it did before the turn was placed (PixelSize.aspect reads 1 at 0 x 0).
-        guard picture.width > 0, picture.height > 0 else { return written(to: target, shown: nil) }
-        return written(to: target, shown: Self.shownAspect(picture, quarterTurns: target.geometry.quarterTurns))
+        let shown = picture.width > 0 && picture.height > 0 ? Self.shownAspect(picture, quarterTurns: target.geometry.quarterTurns) : nil
+        var pasted = written(to: target, shown: shown)
+        if let recipientAllowsEdgeOnly {
+            pasted.resolveFilmOffEdge(eligible: recipientAllowsEdgeOnly)
+        } else if edgeOnly && groups.contains(.filmEdgeAndDateBack) {
+            // The page supplies eligibility in resolveFilmOffEdge, in this same undo transaction.
+            pasted.filmBeforePaste = target.filmOff.map(FrameEdit.FilmBeforePaste.off) ?? .on
+        }
+        return pasted
     }
 
     /// The picture's shape as the user has it: turned, not cropped (`FilmEdgeFlow.pictureAspect`).
@@ -356,6 +374,8 @@ struct SettingsClip: Codable, Equatable, Sendable {
             // The film and its date travel; the picture's place in the gate
             // is this frame's own, as a crop is, and a frame keeps its body.
             let (framing, body) = (out.filmEdge.framing, out.filmEdge.cameraSeed)
+            let live = edgeOnly && recipientAllowsEdgeOnly != false
+            if live { out.setAppliesFilm(false) }
             out.filmEdge = s.filmEdge // Includes scan (nil is Natural) and its editable fog/leaks.
             // And the film lies the way *this* picture does (the owner, 2026-11-05: an upright
             // picture's film edge pasted onto a wide one came out upright). What travels is the
@@ -364,6 +384,10 @@ struct SettingsClip: Codable, Equatable, Sendable {
             out.filmEdge.framing = out.filmEdge.format == target.filmEdge.format && out.filmEdge.turn == target.filmEdge.turn ? framing : nil
             if body > 0 { out.filmEdge.cameraSeed = body }
             out.dateBack = s.dateBack
+            if live {
+                out.setFilmEdgeActive(true)
+                out.dateBack.active = false
+            }
         }
         if groups.contains(.filmExposure) {
             let meterChanged = out.params.autoExposure != s.params.autoExposure || out.params.autoExposureMethod != s.params.autoExposureMethod

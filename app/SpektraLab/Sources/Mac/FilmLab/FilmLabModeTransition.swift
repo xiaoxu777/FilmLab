@@ -99,6 +99,8 @@ final class FilmLabModeRequest: NSObject {
     private var commit: (() -> Void)?
 
     func ask(_ mode: WorkspaceMode, reduce: Bool, commit: @escaping () -> Void) {
+        let perf = FilmLabPerfTour.begin("mode request")
+        defer { FilmLabPerfTour.end(perf) }
         generation += 1
         let token = generation
         link?.invalidate()
@@ -131,10 +133,10 @@ final class FilmLabModeRequest: NSObject {
         let action = commit; commit = nil
         let token = generation
         // Flush the pill's already submitted drawing, never any photo-flight transaction.
-        CATransaction.flush()
+        FilmLabPerfTour.mark("flush mode transaction") { CATransaction.flush() }
         DispatchQueue.main.async { [weak self] in
             guard self?.generation == token else { return }
-            action?()
+            FilmLabPerfTour.mark("commit mode") { action?() }
         }
     }
 }

@@ -137,27 +137,32 @@ struct FilmEdgeColumn: View {
     // MARK: 片边 Film Edge
 
     /// The section's controls are live with the film edge on and the film applied.
-    private var edgeLive: Bool { edge.active && appliesFilm }
+    private var edgeLive: Bool { edge.active && (appliesFilm || frame.allowsEdgeOnly) }
 
     private var filmEdgeSection: some View {
         VStack(spacing: 0) {
             ColumnSectionHeader(title: L("Film Edge"), folded: prefs.filmEdgeCollapsed,
                                 id: "film-edge", toggleFold: { prefs.filmEdgeCollapsed.toggle() }) {
-                SpkToggle(isOn: Binding(get: { edge.active }, set: { setFilmEdge($0) }), size: .compact)
-                    .rowEnabled(appliesFilm)
+                SpkToggle(isOn: Binding(get: { edgeLive }, set: { setFilmEdge($0) }), size: .compact)
+                    .rowEnabled(appliesFilm || frame.allowsEdgeOnly)
                     .accessibilityLabel(L("Film Edge"))
                     .accessibilityIdentifier("v5.develop.film-edge")
+            }
+            if !appliesFilm, frame.rawEdgeSource {
+                Text(L("Turn on film for RAW edges.")).font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
             }
             if !prefs.filmEdgeCollapsed {
                 VStack(spacing: 0) {
                     // Mac (2026-10-25): the picture is placed under the gate in Develop's crop, whose crop box
                     // the gate replaces while the film edge is on (`CropScreen`'s `filmStage`).
-                    HStack {
-                        TextButton(title: L("Adjust Framing"), color: Theme.accent, font: Theme.Font.ui(12.5, .semibold)) { router.show(.crop(frame.id)) }
-                            .accessibilityIdentifier("v5.develop.film-edge.framing")
-                        Spacer(minLength: 0)
+                    if appliesFilm {
+                        HStack {
+                            TextButton(title: L("Adjust Framing"), color: Theme.accent, font: Theme.Font.ui(12.5, .semibold)) { router.show(.crop(frame.id)) }
+                                .accessibilityIdentifier("v5.develop.film-edge.framing")
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
                     }
-                    .padding(.horizontal, 16)
                     FilmStepPanel(frame: frame, draft: draft, width: width, pick: pick)
                     EdgeStepPanel(film: model.filmEdge(for: frame, edit: session.edit, forcing: true), draft: draft,
                                   tool: .constant(.gate), width: width, editing: editing, changed: {}, flat: true)
@@ -179,7 +184,7 @@ struct FilmEdgeColumn: View {
                 e.filmEdge.cameraSeed = body
                 if e.filmEdge.format.is120 { e.filmEdge.perforation = FilmEdgePerforation.starting(stockID: e.params.filmStock) }
             }
-            e.filmEdge.active = on
+            e.setFilmEdgeActive(on)
         }
     }
 

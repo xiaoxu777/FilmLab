@@ -104,7 +104,7 @@ struct FilmLabPersonalizeColumn: View {
 
     private var foldStates: [Bool] {
         let e = edit
-        return [e.appliesFilm && e.filmEdge.active,
+        return [(e.appliesFilm || frame.allowsEdgeOnly) && e.filmEdge.active,
                 e.appliesFilm && e.dateBack.active && !FilmEdgeOptions.printsNothing(e.dateBack, e.filmEdge),
                 e.watermarks.contains { $0.on } || watermarkTyping,
                 !FeatureFlags.simpleWindow && edgeMore]
@@ -371,9 +371,11 @@ struct FilmLabPersonalizeBatchRow: View {
                         .font(Theme.Font.note).foregroundStyle(Theme.dim).lineLimit(1).minimumScaleFactor(0.85)
                 }
                 Spacer(minLength: 8)
-                Button(done ? L("Applied") : L("Apply")) { apply(others) }
+                Button(done ? L("Applied") : L("Apply")) {
+                    done = Self.putOnOthers(session.edit, from: frame, ids: ids, model: model)
+                }
                     .buttonStyle(FilmLabPanelButtonStyle(primary: !done))
-                    .disabled(done)
+                    .disabled(done || MacLibraryBrowser.shared.allSelectionPending)
                     .accessibilityIdentifier("filmlab.personalize.to-all")
             }
             .padding(.horizontal, 16)
@@ -389,23 +391,52 @@ struct FilmLabPersonalizeBatchRow: View {
         }
     }
 
-    /// The library's own paste (its history steps, its previews developed again), with a clip of these three groups in
-    /// the clipboard's place for the length of the call: what the person copied is put back at once.
-    private func apply(_ others: [LibraryFrame.ID]) {
-        let edit = session.edit
+    /// Each recipient's film switch and personalization settings travel in the same undoable paste.
+    @MainActor
+    static func putOnOthers(_ edit: FrameEdit, from frame: LibraryFrame, ids: [LibraryFrame.ID], model: AppServices) -> Bool {
         var groups: Set<ClipboardGroup> = [.filmEdgeAndDateBack]
         if ClipboardGroup.offered.contains(.watermark) { groups.insert(.watermark) }
         let clip = SettingsClip(groups: groups, settings: edit, sourceName: frame.fileName,
                                 sourceAspect: SettingsClip.shownAspect(frame.originalSize, quarterTurns: edit.geometry.quarterTurns))
         let store = MacLibraryUI.store(model)
-        let wanted = Set(others)
+        let wanted = Set(ids.filter { $0 != frame.id })
         let rows = store.images.filter { $0.develop.map { wanted.contains($0.frameID) } ?? false }
-        guard !rows.isEmpty else { return }
-        let held = model.library.clipboard
-        model.library.clipboard = clip
-        MacLibraryActions.shared.pasteSettings(onto: rows, store: store, model: model)
-        model.library.clipboard = held
-        done = true
+        guard !rows.isEmpty, !MacLibraryBrowser.shared.allSelectionPending else { return false }
+        let order = Self.counting(edit, ids: ids, from: frame.id)
+        if let order {
+            for row in rows {
+                guard let id = row.develop?.frameID, let step = order[id] else { continue }
+                var one = clip
+                // The recipient keeps its stock; count positions its own edge can print.
+                let stock = model.library.frame(id)?.edit.params.filmStock ?? edit.params.filmStock
+                one.settings.filmEdge = edit.filmEdge.roll(stockID: stock).counted(edit.filmEdge, by: step)
+                MacLibraryActions.shared.pasteSettings(onto: [row], store: store, model: model, clip: one)
+            }
+        } else {
+            MacLibraryActions.shared.pasteSettings(onto: rows, store: store, model: model, clip: clip)
+        }
+        return true
+    }
+
+    /// Each picture's place against this one in the batch's order, when this one's edge carries a chosen number;
+    /// nil when every picture gets the same (自动, or a format without numbers).
+    static func counting(_ edit: FrameEdit, ids: [LibraryFrame.ID], from here: LibraryFrame.ID) -> [LibraryFrame.ID: Int]? {
+        guard edit.filmEdge.active, edit.filmEdge.frameNumber > 0, edit.filmEdge.format.rollFrames != nil,
+              let at = ids.firstIndex(of: here) else { return nil }
+        var order: [LibraryFrame.ID: Int] = [:]
+        for (i, id) in ids.enumerated() where id != here && order[id] == nil { order[id] = i - at }
+        return order
+    }
+}
+
+extension SettingsClip {
+    /// Closed frames have no page commit to resolve a paste. Keep bulk history and preview scheduling.
+    @MainActor func pasteOntoLibrary(_ ids: Set<LibraryFrame.ID>, model: AppServices) -> [LibraryFrame.ID] {
+        guard edgeOnly else { return model.pasteOntoLibrary(self, onto: ids) }
+        let batches = Dictionary(grouping: ids) { model.library.frame($0)?.allowsEdgeOnly == true }
+        return batches.flatMap { eligible, ids in
+            model.pasteOntoLibrary(forRecipient(allowsEdgeOnly: eligible), onto: Set(ids))
+        }
     }
 }
 

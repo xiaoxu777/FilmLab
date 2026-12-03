@@ -385,13 +385,16 @@ final class EngineRouter {
 
     /// The whole wire for a develop of `edit` on `frame`: the edit's own
     /// words, and the frame's side of a film edge and a date (`FilmWire`).
-    private func wire(_ frame: LibraryFrame, edit: FrameEdit, longEdge: Int?) -> [String: ParamValue] {
+    private func wire(_ frame: LibraryFrame, edit: FrameEdit, longEdge: Int?, edge: ExportPlan.Edge? = nil) -> [String: ParamValue] {
         // Apply Film Emulation off: no engine, and nothing of the film in what the picture is.
         // A piece made of frames is always the film's: its light is added, or laid, before the engine.
         guard edit.appliesFilm || frame.isComposite else {
             // 应用胶片模拟 off: the 场景 layers are the host's (`SceneLayerHost`, RFC-052 §6.5), on the decode cut by the
             // frame's whole geometry; their stamp names them here, so a layer's change is another picture.
             var digital = Self.digitalWire(edit)
+            if frame.usesEdgeOnly(edit) {
+                digital.merge(EdgeOnlyComposite.stampFields(frame, edit: edit, bodySeed: bodySeed(), layout: edge)) { _, border in border }
+            }
             if let ask = sceneAsk(frame, edit: edit, longEdge: longEdge, cut: edit.geometry) { digital["scene_layers"] = .string(ask.stamp) }
             return digital
         }
@@ -421,7 +424,13 @@ final class EngineRouter {
     /// is a path that built the wire and forgot the ask (the full render's, until 2026-11-16): it is not registered, so its
     /// job is not submitted — said in the log once, rather than a decode of the whole original the engine then refuses.
     /// A check counts them (`unhandedSceneSets`).
-    private func hand(_ host: EngineHost, _ job: RenderJob, _ request: EngineHost.Request) -> Bool {
+    private func hand(_ host: EngineHost, _ job: RenderJob, _ input: EngineHost.Request, edge: EdgeOnlyComposite? = nil) -> Bool {
+        var request = input
+        if request.wire["edge_only"] != nil {
+            guard let edge, request.digital != nil else { return false }
+            request.edgeOnly = edge
+            request.turnsAfter = edge.geometry.extraTurns
+        }
         guard request.carriesItsSceneSet else {
             var named = ""
             if case .string(let s) = request.wire["scene_layers"] { named = s }
@@ -460,6 +469,9 @@ final class EngineRouter {
         if let pair = frame.pair { return sourceKey(pair, frames: held(by: pair), look: edit, longEdge: longEdge) }
         #if SPK_ENGINE
         guard host != nil, let source = frame.developSource else { return nil }
+        if frame.usesEdgeOnly(edit) {
+            return frame.previewEdge(edit, longEdge: longEdge ?? frame.previewSize.longEdge, bodySeed: bodySeed())?.sourceKey
+        }
         // 水印's 底片 marks are in the source the engine is handed (`EngineHost.Request.sourceKey`, the same word).
         let base = WatermarkComposite.Base(edit, isComposite: false).map { $0.sourceWord(wire: wire(frame, edit: edit, longEdge: longEdge)) } ?? ""
         return EngineHost.Request.sourceKey(source: source, isRAW: frame.developsFromRAW, decode: edit.decode,
@@ -518,12 +530,13 @@ final class EngineRouter {
         request.base = base
         request.keepsBaseSource = purpose == .canvas && keepsBaseSource
         // The 场景 layers the wire names, captured with the rest (`wire` put their stamp in it).
-        request.sceneLayers = sceneAsk(frame, edit: edit, longEdge: longEdge, cut: cut)
-        if !edit.appliesFilm { request.digital = cut ?? edit.geometry }
+        request.sceneLayers = sceneAsk(frame, edit: edit, longEdge: longEdge, cut: edit.appliesFilm ? cut : edit.geometry)
+        if !edit.appliesFilm { request.digital = frame.usesEdgeOnly(edit) ? edit.geometry : cut ?? edit.geometry }
         // The page's canvas asks for Enable HDR's curve with a develop where its HDR is drawn (`curveWithDevelop`);
         // otherwise the page asks once the edit settles (`OpenFrameSession.askCurve`), not with every develop.
         if purpose == .canvas, Self.curveWithDevelop(edit) { request.hdrCurve = HDRSessionCurve.request(for: edit) }
-        guard hand(host, job, request) else { return false }
+        let edge = frame.usesEdgeOnly(edit) ? frame.previewEdge(edit, longEdge: longEdge ?? frame.previewSize.longEdge, bodySeed: bodySeed()) : nil
+        guard hand(host, job, request, edge: edge) else { return false }
         return true
         #else
         return true
@@ -1146,13 +1159,14 @@ final class EngineRouter {
             guard hand(host, job, request) else { return false }
             return true
         }
+        guard !plan.unavailable else { return false }
         let wire = exportWire(frame, plan: plan, full: job.tier == .full)
         var request = EngineHost.Request(frameID: frame.id, source: source, isRAW: isRAW, decode: edit.decode,
                                          longEdge: plan.decodeLongEdge, cut: plan.cut, wire: wire,
                                          turnsAfter: plan.turnsAfter, stamp: "", purpose: .export(order))
         request.lens = isRAW ? LensResolver.current(source, fileName: frame.fileName, decode: edit.decode) : nil
         request.scanFinish = scanFinish(edit, wire: wire)
-        request.sceneLayers = sceneAsk(frame, edit: edit, longEdge: plan.decodeLongEdge, cut: plan.cut)
+        request.sceneLayers = sceneAsk(frame, edit: edit, longEdge: plan.decodeLongEdge, cut: plan.edgeOnly == nil ? plan.cut : edit.geometry)
         // Enable HDR (the export round, D8): the file's map is of the curve this render's own session gives
         // (`HDRSessionCurve`, asked after the render as the canvas asks), and a slide's of its second rendition.
         if order.gainMap, edit.appliesFilm {
@@ -1162,13 +1176,13 @@ final class EngineRouter {
         // The page's zoom may have kept this very render (`FullRender`): then it is the export's — not with a map,
         // whose curve (or second rendition) needs the session a kept render has not.
         if job.tier == .full, !order.gainMap { request.fullRender = fullAsk(frame, plan: plan, source: source, isRAW: isRAW, lens: request.lens) }
-        if !edit.appliesFilm { request.digital = plan.cut ?? (plan.engineCuts ? edit.geometry : .default) }
+        if !edit.appliesFilm { request.digital = plan.cut ?? (plan.engineCuts || plan.edgeOnly != nil ? edit.geometry : .default) }
         // 水印's 成片 marks, laid over the finished picture last (`WatermarkRules.finished`: a single photograph's own;
         // a pair's and a double's requests above carry none).
         request.watermarks = WatermarkRules.finished(edit, isComposite: frame.isComposite)
         // And its 底片 marks, laid into the export's own decode, in place, before the engine (`EngineHost.decode`).
         request.base = WatermarkComposite.Base(edit, isComposite: frame.isComposite)
-        guard hand(host, job, request) else { return false }
+        guard hand(host, job, request, edge: EdgeOnlyComposite.export(plan, frame: frame)) else { return false }
         return true
         #else
         return true
@@ -1187,6 +1201,7 @@ final class EngineRouter {
     private func exportWire(_ frame: LibraryFrame, plan: ExportPlan, full: Bool) -> [String: ParamValue] {
         let edit = frame.edit
         // Below the full tier the engine renders its `live` tier at the size it is told.
+        if let edge = plan.edgeOnly { return wire(frame, edit: edit, longEdge: plan.decodeLongEdge, edge: edge) }
         var wire = wire(frame, edit: edit, longEdge: full ? nil : plan.decodeLongEdge)
         if !edit.filmEdge.effective, !plan.engineCuts {
             for field in Geometry.default.wire { wire[field.name] = field.value }
@@ -1207,7 +1222,7 @@ final class EngineRouter {
     /// and nothing that is made after it (Edit's layer, its crop, the file's
     /// colour space). Nil for a half-frame pair, and where nothing is kept.
     func fullAsk(_ frame: LibraryFrame, plan: ExportPlan, source: URL, isRAW: Bool, lens given: LensResolution? = nil) -> FullRender.Ask? {
-        guard !frame.isComposite, makesPictures, let folder = originals?.copies.proxyFolder else { return nil }
+        guard !plan.unavailable, !frame.isComposite, makesPictures, let folder = originals?.copies.proxyFolder else { return nil }
         let wire = exportWire(frame, plan: plan, full: true)
         // The answer the kept render is decoded with (`prepareFullView` hands it on): the stamp names it.
         let lens = given ?? (isRAW ? LensResolver.current(source, fileName: frame.fileName, decode: frame.edit.decode) : nil)
@@ -1235,10 +1250,10 @@ final class EngineRouter {
         // The 场景 layers the wire names (`exportWire` put their stamp in it), as an export at Full carries them: without
         // them the engine refused every full render of a frame with a 场景 layer (2026-11-16, "Full size unavailable"),
         // and Apple's decode made it with none.
-        request.sceneLayers = sceneAsk(frame, edit: frame.edit, longEdge: plan.decodeLongEdge, cut: plan.cut)
-        if !frame.edit.appliesFilm { request.digital = plan.cut ?? (plan.engineCuts ? frame.edit.geometry : .default) }
+        request.sceneLayers = sceneAsk(frame, edit: frame.edit, longEdge: plan.decodeLongEdge, cut: plan.edgeOnly == nil ? plan.cut : frame.edit.geometry)
+        if !frame.edit.appliesFilm { request.digital = plan.cut ?? (plan.engineCuts || plan.edgeOnly != nil ? frame.edit.geometry : .default) }
         request.base = WatermarkComposite.Base(frame.edit, isComposite: false)
-        return hand(host, job, request)
+        return hand(host, job, request, edge: EdgeOnlyComposite.export(plan, frame: frame))
         #else
         return false
         #endif

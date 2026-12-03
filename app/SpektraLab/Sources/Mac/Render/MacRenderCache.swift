@@ -126,6 +126,8 @@ final class MacRenderCache {
     /// host: a host's going (`id` nil) is heard only from the host that spoke last — SwiftUI may bring the
     /// next one before the last one has gone.
     func developing(_ id: LibraryFrame.ID?, strip: @escaping () -> [LibraryFrame.ID], host: UUID? = nil) {
+        let perf = FilmLabPerfTour.begin("cache change frame")
+        defer { FilmLabPerfTour.end(perf) }
         if let host {
             if id == nil, self.host != nil, self.host != host { return }
             self.host = id == nil ? nil : host
@@ -200,7 +202,10 @@ final class MacRenderCache {
 
     /// The next prefetch, if one is due: inspecting, nothing under way, the current frame's own render here.
     func consider() {
-        guard let model, inspecting, prefetch == nil, let current, model.darkroom.makesPictures else { return }
+        let perf = FilmLabPerfTour.begin("cache prefetch admission")
+        defer { FilmLabPerfTour.end(perf) }
+        guard policy.prefetchesNeighbours, let model, inspecting, prefetch == nil, let current,
+              model.darkroom.makesPictures else { return }
         if let (_, m) = made(current), FullRenderJobs.reader(m) == nil { return }      // the current one first
         let around = neighbours(of: current)
         for id in around {

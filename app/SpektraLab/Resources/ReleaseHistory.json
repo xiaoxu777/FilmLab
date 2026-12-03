@@ -1,0 +1,128 @@
+[
+  {
+    "version": "2.7.1",
+    "date": "2026-12-02",
+    "notes": {
+      "zh-Hans": [
+        "新增匿名使用统计：只统计打开次数和用了哪些功能，不包含照片和文件名",
+        "可以在 设置 › 一般 里关闭"
+      ],
+      "zh-Hant": [
+        "新增匿名使用統計：只統計開啟次數和使用過的功能，不含照片和檔名",
+        "可在「設定 › 一般」關閉"
+      ],
+      "en": [
+        "Anonymous usage stats count launches and which features you use. Photos and filenames are excluded.",
+        "Turn it off in Settings › General."
+      ],
+      "ja": [
+        "匿名の利用統計を追加。起動回数と使った機能だけを集計し、写真やファイル名は含みません。",
+        "「設定 › 一般」でオフにできます。"
+      ]
+    }
+  },
+  {
+    "version": "2.7.0",
+    "date": "2026-12-01",
+    "notes": {
+      "zh-Hans": [
+        "修复：个性化里底片有时变得很大、缩不回去",
+        "硬盘没连上时会提示「未连接」，可以重新连接照片",
+        "删除项目会先确认，并有碎纸机动画",
+        "专业版导出可以写入拍摄人和版权",
+        "导出动画重做：不再闪烁，相纸飞进文件夹",
+        "导出时的按钮重做：停止导出、收起、在访达中显示",
+        "导入大量照片时显示进度，可以取消",
+        "新建项目和首页「开始新的一卷」重新排版",
+        "边栏、下方栏和各调整模块的收起展开都有动画",
+        "回图库时照片沿弧线飞回；从图库进导出等页面也有动画",
+        "预览效果：整台手机多停一会儿，手机上显示当前时间",
+        "储存空间的每一项加了说明"
+      ],
+      "zh-Hant": [
+        "修正個人化中的底片有時放得太大、無法縮回",
+        "硬碟未接上時會顯示「未連接」，可重新連結照片",
+        "刪除專案前會先確認，並播放碎紙機動畫",
+        "專業版匯出可寫入攝影者和版權資訊",
+        "重做匯出動畫：相紙飛進資料夾，畫面不再閃爍",
+        "重做匯出按鈕：停止匯出、收起、在 Finder 中顯示",
+        "大量匯入照片時可查看進度，也可取消",
+        "重新排版新建專案和首頁的「開始新的一卷」",
+        "側邊欄、底部欄和各調整區展開收合時都有動畫",
+        "回到圖庫時照片沿弧線飛回，從圖庫進入匯出等頁面也有動畫",
+        "預覽時整台手機會多停留一會兒，並顯示目前時間",
+        "儲存空間的每一項都有說明"
+      ],
+      "en": [
+        "Fixed a bug that left the negative stuck zoomed in under Personalization.",
+        "See when a drive is disconnected and relink its photos.",
+        "Deleting a project asks for confirmation and plays a shredder animation.",
+        "Pro exports can include photographer and copyright metadata.",
+        "Prints now fly into the folder when you export, without flicker.",
+        "New export controls: Stop Export, Collapse, and Show in Finder.",
+        "Large imports show progress and can be canceled.",
+        "New layouts for creating a project and starting a new roll from Home.",
+        "The sidebar, bottom bar, and adjustment panels animate as they open and close.",
+        "Photos fly back in an arc when you return to the library. Export and other pages animate in from the library.",
+        "The full phone stays in view longer in the preview and shows the current time.",
+        "Each item under Storage now has a description."
+      ],
+      "ja": [
+        "カスタマイズでネガが拡大したまま戻らないことがある問題を修正しました。",
+        "ドライブが外れていると「未接続」と表示され、写真を再リンクできます。",
+        "プロジェクトの削除前に確認し、削除時にシュレッダーのアニメーションが流れます。",
+        "プロ版の書き出しで撮影者と著作権情報を記録できます。",
+        "書き出し時のちらつきをなくし、プリントがフォルダへ飛ぶ演出にしました。",
+        "書き出しボタンを刷新。「書き出しを停止」「折りたたむ」「Finderで表示」が使えます。",
+        "大量の写真を読み込むときに進捗を表示し、途中でキャンセルできます。",
+        "新規プロジェクトとホームの「新しいロールを始める」のレイアウトを刷新しました。",
+        "サイドバー、下部バー、各調整パネルが開閉時にアニメーションします。",
+        "ライブラリに戻ると写真が弧を描いて戻ります。ライブラリから書き出しなどに移るときもアニメーションします。",
+        "プレビューでスマートフォン全体を長めに表示し、画面に現在時刻を表示します。",
+        "ストレージの各項目に説明を追加しました。"
+      ]
+    }
+  },
+  {
+    "version": "2.6.0",
+    "date": "2026-11-30",
+    "notes": {
+      "zh-Hans": [
+        "新增应用内更新：有新版本时会提示，点一下即可更新",
+        "全新的开场和欢迎引导",
+        "导出动画重做，并修复了批量导出偶尔少一张的问题",
+        "导出预览可以滑动照片、点开查看",
+        "切换工作区和片边的过渡更顺",
+        "快捷键列表重新分组，可以搜索",
+        "新增「已冲洗」筛选"
+      ],
+      "zh-Hant": [
+        "新增應用程式內更新：有新版時會提示，點一下即可更新",
+        "全新的開場和歡迎導覽",
+        "重做匯出動畫，修正批次匯出偶爾少一張的問題",
+        "匯出預覽可滑動瀏覽照片，也可點開查看",
+        "切換工作區和片邊更流暢",
+        "快捷鍵清單重新分組，並可搜尋",
+        "新增「已沖洗」篩選"
+      ],
+      "en": [
+        "FilmLab now alerts you to new versions and updates in one click.",
+        "A new opening and welcome tour.",
+        "Reworked the export animation and fixed an occasional missing photo in batch exports.",
+        "Swipe through export previews and click a photo to open it.",
+        "Smoother workspace and film border transitions.",
+        "Shortcuts are regrouped and searchable.",
+        "Added a Developed filter."
+      ],
+      "ja": [
+        "アプリ内アップデートを追加。新しいバージョンの通知からワンクリックで更新できます。",
+        "オープニングとウェルカムツアーを刷新しました。",
+        "書き出しのアニメーションを刷新し、一括書き出しでまれに写真が1枚抜ける問題を修正しました。",
+        "書き出しプレビューでスワイプして写真を切り替え、クリックで開けます。",
+        "作業画面やフィルム枠の切り替えが滑らかになりました。",
+        "ショートカットの一覧を整理し、検索できるようにしました。",
+        "「現像済み」フィルターを追加しました。"
+      ]
+    }
+  }
+]

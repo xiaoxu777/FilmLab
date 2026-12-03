@@ -860,11 +860,18 @@ private struct ShellContent: View, Equatable {
             // Holds the stack at the size it is offered while the library page is out. Without it the stack is empty
             // under the home page (no develop page either), measures 0, and that reads as one more resize: the page
             // was taken out and put back every 0.4 s for as long as the home page stayed up (seen 2026-11-25).
+            // The resize is read here, on what the window offers, not on the stack: the hidden library page keeps its
+            // last size in front, which can be larger, so taking it out changed the stack's size, read as one more resize,
+            // and put it back 0.4 s later: the whole library page rebuilt twice a second, 110–150 ms each (perf9, 2026-12-03).
             Color.clear
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in resized(to: size) }
             if !(resizing && (develop != nil || covered)) {
             LibraryScreen()
                 .frame(width: held?.width, height: held?.height)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                // min 0: a held page larger than the space now offered must not set the content's size. Without it the
+                // hidden page pushed the bottom strip 10 pt, and taking it out let the strip back: 907 ↔ 897 pt every 0.5 s,
+                // read as a resize each time (perf9, 2026-12-03).
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
                     if develop == nil { front.size = size }
                 }
@@ -883,12 +890,13 @@ private struct ShellContent: View, Equatable {
             // the page that leaves is taken down in the frame the mode changes in, as it always was.
             if develop != nil { FilmLabModeVeil().filmLabFlightVeil() }
         }
-        .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in resized(to: size) }
         .transaction { $0.animation = nil }
     }
 
+    private static let logResize = FilmLabCheckCopy.isOne && CommandLine.arguments.contains("--filmlab-resize-log")
     private func resized(to size: CGSize) {
         defer { settle.size = size }
+        if Self.logResize { FileHandle.standardError.write(Data("resize \(CACurrentMediaTime()) \(settle.size.map { "\($0)" } ?? "nil") -> \(size) develop=\(develop != nil) covered=\(covered)\n".utf8)) }
         guard develop != nil || covered, let last = settle.size, last != size else { return }
         if !resizing { resizing = true }
         settle.task?.cancel()

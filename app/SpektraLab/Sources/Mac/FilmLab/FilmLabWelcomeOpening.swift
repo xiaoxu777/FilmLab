@@ -71,6 +71,7 @@ final class FilmLabOpening {
             return
         }
         replayQueued = false
+        if FilmLabWhatsNew.shared.holdReplay() { log("replay waits for the release notes sheet to close"); return }
         replayFrame = captureReplayFrame?()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true

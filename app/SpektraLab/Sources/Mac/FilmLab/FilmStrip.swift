@@ -35,7 +35,7 @@ struct ShellFilmStrip: View {
         // swallow a mode change just because the library's rows have not changed.
         let mode = MacShellPath.develop(router.path) == nil ? WorkspaceMode.library : MacShellBar.shared.develop?.surface
         let decorated = mode == .personalize || mode == .export
-        let visible = FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: model.library)
+        let visible = FilmLabPerfTour.mark("film strip rows") { FilmLabRollFilterState.shared.visibleRows(model.macLibrary, library: model.library) }
         FilmStripBar(store: store, rows: visible.rows, rowsRevision: visible.revision,
                      showsDecorations: heldDecorations ?? decorated, open: { open?($0) })
             .equatable()
@@ -307,7 +307,7 @@ private struct FilmStripCell: View {
 
     var body: some View {
         // 留用 / 不要 (`FilmLabFlags`): a photo not wanted is dimmed, as in the grid.
-        let flagged = FilmLabFlags.shared.flag(image)
+        let flagged = FilmLabPerfTour.mark("read strip flags") { FilmLabFlags.shared.flag(image) }
         VStack(spacing: MacMetric.pt(3)) {
             picture
                 .opacity(flagged == .reject && FilmLabRollFilterState.shared.current != .rejected ? 0.35 : 1)
@@ -328,7 +328,9 @@ private struct FilmStripCell: View {
     // frame(id) observes one CatalogFrameCell; another photo's progress cannot invalidate this cell.
     private var picture: some View {
         let frame = image.develop.flatMap { library.frame($0.frameID) }.map { MacShownFrame.of($0, model: model) }
-        let clean = frame.flatMap { showsDecorations ? nil : Layer2Copies.shared.stripThumbnail($0, model: model) }
+        let clean = FilmLabPerfTour.mark("resolve strip thumbnail") {
+            frame.flatMap { showsDecorations ? nil : Layer2Copies.shared.stripThumbnail($0, model: model) }
+        }
         let a = clean?.aspect ?? frame.map { MacShownFrame.aspect($0) } ?? box.width / box.height
         let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
                                              : CGSize(width: box.width, height: box.width / a)

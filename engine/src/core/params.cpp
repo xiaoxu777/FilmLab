@@ -289,6 +289,7 @@ const SchemaField kFields[] = {
     // EDR, to the bit). Native-only, PRINT (the node is after the print), not live (the blend is baked with the
     // table), after `leak_edge` in NATIVE_ONLY's order.
     {"edr_amount",               "print_render.edr_amount",               F, PRINT, true, 0.0, 1.0, false},
+    {"overscan_holes_rgb",       "film_render.overscan.holes_rgb",         S, SHOOT, false, 0, 0, false},
     {"preview_long_edge",        "io.preview_long_edge",                  I, PRINT, true, 800.0, 8192.0, false},};
 
 const SchemaField* find_field(const std::string& name) {
@@ -438,6 +439,7 @@ std::string* str_slot(Params& p, const std::string& path) {
     if (path == "film_render.date_imprint.corner") return &p.film_render.date_imprint.corner;
     if (path == "film_render.overscan.gate") return &p.film_render.overscan.gate;
     if (path == "film_render.overscan.holes") return &p.film_render.overscan.holes;
+    if (path == "film_render.overscan.holes_rgb") return &p.film_render.overscan.holes_rgb;
     if (path == "film_render.overscan.carrier") return &p.film_render.overscan.carrier;
     if (path == "camera.diffusion_filter.filter_family") return &p.camera.diffusion_filter.filter_family;
     if (path == "camera.lens_aberrations.loca_sign") return &p.camera.lens_aberrations.loca_sign;
@@ -604,6 +606,15 @@ bool validate_delta(const Json& delta, std::string& error, std::string& param) {
             std::vector<float> table;
             size_t n = 0;
             if (!parse_scene_curve(v.as_string(), table, n, error)) { param = kv.first; return false; }
+        }
+        if (kv.first == "overscan_holes_rgb") {
+            const auto& rgb = v.as_string();
+            if (!rgb.empty() && (rgb.size() != 7 || rgb[0] != '#' ||
+                                 rgb.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)) {
+                error = "'overscan_holes_rgb' = '" + rgb + "' expects an empty string or #RRGGBB";
+                param = kv.first;
+                return false;
+            }
         }
         // API-SPEC §21: the new enumerated strings (2026-11-09).
         {

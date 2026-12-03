@@ -84,7 +84,7 @@ import Metal
 import UniformTypeIdentifiers
 import os
 
-final class EngineHost: FrameSource, @unchecked Sendable {
+final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
     /// `card`: a card of Develop's strips (`StockPreviews`), its key.
     /// `fullView`: the develop page's zoom — the render kept on disk (`FullRender`), nothing else made of it.
     /// `alone`: one exposure of a double exposure by itself (`EngineRouter.prepareAlone`, PRD 2 D12): the
@@ -178,6 +178,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         /// Apply Film Emulation off: the cut Apple's decode is given (`DigitalDecode`) — the whole of the
         /// frame's geometry, the engine taking none of it. Nil: the film, through the engine.
         var digital: Geometry? = nil
+        var edgeOnly: EdgeOnlyComposite? = nil
         /// Enable HDR's curve: the request `spk_session_hdr_curve` is asked with after the render
         /// (`HDRSessionCurve.request`), its answer delivered before the picture (`.hdrCurve`), or for an export
         /// its file's map's curve (`ExportOrder.gainMap`). The develop
@@ -326,6 +327,21 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     /// **What `job`'s 底片 pass holds** (`WatermarkComposite.held`, the scheduler's `marks` hook): its marks on its picture,
     /// and the copy of a kept decode it lays them into — a card's of the strip's, the page's of its own. 0 without marks.
+    func pricedEdge(_ job: RenderJob) -> RenderJob {
+        guard let r = request(job.id), let edge = r.edgeOnly else { return job }
+        var priced = job
+        priced.canvas = edge.geometry.canvas
+        priced.opens = edge.standIn
+        priced.edgeOnlyBytes = edge.exportLayout.scratchBytes(scan: r.scanFinish != .clean && r.scanFinish != nil,
+                                                             scene: r.sceneLayers != nil)
+        if edge.geometry.request.edgeOnlyFit == .fill {
+            // The grey gate mask / exposed RGBA decode beside the previous RGB stand-in allowance.
+            let row = (edge.visibleSize.width + 63) / 64 * 64
+            priced.edgeOnlyBytes += UInt64((row + 4 * edge.visibleSize.width) * edge.visibleSize.height)
+        }
+        return priced
+    }
+
     func baseBytes(_ job: RenderJob) -> UInt64 {
         guard let r = request(job.id), let base = r.base else { return 0 }
         let copies: Bool
@@ -478,9 +494,13 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         // Each ahead slot cancels its own helper without marking a still-queued job cancelled.
         let cancelledJob = cancelled(job)
         let stop: @Sendable () -> Bool = { asked() || cancelledJob() }
+        guard let r = request(job.id) else { throw EngineError.failed("no frame was handed over for this job") }
+        if let edge = r.edgeOnly {
+            guard let photo = r.digital else { throw EngineError.failed("Missing digital photo geometry") }
+            return try edge.exposure(source: r.source, photo: photo, decode: r.decode, device: device, cancelled: stop)
+        }
         // Decode-ahead may overlap this call; each invocation owns its mutable CIContext/cache.
         let decoder = FrameDecoder(device: device)
-        guard let r = request(job.id) else { throw EngineError.failed("no frame was handed over for this job") }
         #if targetEnvironment(macCatalyst)
         if job.kind.isCanvas { try ProxyPrefetchTicket.wait(for: r.proxy?.url, foreground: true, frame: job.frameID, cancelled: stop) }
         #endif
@@ -703,7 +723,12 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     }
 
     func digital(_ job: RenderJob, device: MTLDevice) throws -> RenderedPixels? {
-        guard let r = request(job.id), let geometry = r.digital, r.piece == nil, r.strip == nil else { return nil }
+        guard let r = request(job.id), let geometry = r.digital, r.edgeOnly == nil, r.piece == nil, r.strip == nil else { return nil }
+        return try digitalPicture(job, r, geometry: geometry, canvas: job.canvas, device: device)
+    }
+
+    private func digitalPicture(_ job: RenderJob, _ r: Request, geometry: Geometry, canvas: PixelSize,
+                                device: MTLDevice) throws -> RenderedPixels {
         #if targetEnvironment(macCatalyst)
         if job.kind.isCanvas { try ProxyPrefetchTicket.wait(for: nil, foreground: true, frame: job.frameID, cancelled: cancelled(job)) }
         #endif
@@ -725,7 +750,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         let pixels = try LibRawDecode.cancellable(cancelled(job)) {
             if LibRawDecode.isCancelled { throw EngineError.cancelled }
             let pixels = try DigitalDecode.render(r.source, isRAW: r.isRAW, decode: r.decode, geometry: geometry,
-                                                  canvas: job.canvas, device: device, layers: layers, lens: r.lens, usedDecoder: usedDecoder)
+                                                  canvas: canvas, device: device, layers: layers, lens: r.lens, usedDecoder: usedDecoder)
             if LibRawDecode.isCancelled { throw EngineError.cancelled }
             return pixels
         }
@@ -753,6 +778,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
 
     func sourceKey(_ job: RenderJob) -> String {
         guard let r = request(job.id) else { return "" }
+        if let edge = r.edgeOnly { return edge.sourceKey }
         // A trim gave the shared decode back. On the next foreground edit,
         // reopen once so that the canvas can refill it; background cards do
         // not perform an uninterruptible RAW decode on the user's behalf.
@@ -767,6 +793,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     /// (`SpkEngine.open` asks after it), so the engine's meter never reads the mark.
     func params(_ job: RenderJob) -> [String: ParamValue] {
         guard let r = request(job.id) else { return [:] }
+        if r.edgeOnly != nil { return EdgeOnlyComposite.engineFields(r.wire) }
         guard r.base != nil, WatermarkComposite.meters(r.wire) else { return r.wire }
         lock.lock(); let reading = baseReadings[Self.meterKey(r)]; lock.unlock()
         return WatermarkComposite.metered(r.wire, reading: reading)
@@ -833,6 +860,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
     /// A pair on its strip: for the page's canvas, which is told where the two
     /// frames are, and for any job with a frame's own print to cut in there.
     func wantsFilmGeometry(_ job: RenderJob) -> Bool {
+        if request(job.id)?.edgeOnly != nil { return true }
         // A pair's only: a double exposure is one frame in one gate, and nothing is cut in along a hole.
         guard let r = request(job.id), let piece = r.piece, !piece.adds, r.wearsFilm else { return false }
         if case .canvas = r.purpose { return true }
@@ -905,19 +933,29 @@ final class EngineHost: FrameSource, @unchecked Sendable {
         }
     }
 
-    func deliver(_ job: RenderJob, _ incoming: RenderedPixels) {
+    func deliver(_ job: RenderJob, _ incoming: RenderedPixels) throws {
         guard let r = request(job.id) else { return }
         do {
             // The one finish point: still encoded ProPhoto, before full-view storage, destination
             // conversion, Edit's export pass and finished watermarks. The viewer and purpose mock-up
             // consume this same canvas; cached exports carry these already-finished pixels.
-            let pixels: RenderedPixels
+            var pixels: RenderedPixels
             if r.wearsFilm, !r.scanFinishApplied, let scan = r.scanFinish, scan != .clean {
                 let seed: Int
                 if case .double(let value) = r.wire["overscan_frame_seed"] { seed = Int(value) } else { seed = 0 }
                 pixels = try FilmEdgeScanFinish.shared.apply(to: incoming, settings: scan, seed: seed)
             } else {
                 pixels = incoming
+            }
+            if let edge = r.edgeOnly, !r.scanFinishApplied {
+                guard let geometry = r.digital else { throw EngineError.failed("Missing digital photo geometry") }
+                if job.tier == .full, r.longEdge == nil {
+                    try edge.verifyFullSource(r.source, decode: r.decode, crop: geometry)
+                }
+                let input = edge.geometry.request.edgeOnlyOriginal ?? edge.picture
+                let cut = edge.framing(on: geometry, original: CGSize(width: input.width, height: input.height))
+                let photo = try digitalPicture(job, r, geometry: cut, canvas: edge.visibleSize, device: device)
+                pixels = try edge.insert(photo, into: pixels, report: incoming.filmGeometry, cancelled: cancelled(job))
             }
             // The page's zoom: the working-space canvas including its scan finish, before any destination transform.
             if case .fullView(let ask) = r.purpose {
@@ -962,6 +1000,35 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                 made = try transformer.image(pixels, to: target, depth: depth, fetch: fetch)
             }
             var image = try Self.turned(made, quarterTurns: r.turnsAfter)
+            if let edge = r.edgeOnly {
+                switch r.purpose {
+                case .export(let order):
+                    var status = "applied"
+                    defer { log.notice("\(r.source.lastPathComponent, privacy: .public) edge-only exact paste: \(status, privacy: .public)") }
+                    if job.tier != .full { status = "skipped: \(job.tier.rawValue) tier" }
+                    else if let limit = r.longEdge { status = "skipped: decode long edge \(limit)" }
+                    else if r.sceneLayers != nil { status = "skipped: scene layers" }
+                    else if r.digital == nil { status = "skipped: missing digital geometry" }
+                    else if r.digital?.isIdentity == false { status = "skipped: edited digital geometry" }
+                    else if let edit = order.adjustments, Layer2Local.acts(edit, order.layers) { status = "skipped: finished edits" }
+                    else {
+                        do {
+                            image = try edge.originalInEdge(image, source: r.source)
+                        } catch EdgeOnlyComposite.PasteFailure.colour {
+                            status = "skipped: source has no RGB colour space"
+                        } catch {
+                            let reason = (error as? EdgeOnlyComposite.PasteFailure)?.rawValue ?? error.localizedDescription
+                            status = "failed: \(reason)"
+                            throw EngineError.failed("Could not preserve the original RGB picture in the film edge: \(reason)")
+                        }
+                    }
+                case .canvas, .keep:
+                    if edge.previewOriginal, r.sceneLayers == nil, r.digital?.isIdentity == true {
+                        image = (try? edge.originalInEdge(image, source: r.source, preview: true)) ?? image
+                    }
+                default: break
+                }
+            }
             // Edit's crop: a cut of the finished picture, made last (`FinishedCut`) — and over it the photograph's 成片
             // watermarks, the last pass on the pixels (RFC-067 §4.3): into the picture's own memory where its maker
             // owns it, the cut made after (`WatermarkComposite.finished`).
@@ -1054,7 +1121,10 @@ final class EngineHost: FrameSource, @unchecked Sendable {
             }
         } catch {
             // Stopped by an edit (the zoom's write): nothing to say, the job ends as cancelled.
-            if let e = error as? EngineError, e == .cancelled { return }
+            if let e = error as? EngineError, e == .cancelled {
+                if r.edgeOnly != nil { throw e }
+                return
+            }
             if job.kind == .importDevelop, job.tier == .preview {
                 onDelivery?(.previewWritten(job: job.id, seconds: 0, outcome: "failed"))
             }
@@ -1069,6 +1139,7 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                 exported(job.id, .failed((error as? ExportWriter.Failure)?.text ?? "The picture could not be made into a file"))
             }
             onDelivery?(.failed(job: job.id, frame: r.frameID, message: message))
+            if r.edgeOnly != nil { throw error }
         }
     }
 

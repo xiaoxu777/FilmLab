@@ -72,8 +72,9 @@ enum FilmLabExportRecipe {
     static func extras(of ids: [LibraryFrame.ID], model: AppServices) -> String? {
         var edge = 0, date = 0, mark = 0
         for id in ids {
-            guard let e = model.openSession(id)?.edit ?? model.library.frame(id)?.edit else { continue }
-            if e.filmEdge.effective, e.appliesFilm { edge += 1 }
+            guard let frame = model.library.frame(id) else { continue }
+            let e = model.openSession(id)?.edit ?? frame.edit
+            if e.filmEdge.effective && e.appliesFilm || frame.usesEdgeOnly(e) { edge += 1 }
             if FeatureFlags.dateBack, e.dateBack.active, e.appliesFilm, !FilmEdgeOptions.printsNothing(e.dateBack, e.filmEdge) { date += 1 }
             if e.watermarks.contains(where: \.on) { mark += 1 }
         }
@@ -88,10 +89,77 @@ enum FilmLabExportRecipe {
     }
 
     /// "TIFF 16-bit · ProPhoto · Full", and the quality where the format takes one.
-    static func specs(_ r: ExportRecipe) -> String {
-        var parts = [r.format.title, r.colour.rawValue, sizeTitle(r.size)]
+    static func specs(_ r: ExportRecipe, colour: String? = nil) -> String {
+        var parts = [r.format.title, colour ?? r.colour.rawValue, sizeTitle(r.size)].filter { !$0.isEmpty }
         if r.format.takesQuality { parts.append(L("Quality \(r.quality)")) }
         return parts.joined(separator: Fmt.dot)
+    }
+}
+
+/// Read source profiles off the UI thread, only for plans that can paste the original at Full.
+private struct WithExportProfile<Content: View>: View {
+    let recipe: ExportRecipe
+    let ids: [LibraryFrame.ID]
+    @Environment(AppServices.self) private var model
+    @ViewBuilder let content: (String) -> Content
+
+    private struct Query: Equatable, Sendable {
+        let recipe: ExportRecipe
+        let frames: [LibraryFrame]
+    }
+    @State private var resolved: Query?
+    @State private var name = ""
+
+    var body: some View {
+        let query = Query(recipe: recipe, frames: ids.compactMap { id in
+            guard var f = model.library.frame(id) else { return nil }
+            if let edit = model.openSession(id)?.edit { f.edit = edit }
+            return f
+        })
+        let hasOriginal = query.frames.contains { $0.usesEdgeOnly($0.edit) }
+        content(hasOriginal ? (resolved == query ? name : "") : recipe.colour.rawValue)
+            .task(id: query) {
+                guard hasOriginal else { return }
+                #if SPK_ENGINE
+                let target = OutputTransformer.Target(recipe.colour).colorSpace
+                var first: CGColorSpace?
+                var label = recipe.colour.rawValue
+                for f in query.frames {
+                    guard !Task.isCancelled else { return }
+                    var space = target
+                    var sourceName: String?
+                    if f.usesEdgeOnly(f.edit), f.edit.geometry.isIdentity, !f.edit.editPassActs,
+                       model.darkroom.sceneAsk(f, edit: f.edit, longEdge: nil, cut: f.edit.geometry) == nil {
+                        let made = model.exporter.prepared(f, recipe)
+                        if !made.fromPreview, !made.plan.unavailable, made.plan.decodeLongEdge == nil,
+                           let picture = made.plan.edgeOnly?.picture, let url = made.source,
+                           let profile = await Task.detached(priority: .utility, operation: {
+                               guard let src = EdgeOnlyComposite.Source(url), src.width == picture.width, src.height == picture.height, let rgb = src.rgb else {
+                                   return nil as (CGColorSpace, String?)?
+                               }
+                               return (rgb, src.profileName ?? (rgb.name as String?))
+                           }).value {
+                            space = profile.0
+                            sourceName = profile.1 ?? L("Original")
+                        }
+                    }
+                    if let first, !CFEqual(first, space) {
+                        let icc = first.copyICCData() as Data?
+                        if icc == nil || icc != (space.copyICCData() as Data?) {
+                            label = L("Mixed colour profiles")
+                            break
+                        }
+                    }
+                    first = space
+                    if let sourceName { label = sourceName }
+                }
+                guard !Task.isCancelled else { return }
+                name = label
+                #else
+                name = recipe.colour.rawValue
+                #endif
+                resolved = query
+            }
     }
 }
 
@@ -169,8 +237,10 @@ struct ExportModeSection: View {
         let simple = FeatureFlags.simpleWindow
         return VStack(alignment: .leading, spacing: 0) {
             if !simple {
-                FilmLabSectionHeader(title: L("File"), folded: fileFolded, id: "export.file",
-                                     value: FilmLabExportRecipe.specs(r)) { fileFolded.toggle() }
+                WithExportProfile(recipe: r, ids: frameIDs) { colour in
+                    FilmLabSectionHeader(title: L("File"), folded: fileFolded, id: "export.file",
+                                         value: FilmLabExportRecipe.specs(r, colour: colour)) { fileFolded.toggle() }
+                }
                 FilmLabFold(open: !fileFolded) {
                     VStack(spacing: 0) {
                         ExportRow(label: L("Format"), height: 42) { FormatSwitch(recipe: recipe) }.modifier(Separated())
@@ -320,18 +390,21 @@ struct FilmLabExportFooter: View {
     }
 
     /// The summary's first line: "TIFF 16-bit · ProPhoto · Full", or in 普通版 "JPEG · 约 2.4 MB".
-    private func headline(_ r: ExportRecipe) -> String {
-        guard FeatureFlags.simpleWindow else { return FilmLabExportRecipe.specs(r) }
-        return FilmLabExportPurposeUI.shared.purpose.specs(frameIDs: frameIDs, model: model)
+    private func headline(_ r: ExportRecipe, colour: String) -> String {
+        guard FeatureFlags.simpleWindow else { return FilmLabExportRecipe.specs(r, colour: colour) }
+        let specs = FilmLabExportPurposeUI.shared.purpose.specs(frameIDs: frameIDs, model: model)
+        return colour.isEmpty ? specs : specs + Fmt.dot + colour
     }
 
     /// "TIFF 16-bit · ProPhoto · Full" over "→ ericxu › Desktop", the count at the right.
     private func summary(_ r: ExportRecipe) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(headline(r)).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.text)
-                    .lineLimit(1).minimumScaleFactor(0.85)
-                    .accessibilityIdentifier("filmlab.export.headline")
+                WithExportProfile(recipe: r, ids: frameIDs) { colour in
+                    Text(headline(r, colour: colour)).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.text)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .accessibilityIdentifier("filmlab.export.headline")
+                }
                 HStack(spacing: 4) {
                     Image(systemName: r.destination == .files ? "folder" : "square.and.arrow.up").font(Theme.Font.ui(10.5))
                     Text(r.destination == .files ? (ui.folder.map { MacExportFolder.place($0) } ?? L("No folder yet"))

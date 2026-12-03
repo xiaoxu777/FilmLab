@@ -104,7 +104,7 @@ final class FilmEdgeScanFinish {
         let image = CIImage(bitmapData: data, bytesPerRow: pixels.rowStridePixels * 8,
                             size: CGSize(width: w, height: h), format: .RGBA16, colorSpace: nil)
         let result = try apply(to: image, settings: settings, seed: seed)
-        let alignment = max(1, device.minimumLinearTextureAlignment(for: .rgba16Unorm))
+        let alignment = max(256, device.minimumLinearTextureAlignment(for: .rgba16Unorm))
         let rowBytes = (w * 8 + alignment - 1) / alignment * alignment
         guard rowBytes * h <= device.maxBufferLength,
               let buffer = device.makeBuffer(length: rowBytes * h, options: .storageModeShared) else {
@@ -117,15 +117,7 @@ final class FilmEdgeScanFinish {
         // write a black export from an untouched output buffer.
         let task = try context.startTask(toRender: result, to: destination)
         _ = try task.waitUntilCompleted()
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Unorm, width: w, height: h, mipmapped: false)
-        descriptor.storageMode = .shared
-        descriptor.usage = [.shaderRead]
-        guard let texture = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: rowBytes) else {
-            throw Failure.allocationFailed
-        }
-        var made = RenderedPixels(texture: texture, rgba16: UnsafePointer(buffer.contents().assumingMemoryBound(to: UInt16.self)),
-                                  size: pixels.size, rowStridePixels: rowBytes / 8)
-        made.keep = buffer
+        var made = try EdgeOnlyComposite.result(buffer, size: pixels.size, stride: rowBytes)
         made.filmGeometry = pixels.filmGeometry
         made.hdrCurve = pixels.hdrCurve
         return made

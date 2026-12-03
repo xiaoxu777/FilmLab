@@ -120,7 +120,7 @@ extension FrameEdit {
     /// framing while a film edge is on, the photo's crop otherwise
     /// (`LibraryFrame.pictureGeometry`, for an edit that is not yet the frame's).
     func pictureGeometry(source: PixelSize) -> Geometry {
-        guard filmEdge.effective else { return geometry }
+        guard appliesFilm, filmEdge.effective else { return geometry }
         return FilmFraming.resolved(filmEdge, source: CGSize(width: source.width, height: source.height), photo: geometry)
     }
 
@@ -128,7 +128,7 @@ extension FrameEdit {
     /// this edit: the film's half turn (`FilmEdgeSettings.hostTurns`), and
     /// none without a film edge.
     func hostTurns(source: PixelSize) -> Int {
-        guard filmEdge.effective else { return 0 }
+        guard appliesFilm, filmEdge.effective else { return 0 } // edge-only turns its stand-in, never its decode
         let cut = pictureGeometry(source: source).gateSize(for: CGSize(width: source.width, height: source.height))
         return filmEdge.hostTurns(cut: PixelSize(width: Int(cut.width), height: Int(cut.height)))
     }
@@ -150,7 +150,7 @@ extension FrameEdit {
     /// cut. Under a film edge the photo's crop is held, and its perspective
     /// with it.
     func hostCut(source: PixelSize) -> Geometry? {
-        guard filmEdge.effective else { return geometry.hasPerspective ? geometry.perspectiveOnly : nil }
+        guard appliesFilm, filmEdge.effective else { return geometry.hasPerspective ? geometry.perspectiveOnly : nil }
         var g = pictureGeometry(source: source)
         let k = hostTurns(source: source)
         guard k != 0 else { return g }
@@ -168,7 +168,7 @@ extension FrameEdit {
     /// which is the costliest render the host makes (RFC-035 §2) and is
     /// priced as what it is (`FilmEdgeSettings.canvasEstimate`).
     func canvas(preview: PixelSize) -> PixelSize {
-        guard filmEdge.effective else { return preview }
+        guard appliesFilm, filmEdge.effective else { return preview }
         let size = CGSize(width: preview.width, height: preview.height)
         let cut = FilmFraming.resolved(filmEdge, source: size, photo: geometry).gateSize(for: size)
         return filmEdge.canvasEstimate(picture: PixelSize(width: Int(cut.width), height: Int(cut.height)))

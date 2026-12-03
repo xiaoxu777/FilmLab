@@ -306,7 +306,7 @@ private struct StockGridCell: View, Equatable {
 
     var body: some View {
         StockCardButton(session: session, strip: strip, card: card, selected: chosen, live: live, tapped: tapped, face: { state, starred in
-            StockGridCard(card: card, state: state, starred: starred, selected: chosen, live: live,
+            StockGridCard(session: session, card: card, state: state, starred: starred, selected: chosen, live: live,
                           imageHeight: CGFloat(StockGridRule.imageHeight(width: Double(width))))
         }, panelActivity: panelActivity)
     }
@@ -336,6 +336,7 @@ struct StockBrandHeader: View {
 
 /// A card of the desktop's grid: the picture, and its name under it.
 struct StockGridCard: View {
+    let session: OpenFrameSession
     let card: StockPreviewCard
     /// What the card shows; nil while it is greyed.
     let state: StockPreviewState?
@@ -357,9 +358,8 @@ struct StockGridCard: View {
     private var display: StockPanelMemo.Display { StockPanelMemo.shared.display(card) }
 
     private var picture: some View {
-        Rectangle().fill(display.colour)
+        StockCardImage(session: session, card: card, state: state, swatch: display.colour)
             .frame(maxWidth: .infinity).frame(height: imageHeight)
-            .overlay { if let image = state?.image { Image(uiImage: image).resizable().scaledToFill() } }
             .overlay { if state?.isRendering == true { ProgressView().tint(.white).scaleEffect(0.6) } }
             .overlay(alignment: .topLeading) {
                 if display.cine {

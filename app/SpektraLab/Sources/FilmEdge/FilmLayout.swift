@@ -36,7 +36,7 @@ enum FilmLayout {
 
     // MARK: the layout
 
-    static func layout(_ r: FilmEdgeRequest) -> FilmGeometry? {
+    static func layout(_ r: FilmEdgeRequest, marks: Bool = true) -> FilmGeometry? {
         let fmt = r.format
         let frameW = max(1, r.frame.width), frameH = max(1, r.frame.height)
         // A cine gauge is laid out with the engine's own table (API-SPEC §24, `EngineGauges`): none read, no layout.
@@ -83,9 +83,9 @@ enum FilmLayout {
             L.gateT0 = 0.5 * (L.filmW - L.gateAcross) + tOff
         }
         L.gateS0 = 0.0
-        for _ in 0..<4 {
-            for _ in 0..<3 {
-                _ = rc.normal()                     // the gate's wobble: drawn, not kept
+        for side in 0..<4 {
+            for harmonic in 1...3 {
+                L.wobble[side] += abs(rc.normal() * 0.012 / Double(harmonic)) * (cine?.mech ?? 1)
                 _ = rc.uni(0.0, 2.0 * .pi)
             }
         }
@@ -204,7 +204,8 @@ enum FilmLayout {
         L.extraTurns = (((r.turn - base) % 4) + 4) % 4
         L.out = L.extraTurns % 2 == 0 ? L.canvas : PixelSize(width: L.canvas.height, height: L.canvas.width)
 
-        imprints(&L)
+        L.roughness = 0.009 * (cine?.mech ?? 1) // upper bound of gate_shape’s draw
+        if marks { imprints(&L) }
         return L
     }
 

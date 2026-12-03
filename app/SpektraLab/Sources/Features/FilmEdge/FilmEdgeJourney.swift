@@ -99,7 +99,7 @@ struct FilmEdgeJourney: Equatable, Sendable {
     /// and the cut the guide showed.
     static func written(_ draft: FrameEdit, bodySeed: Int, framing: Geometry?) -> FrameEdit {
         var e = draft
-        e.filmEdge.active = true
+        e.setFilmEdgeActive(true)
         if e.filmEdge.cameraSeed == 0 { e.filmEdge.cameraSeed = bodySeed }
         if let framing { e.filmEdge.framing = framing }
         return e

@@ -374,7 +374,7 @@ struct EdgeStepPanel: View {
                     .trailingInset(16).centreY(21)
                 if showsColour {
                     SegmentedSwitch(options: FilmEdgeHoles.allCases,
-                                    selection: Binding(get: { edge.holes }, set: { set(\.holes, $0) }),
+                                    selection: Binding(get: { edge.holes }, set: { set(\.holes, $0); set(\.holesTint, nil) }),
                                     title: \.label, segmentWidth: 92, track: Theme.card, personalizeWalk: "holes")
                     .id("filmlab.personalize.walk.holes")
                         .accessibilityIdentifier("film-edge.holes")
@@ -389,7 +389,7 @@ struct EdgeStepPanel: View {
                 DrawnText(L("Holes"), 14, .semibold).leading(16).baseline(26)
                 DrawnText(has ? edge.holes.label : L("None"), 13, .medium, Theme.secondaryText).trailingInset(16).baseline(26)
                 SegmentedSwitch(options: FilmEdgeHoles.allCases,
-                                selection: Binding(get: { edge.holes }, set: { set(\.holes, $0) }),
+                                selection: Binding(get: { edge.holes }, set: { set(\.holes, $0); set(\.holesTint, nil) }),
                                 title: \.label, segmentWidth: 92, track: Theme.card, personalizeWalk: "holes")
                     .id("filmlab.personalize.walk.holes")
                     .rowEnabled(has)
@@ -449,6 +449,15 @@ struct EdgeStepPanel: View {
     private var bodyPanel: some View {
         let numberReason = FilmEdgeOptions.frameNumberReason(edge, stockID: draft.params.filmStock)
         let numbered = numberReason == nil
+        let roll = edge.roll(stockID: draft.params.filmStock)
+        let maximum = edge.format == .half ? (roll.range?.upperBound ?? 36) : 99
+        let current = (edge.format == .half ? roll.position(edge) : edge.frameNumber).clamped(to: 0...maximum)
+        func step(_ value: Int) {
+            if edge.format == .half {
+                roll.set(value, on: &draft.filmEdge)
+                changed()
+            } else { set(\.frameNumber, value) }
+        }
         return DrawnBand(height: 132) {
             DrawnText(L("Body"), 14, .semibold).leading(16).baseline(26)
             DrawnText(L("No. \(edge.cameraSeed)"), 13, .medium, Theme.secondaryText).trailingInset(124).baseline(26)
@@ -461,16 +470,16 @@ struct EdgeStepPanel: View {
 
             Group {
                 DrawnText(L("Frame no."), 14, .semibold).leading(16).baseline(62)
-                DrawnText(edge.frameNumber == 0 ? L("Auto") : "\(edge.frameNumber)", 13, .medium, Theme.secondaryText)
+                DrawnText(edge.frameNumber == 0 ? L("Auto") : roll.text(edge), 13, .medium, Theme.secondaryText)
                     .trailingInset(124).baseline(62)
             }
             .rowEnabled(numbered)
             HStack(spacing: 8) {
-                StepButton(symbol: "−") { set(\.frameNumber, max(edge.frameNumber - 1, 0)) }
-                    .rowEnabled(numbered && edge.frameNumber > 0)
+                StepButton(symbol: "−") { step(max(0, current - 1)) }
+                    .rowEnabled(numbered && current > 0)
                     .disabled(!numbered)
-                StepButton(symbol: "+") { set(\.frameNumber, min(edge.frameNumber + 1, 99)) }
-                    .rowEnabled(numbered && edge.frameNumber < 99)
+                StepButton(symbol: "+") { step(min(maximum, current + 1)) }
+                    .rowEnabled(numbered && current < maximum)
                     .disabled(!numbered)
             }
             .accessibilityHint(numberReason ?? "")

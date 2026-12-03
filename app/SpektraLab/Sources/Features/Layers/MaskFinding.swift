@@ -139,7 +139,7 @@ final class MaskFinding {
     func pageClosed(_ session: OpenFrameSession, model: AppServices) {
         let id = session.frameID
         let extra = session.historyFoundAssets
-        let edits = Dictionary(model.library.frames.map { ($0.id, $0.edit) }, uniquingKeysWith: { a, _ in a })
+        let frames = model.library.frames
         let shelf = model.library.persistence?.layersURL
         let store = model.history.store
         let finder = finder
@@ -149,6 +149,7 @@ final class MaskFinding {
             Task { await finder.focus(nil) }
         }
         Task.detached(priority: .utility) {
+            let edits = Dictionary(frames.map { ($0.id, $0.edit) }, uniquingKeysWith: { a, _ in a })
             await FoundMaskKeeping.pageClosed(frame: id, edits: edits, layersFile: shelf, history: store, extra: extra)
         }
     }

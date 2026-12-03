@@ -20,6 +20,12 @@
 //  3. **HDR Peak Brightness** (`FrameEdit.hdrPeak`, stops over SDR white): the curve's H. 2 stops (H 4,
 //     `A_H4`) is today's picture. Disabled while HDR is off.
 //
+//  **Round 9 (2026-12-03, the owner: "EDR 效果我感觉不明显")**: the owner had print EDR on by default, which never goes
+//  past SDR white (measured: Portra/Endura paper white 0.68, EDR on lifts a lamp shot's peak to 0.94), and it greyed
+//  the screen's HDR. So 2 and 3 are now one slider, **高光亮度**, first in the group: 关 is Enable HDR off (today's SDR
+//  picture); moved up it is Enable HDR at that peak and turns print EDR off in the same step; print EDR switched on
+//  turns it back to 关. The EDR row says it only adds contrast on a screen that can show HDR. `round9/edr9-report.md`.
+//
 //  The first two are print and picture; the third is the picture's HDR only. Undo is the page's
 //  (`OpenFrameSession.change`); Copy Settings carries all three as its HDR group (`ClipboardGroup.hdr`).
 //
@@ -50,23 +56,97 @@ struct HighDynamicRangeGroup: View {
         return nil
     }
 
-    /// Why Enable HDR is greyed, or nil where it can be turned. No sentence for the engine's own refusal (it is in
-    /// the log): the row is greyed for it as the 2026-11-06 port greyed it.
-    private var hdrReason: String? {
+    @Environment(AppServices.self) private var model
+
+    /// Under this the slider reads 关 (Enable HDR off); from it up it is the peak, at least the curve's smallest.
+    static let offBelow = 0.25
+    /// The slider's step: the curve's smallest peak, so one step up from 关 is on.
+    static let stepStops = FrameEdit.peakStopsRange.lowerBound
+
+    /// 高光亮度 can be moved: a screen that shows HDR, the film applied, a system that writes maps, and a curve —
+    /// or print EDR on, which stands down when the slider moves up (the engine gives no curve while it is on).
+    private var highlightEnabled: Bool {
+        displays.showsHDR && edit.appliesFilm && HDRGainMap.supported
+            && (session.hdr?.curve != nil || params.effectiveExtendedDynamicRange)
+    }
+    private var highlightNote: String? {
         if !displays.showsHDR { return L("No screen of this Mac can show HDR") }
-        if params.effectiveExtendedDynamicRange { return L("Off while EDR is on") }
         return nil
     }
-    private var hdrEnabled: Bool { hdrReason == nil && edit.hdrAvailable(session.hdr) }
+
+    /// 关 (0) or the peak in stops over SDR white. Moving it up turns Enable HDR on and the print's EDR off, in the
+    /// one step the slider's drag is (`editing(.print)`); down to 关 turns Enable HDR off and keeps the peak.
+    private var highlightBinding: Binding<Double> {
+        Binding(get: { edit.hdr ? edit.hdrPeak : 0 },
+                set: { v in
+                    session.change { e in
+                        if v < Self.offBelow {
+                            e.hdr = false
+                        } else {
+                            e.hdr = true
+                            e.hdrPeak = max(v, FrameEdit.peakStopsRange.lowerBound)
+                            if e.params.extendedDynamicRange { e.params.extendedDynamicRange = false }
+                        }
+                    }
+                })
+    }
+    /// Enable HDR as it was when the gesture began (nil between gestures).
+    @State private var highlightWasOn: Bool?
+
+    /// The drag's step, and at its end what is remembered for photographs that never chose (as `switchHDR` /
+    /// `switchEDR` do: never both on by default) — **only when the gesture switched 关 ↔ on**. A peak moved on a
+    /// photo already on (+2 → +3) is that photo's alone and leaves the defaults, and so every photo that inherits
+    /// them, as they were (keeper9 round 9, review B #4). Every way in — drag, scrub, a typed value, the
+    /// double-click to rest — comes through here (`ValueSlider` wraps each in editing true/false).
+    private func highlightEditing(_ editing: Bool) {
+        session.editing(.print)(editing)
+        if editing { if highlightWasOn == nil { highlightWasOn = edit.hdr }; return }
+        let was = highlightWasOn
+        highlightWasOn = nil
+        let on = edit.hdr
+        guard let was, was != on else { return }
+        if model.settings.hdrByDefault != on { model.settings.hdrByDefault = on }
+        if on, model.settings.edrByDefault { model.settings.edrByDefault = false }
+    }
+    /// Print EDR switched on turns 高光亮度 off in the same step (the two cannot run together); off as before.
+    private func switchPrintEDR(_ on: Bool) {
+        if on, edit.hdr {
+            session.change { e in e.hdr = false; e.params.extendedDynamicRange = true }
+            if model.settings.edrByDefault != true { model.settings.edrByDefault = true }
+        } else {
+            session.switchEDR(on)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             title
             FilmLabFoldBody(open: !prefs.hdrCollapsed) {
+                // 高光亮度 first (round 9, the owner: "EDR 效果我感觉不明显"): the one control that uses the screen's
+                // headroom. 关 is the SDR picture, as before; moved up it is Enable HDR at that peak.
+                ValueSlider(title: L("Highlight Brightness"), value: highlightBinding,
+                            range: 0...FrameEdit.peakStopsRange.upperBound, rest: 0,
+                            // Half-stop steps (review 2 #9): VoiceOver's adjust moves one step, so from 关 it lands on
+                            // +0.5 EV (on) and from +0.5 back on 关 (off); a drag lands on the same steps, typing does not.
+                            step: Self.stepStops,
+                            text: { $0 < Self.offBelow ? L("Off") : String(format: "+%.1f EV", $0) }, detentAtRest: true,
+                            labelWidth: Self.labelWidth(L("Highlight Brightness")),
+                            onEditingChanged: highlightEditing)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .accessibilityIdentifier("v5.develop.hdr-peak")
+                    .rowEnabled(highlightEnabled)
+                if let highlightNote {
+                    Text(highlightNote).font(Theme.Font.ui(10.5)).foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.bottom, 4)
+                }
                 toggleRow(L("Extended Dynamic Range (EDR)"),
-                          note: edrReason ?? L("Brighter highlights, deeper shadows; midtones unchanged"),
+                          note: edrReason ?? (displays.showsHDR ? L("Contrast only; the screen gets no brighter")
+                                                                : L("Brighter highlights, deeper shadows; midtones unchanged")),
                           isOn: Binding(get: { params.extendedDynamicRange },
-                                        set: { on in session.switchEDR(on) }),
+                                        set: { on in switchPrintEDR(on) }),
                           id: "v5.develop.edr", enabled: edrReason == nil) {
                     FilmLabHelpButton(id: "edr", title: L("Extended Dynamic Range (EDR)"),
                                       text: L("When on, highlights are brighter, shadows are deeper and midtones stay unchanged. Cannot be used with HDR."),
@@ -78,25 +158,12 @@ struct HighDynamicRangeGroup: View {
                 ValueSlider(title: L("EDR Amount"), value: session.binding(\.params.edrAmount),
                             range: 0...1, rest: 1,
                             text: { "\(Int(($0 * 100).rounded()))%" }, detentAtRest: true,
-                            labelWidth: Self.labelWidth(L("HDR Peak Brightness")),
+                            labelWidth: Self.labelWidth(L("Highlight Brightness")),
                             onEditingChanged: session.editing(.print))
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
                     .accessibilityIdentifier("v5.develop.edr-amount")
                     .rowEnabled(edrReason == nil && params.extendedDynamicRange)
-                toggleRow(L("Enable HDR"), note: hdrReason,
-                          isOn: Binding(get: { edit.hdr }, set: { on in session.switchHDR(on) }),
-                          id: "v5.develop.hdr")
-                    .rowEnabled(hdrEnabled)
-                ValueSlider(title: L("HDR Peak Brightness"), value: session.binding(\.hdrPeak),
-                            range: FrameEdit.peakStopsRange, rest: FrameEdit.defaultPeakStops,
-                            text: { String(format: "%.1f EV", $0) }, detentAtRest: true,
-                            labelWidth: Self.labelWidth(L("HDR Peak Brightness")),
-                            onEditingChanged: session.editing(.print))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-                    .accessibilityIdentifier("v5.develop.hdr-peak")
-                    .rowEnabled(hdrEnabled && edit.hdr)
             }
         }
         .filmLabAdjustmentCard(nested: true)

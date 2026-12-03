@@ -87,6 +87,9 @@ struct ImportService {
         /// crop a camera wrote into a DNG (DefaultUserCrop: a Leica Q3's digital zoom or aspect setting),
         /// in the picture as `size` has it — turned as the file says. No crop for any other file.
         var geometry: Geometry = .default
+        /// The 胶片曝光 a new frame of a very dark RAW starts with (`RawDarkness`); 0 unless `probe` was asked to measure
+        /// it (`measuresDark`) and the file's film input is that dark.
+        var darkLiftEV: Double = 0
     }
 
     /// The header only: no pixel is decoded.
@@ -104,7 +107,8 @@ struct ImportService {
     /// false reads the first image's size as before, at a twentieth of the
     /// cost: for a shot of the app's own camera, whose DNG has the RAW first,
     /// and for a search through a folder, which looks at the size last.
-    nonisolated static func probe(_ url: URL, name: String? = nil, rawFromDecoder: Bool = true) -> Probe? {
+    /// `measuresDark`: only for a probe a new frame is made from (`frame`), never on the main thread (`RawDarkness`).
+    nonisolated static func probe(_ url: URL, name: String? = nil, rawFromDecoder: Bool = true, measuresDark: Bool = false) -> Probe? {
         autoreleasepool {
             let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
             let props = source.flatMap { CGImageSourceGetCount($0) > 0 ? CGImageSourceCopyPropertiesAtIndex($0, 0, nil) : nil } as? [CFString: Any] ?? [:]
@@ -137,7 +141,8 @@ struct ImportService {
             let date = captureDate(exif) ?? ((try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate) ?? Date()
             return Probe(url: url, fileName: name ?? url.lastPathComponent, captureDate: date, camera: camera(tiff),
                          exposure: exposure(exif), size: size, isRAW: isRAW, fallbackHeader: fallback,
-                         geometry: CameraCrop.newFrameGeometry(properties: props, size: size))
+                         geometry: CameraCrop.newFrameGeometry(properties: props, size: size),
+                         darkLiftEV: isRAW && measuresDark ? RawDarkness.lift(url, source: source) : 0)
         }
     }
 
@@ -228,6 +233,9 @@ struct ImportService {
         // tools/crop_selftest.swift reads this line, and `probe`'s `CameraCrop.newFrameGeometry(…)`, out of
         // this file (the hook's own check): reword either and the check goes red.
         edit.geometry = p.geometry
+        // A RAW much darker than its film expects (a stage, a night: the film input's median more than 2.5 EV under grey)
+        // starts brighter on the film, in plain sight as its 胶片曝光 (round 9, `RawDarkness`). Every other frame: 0, as before.
+        if p.isRAW, p.darkLiftEV > 0 { edit.params.exposureCompensationEV = p.darkLiftEV }
         // `edit:` — until 2026-10-09 the frame was made without it, so every
         // frame that arrived had the defaults: Porta 400 on Supera Enduro
         // whatever film was loaded, and one seed for all of them.
@@ -270,7 +278,7 @@ struct ImportService {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 guard let copy = try? Self.copyIntoOriginals(url) else { return nil }
-                guard let p = Self.probe(copy) else { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()); return nil }
+                guard let p = Self.probe(copy, measuresDark: true) else { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()); return nil }
                 return p
             }
         }.value
@@ -355,11 +363,17 @@ struct ImportService {
             }
         }
         let volume = place.volume, kind = place.kind
-        let probes = await Task.detached(priority: .userInitiated) { [listed, skips] () -> [Probe] in
+        // The dark lift (`RawDarkness`) is for a picture new to the library only: a file a frame already reads (a
+        // subfolder linked after its parent) is not measured, and is checked again when its frame is made.
+        let framed = framedFiles()
+        let probes = await Task.detached(priority: .userInitiated) { [listed, skips, framed] () -> [Probe] in
             let files = listed.map { $0.keys.sorted { $0.path < $1.path } } ?? Self.pictures(in: url, skipping: skips)
-            return files.compactMap { Self.probe($0) }
+            return files.compactMap { Self.probe($0, measuresDark: !framed.contains(Self.fileKey($0))) }
         }.value
+        let framedNow = framedFiles()
         let frames = probes.map { p -> LibraryFrame in
+            var p = p
+            if framedNow.contains(Self.fileKey(p.url)) { p.darkLiftEV = 0 }
             // "DCIM › 100RICOH": the folder linked, down to the file's own folder. A Capture One
             // catalog's frame: the catalog, then the Capture One folder its file is in.
             let below = listed.map { [$0[p.url] ?? p.url.deletingLastPathComponent().lastPathComponent] }
@@ -631,8 +645,18 @@ struct ImportService {
         // A stopped paste may finish its header reads, but must never adopt that late batch.
         guard !Task.isCancelled else { return out }
         var made: [LibraryFrame] = []
+        // Again now the probes are back: a frame made for the same file and variant meanwhile (another open of it) is
+        // handed back, and no second, lifted frame is made beside it.
+        let knownNow = Dictionary(library.frames.compactMap { f -> (LibraryFileVariant, UUID)? in
+            guard !f.isComposite, let url = f.picture.fileURL else { return nil }
+            return (key(url, f.variant), f.id)
+        }, uniquingKeysWith: { a, _ in a })
         for (file, p) in zip(unknown, probes) {
             guard let p else { continue }
+            if let id = knownNow[key(file.url, file.variant)] {
+                for alias in aliases[key(file.url, file.variant)] ?? [] { out[alias] = id }
+                continue
+            }
             var f = frame(p, source: .linkedFolder(disk: file.disk, path: file.path), picture: .file(file.url))
             f.variant = file.variant
             made.append(f)
@@ -650,13 +674,13 @@ struct ImportService {
         await withTaskGroup(of: (Int, Probe?).self) { group in
             var out = Array<Probe?>(repeating: nil, count: urls.count)
             var next = min(6, urls.count)
-            for index in 0..<next { group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index])) } }
+            for index in 0..<next { group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index], measuresDark: true)) } }
             while let (index, probe) = await group.next() {
                 out[index] = probe
                 if Task.isCancelled { group.cancelAll(); continue }
                 if next < urls.count {
                     let index = next; next += 1
-                    group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index])) }
+                    group.addTask(priority: .userInitiated) { (index, Task.isCancelled ? nil : Self.probe(urls[index], measuresDark: true)) }
                 }
             }
             return out
@@ -665,6 +689,15 @@ struct ImportService {
 
     /// The photograph's frame that reads `url` for `variant` (nil: the primary's, the file's own), if there is one.
     /// A pair or a double exposure is never it: their picture is a guide, not the file.
+    /// The files the library's frames read (primary frames, the file's own), as `fileKey` spells them.
+    func framedFiles() -> Set<String> {
+        Set(library.frames.compactMap { f -> String? in
+            guard !f.isComposite, f.variant == nil, let url = f.picture.fileURL else { return nil }
+            return Self.fileKey(url)
+        })
+    }
+    nonisolated static func fileKey(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+
     func existingFrame(_ url: URL, variant: String?) -> LibraryFrame? {
         library.frames.first { f in
             !f.isComposite && f.variant == variant && (f.picture.fileURL.map { FolderReach.same($0, url) } ?? false)
@@ -703,7 +736,7 @@ struct ImportService {
         })
         let files = Self.pictures(in: Self.originals, depth: 2).filter { !named.contains($0.standardizedFileURL.path) }
         guard !files.isEmpty else { return }
-        let probes = files.compactMap { Self.probe($0) }.sorted { $0.captureDate < $1.captureDate }
+        let probes = files.compactMap { Self.probe($0) }.sorted { $0.captureDate < $1.captureDate }  // old files: never lifted
         let frames = probes.map { p -> LibraryFrame in
             var f = frame(p, source: .copiedIn, picture: .file(p.url))
             f.importedAt = p.captureDate

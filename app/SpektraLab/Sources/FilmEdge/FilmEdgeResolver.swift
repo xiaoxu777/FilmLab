@@ -184,7 +184,9 @@ struct ResolvedFilmEdge: Equatable, Sendable {
     /// The cut on the original, before the budget.
     var cut: PixelSize
     /// The picture as it develops: the cut, scaled when the film would exceed the budget.
-    var picture: PixelSize { request.frame }
+    var picture: PixelSize {
+        geometry.digitalBox.map { PixelSize(width: Int($0.width), height: Int($0.height)) } ?? request.frame
+    }
     var film: PixelSize { geometry.out }
     var isScaled: Bool { picture.megapixels < cut.megapixels - 0.05 }
     var budgetMP: Double
@@ -215,6 +217,45 @@ enum FilmEdgeResolver {
                            size: back.wireSize(on: back.camera(filmEdge: edge), dataLine: !data.isEmpty), dataText: data)
     }
 
+    static func request(_ frame: LibraryFrame, edit: FrameEdit, bodySeed: Int, picture: PixelSize) -> FilmEdgeRequest {
+        let edge = edit.filmEdge
+        let stock = StockCatalog.shared.stock(edit.params.filmStock)
+
+        var active = edge
+        active.active = true
+        let camera = edge.cameraSeed == 0 ? bodySeed : edge.cameraSeed
+        let aperture = ShootingLine.fNumber(frame.exposure)
+        let words = stock?.edgeText(gauge: edge.format.gauge) ?? ""
+        var request = FilmEdgeRequest(format: edge.format, mode: edge.view, gate: edge.gate, holes: edge.holes,
+                               holesTint: edge.holesTint,
+                               cameraSeed: edit.appliesFilm ? (edge.cameraSeed > 0 ? edge.cameraSeed : bodySeed) : camera.clamped(to: FilmEdgeSettings.seedRange),
+                               frameSeed: edit.appliesFilm ? edit.frameSeed : edit.frameSeed.clamped(to: FilmEdgeSettings.seedRange),
+                               frameNumber: edge.engineNumber(edgeText: words),
+                               turn: edge.turn, frame: picture, stockID: edit.params.filmStock,
+                               edgeText: words,
+                               fNumber: edit.appliesFilm ? aperture : aperture.clamped(to: 0...64),
+                               date: edit.appliesFilm ? dateRequest(edit.dateBack, edge: active, frame: frame) : nil,
+                               perforation: edge.perforation.on(edge.format), scan: edge.scanLook)
+        if !edit.appliesFilm {
+            request.edgeOnlyFit = edge.edgeOnlyFit
+            if edge.edgeOnlyFit == .fill {
+                request.edgeOnlyOriginal = frame.originalSize
+                let photo = edit.geometry
+                let size = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
+                if edge.framing != nil {
+                    let gate = FilmFraming.resolved(edge, source: size, photo: photo)
+                    let map = gate.outputToSourceTransform(imageSize: size)
+                        .concatenating(photo.outputToSourceTransform(imageSize: size).inverted())
+                    let out = photo.outputSize(for: size)
+                    request.edgeOnlyWindow = CGRect(origin: .zero, size: gate.outputSize(for: size)).applying(map)
+                        .applying(.init(scaleX: 1 / out.width, y: 1 / out.height))
+                }
+                request.edgeOnlySource = "\(frame.id)|\(frame.developSource?.path ?? "")|\(photo.cutKey)"
+            }
+        }
+        return request
+    }
+
     /// The film edge for `frame` under `edit`, or nil while it is off.
     /// `forcing` lays it out even when the switch is off — the flow's own
     /// preview, before anything is committed.
@@ -224,20 +265,21 @@ enum FilmEdgeResolver {
         let edge = edit.filmEdge
         guard FeatureFlags.filmEdge, edge.active || forcing else { return nil }
         let original = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
-        let framing = FilmFraming.resolved(edge, source: original, photo: edit.geometry)
-        let out = framing.gateSize(for: original)
+        let framing = edit.appliesFilm ? FilmFraming.resolved(edge, source: original, photo: edit.geometry) : edit.geometry
+        let out = !edit.appliesFilm && framing.isIdentity ? original : framing.gateSize(for: original)
         let cut = PixelSize(width: Int(out.width), height: Int(out.height))
-        let stock = StockCatalog.shared.stock(edit.params.filmStock)
-
-        var active = edge
-        active.active = true
-        var request = FilmEdgeRequest(format: edge.format, mode: edge.view, gate: edge.gate, holes: edge.holes,
-                                      cameraSeed: edge.cameraSeed > 0 ? edge.cameraSeed : bodySeed,
-                                      frameSeed: edit.frameSeed, frameNumber: edge.frameNumber, turn: edge.turn,
-                                      frame: cut, stockID: edit.params.filmStock, edgeText: stock?.edgeText(gauge: edge.format.gauge) ?? "",
-                                      fNumber: ShootingLine.fNumber(frame.exposure),
-                                      date: dateRequest(edit.dateBack, edge: active, frame: frame),
-                                      perforation: edge.perforation.on(edge.format), scan: edge.scanLook)
+        var request = Self.request(frame, edit: edit, bodySeed: bodySeed, picture: cut)
+        if !edit.appliesFilm {
+            guard frame.allowsEdgeOnly,
+                  let planned = EdgeOnlyComposite.fitting(request, picture: cut, budgetMP: budgetMP),
+                  var drawn = source.geometry(planned.geometry.request) else { return nil }
+            drawn.digitalBox = planned.gateRect
+            let placed = planned.framing(on: edit.geometry, original: original)
+            let native = placed.gateSize(for: original)
+            let visibleCut = edge.edgeOnlyFit == .whole ? cut : PixelSize(width: Int(native.width), height: Int(native.height))
+            return ResolvedFilmEdge(request: drawn.request, geometry: drawn, framing: placed, cut: visibleCut,
+                                    budgetMP: budgetMP, dateText: "")
+        }
         guard var geometry = source.geometry(request) else { return nil }
         // The budget scales the picture, never the film alone.
         if geometry.out.megapixels > budgetMP {
@@ -263,6 +305,30 @@ enum FilmEdgeResolver {
 }
 
 extension LibraryFrame {
+    var rawEdgeSource: Bool { isRAW || RawFormats.extensions.contains((fileName as NSString).pathExtension.lowercased()) }
+    var allowsEdgeOnly: Bool { !isComposite && !isDemo && !rawEdgeSource }
+    func usesEdgeOnly(_ e: FrameEdit) -> Bool { allowsEdgeOnly && e.filmOff?.liveEdgeVersion == 1 && e.filmEdge.effective }
+
+    func previewEdge(_ edit: FrameEdit, longEdge: Int, bodySeed: Int) -> EdgeOnlyComposite? {
+        let decoded = originalSize.scaled(toLongEdge: longEdge)
+        let whole = CGSize(width: decoded.width, height: decoded.height)
+        let size = edit.geometry.isIdentity ? whole : edit.geometry.gateSize(for: whole)
+        let picture = PixelSize(width: Int(size.width), height: Int(size.height))
+        let request = FilmEdgeResolver.request(self, edit: edit, bodySeed: bodySeed, picture: picture)
+        var plan = EdgeOnlyComposite.fitting(request, picture: picture, standInLimit: 3400)
+        plan?.previewOriginal = !edit.editPassActs
+        return plan
+    }
+
+    // The registered request supplies the final price when a frame inherits the device's body.
+    func previewEdgeCanvas(_ edit: FrameEdit) -> PixelSize {
+        previewEdge(edit, longEdge: previewSize.longEdge, bodySeed: 1)?.geometry.canvas ?? previewSize
+    }
+
+    func previewEdgeOpen(_ edit: FrameEdit) -> PixelSize? {
+        previewEdge(edit, longEdge: previewSize.longEdge, bodySeed: 1)?.standIn
+    }
+
     /// The picture's shape under a geometry that is not (yet) the frame's own.
     func displaySizeUnder(_ geometry: Geometry) -> PixelSize {
         let out = geometry.outputSize(for: CGSize(width: originalSize.width, height: originalSize.height))
@@ -300,5 +366,80 @@ extension PerforationLine {
         }
         lock.lock(); kept[key] = line; lock.unlock()
         return line
+    }
+}
+
+extension EdgeOnlyComposite {
+    #if SPK_ENGINE
+    /// The catalog can outlive a relink. At Full a changed file must not be scaled into the
+    /// old rectangle by DigitalDecode's preview resampler.
+    func verifyFullSource(_ url: URL, decode: DecodeSettings, crop: Geometry) throws {
+        guard let image = DigitalDecode.image(url, isRAW: false, decode: decode) else {
+            throw EngineError.failed("Could not read the original photo")
+        }
+        let size = image.extent.integral.size
+        let cut = crop.isIdentity ? size : HostCut.map(crop, imageSize: size).size
+        guard cut.width == CGFloat(picture.width), cut.height == CGFloat(picture.height) else {
+            throw EngineError.failed("The original photo dimensions changed")
+        }
+    }
+    #endif
+
+    static func export(_ plan: ExportPlan, frame: LibraryFrame) -> Self? {
+        guard !plan.unavailable, let saved = plan.edgeOnly else { return nil }
+        var request = FilmEdgeResolver.request(frame, edit: frame.edit, bodySeed: saved.bodySeed, picture: saved.picture)
+        if request.edgeOnlyFit == .fill, let url = frame.developSource { request.edgeOnlySource += revision(of: url) }
+        guard let made = Self.plan(request, picture: saved.picture), made.exportLayout == saved else { return nil }
+        return made
+    }
+
+    var exportLayout: ExportPlan.Edge {
+        .init(picture: picture, standIn: standIn, engine: geometry.canvas, shown: geometry.out,
+              rect: rect, turns: geometry.extraTurns, bodySeed: geometry.request.cameraSeed)
+    }
+
+    private static func revision(of url: URL) -> String {
+        guard let file = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { return "" }
+        return "|\(url.path)|\(file.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(file.fileSize ?? 0)"
+    }
+
+    /// The host stamp covers the digital picture and the film. The engine source key covers its exposure.
+    static func stampFields(_ frame: LibraryFrame, edit: FrameEdit, bodySeed: Int,
+                            layout: ExportPlan.Edge? = nil) -> [String: ParamValue] {
+        var wire = borderWire(frame, edit: edit, bodySeed: layout?.bodySeed ?? bodySeed)
+        let id = frame.assetIdentifier ?? frame.picture.fileURL?.path ?? frame.id.uuidString
+        let size = layout?.picture ?? frame.originalSize
+        // A relink can replace a Full render's source in place.
+        let fileRevision = layout == nil ? "" : frame.developSource.map(revision(of:)) ?? ""
+        let placement = edit.filmEdge.edgeOnlyFit.rawValue + "|" + (edit.filmEdge.framing?.cutKey ?? "centre")
+        wire["edge_only"] = .string("v3|\(placement)|\(layout == nil && !edit.editPassActs)|\(id)|\(size.width)x\(size.height)|\(edit.filmEdge.turn)\(fileRevision)")
+        return wire
+    }
+
+    static func engineFields(_ stamp: [String: ParamValue]) -> [String: ParamValue] {
+        var wire = stamp
+        for key in ["film_emulation", "digital_decoder", "digital_cut", "edge_only", "scene_layers"] {
+            wire.removeValue(forKey: key)
+        }
+        return wire
+    }
+
+    /// Keep host stamp words out of the engine schema. The edge uses the chosen stock and its
+    /// edge text, with a reproducible grain and no meter, date, scene layers or HDR rendition.
+    static func borderWire(_ frame: LibraryFrame, edit: FrameEdit, bodySeed: Int) -> [String: ParamValue] {
+        var blank = FrameEdit()
+        blank.params.filmStock = edit.params.filmStock
+        blank.params.printStock = edit.params.printStock
+        blank.filmEdge = edit.filmEdge
+        blank.frameSeed = edit.frameSeed
+        blank.dateBack.active = false
+        blank.hdr = false
+        var wire = blank.engineWire(previewLongEdge: nil, film: FilmWire(frame: frame, edit: blank, bodySeed: bodySeed))
+        // Preview and live both open a stand-in no longer than 3400. Full renders at the open size.
+        wire["preview_long_edge"] = .double(3400)
+        wire["auto_exposure"] = .bool(false)
+        wire["grain_seed"] = .double(Double(max(1, edit.frameSeed & 0x7fff_ffff)))
+        wire["glare_active"] = .bool(false)
+        return wire
     }
 }

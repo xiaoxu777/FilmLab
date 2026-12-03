@@ -448,6 +448,7 @@ engine-wire	overscan_frame_number	literal
 engine-wire	overscan_frame_seed	literal
 engine-wire	overscan_gate	literal
 engine-wire	overscan_holes	literal
+engine-wire	overscan_holes_rgb	literal
 engine-wire	overscan_leaks	literal
 engine-wire	overscan_mode	literal
 engine-wire	overscan_pair	literal
@@ -757,6 +758,7 @@ library.json	$.frames[].edit.filmEdge.gate=square	path
 library.json	$.frames[].edit.filmEdge.holes	path
 library.json	$.frames[].edit.filmEdge.holes=black	path
 library.json	$.frames[].edit.filmEdge.holes=white	path
+library.json	$.frames[].edit.filmEdge.holesTint	path
 library.json	$.frames[].edit.filmEdge.leaks	path
 library.json	$.frames[].edit.filmEdge.mode	path
 library.json	$.frames[].edit.filmEdge.mode=filed	path
@@ -1444,6 +1446,7 @@ look-presets.json	$.presets[].clip.settings.filmEdge.gate=square	path
 look-presets.json	$.presets[].clip.settings.filmEdge.holes	path
 look-presets.json	$.presets[].clip.settings.filmEdge.holes=black	path
 look-presets.json	$.presets[].clip.settings.filmEdge.holes=white	path
+look-presets.json	$.presets[].clip.settings.filmEdge.holesTint	path
 look-presets.json	$.presets[].clip.settings.filmEdge.leaks	path
 look-presets.json	$.presets[].clip.settings.filmEdge.mode	path
 look-presets.json	$.presets[].clip.settings.filmEdge.mode=filed	path

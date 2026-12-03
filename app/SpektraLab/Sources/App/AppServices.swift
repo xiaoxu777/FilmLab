@@ -534,8 +534,8 @@ final class AppServices {
     /// `forcing` lays it out with the switch off (the flow's own preview).
     func filmEdge(for frame: LibraryFrame, edit: FrameEdit? = nil, forcing: Bool = false) -> ResolvedFilmEdge? {
         let e = edit ?? frame.edit
-        guard FeatureFlags.filmEdge, e.filmEdge.active || forcing else { return nil }
-        let key = FilmEdgeKey(frame: frame.id, size: frame.originalSize, edge: e.filmEdge, date: e.dateBack,
+        guard FeatureFlags.filmEdge, e.appliesFilm || frame.allowsEdgeOnly, e.filmEdge.active || forcing else { return nil }
+        let key = FilmEdgeKey(frame: frame.id, appliesFilm: e.appliesFilm, size: frame.originalSize, edge: e.filmEdge, date: e.dateBack,
                               photo: e.geometry, stock: e.params.filmStock, frameSeed: e.frameSeed,
                               body: settings.bodySeed, capture: frame.captureDate, exposure: frame.exposure, forcing: forcing)
         if let hit = filmEdges[key] { return hit }
@@ -626,7 +626,12 @@ final class AppServices {
             return ExportService.Film(ask: ExportPlan.Ask.Film(framing: .default, hostCut: .default, hostTurns: 0),
                                       canvas: { piece in pair.canvas(piece: piece, look: edit) })
         }
-        guard edit.filmEdge.effective, let cut = edit.hostCut(source: frame.originalSize),
+        if frame.usesEdgeOnly(edit) {
+            let request = FilmEdgeResolver.request(frame, edit: edit, bodySeed: settings.bodySeed, picture: frame.originalSize)
+            return ExportService.Film(ask: .init(framing: edit.geometry, hostCut: .default, hostTurns: 0, edgeRequest: request),
+                                      canvas: { picture in EdgeOnlyComposite.plan(request, picture: picture)?.geometry.out })
+        }
+        guard edit.appliesFilm, edit.filmEdge.effective, let cut = edit.hostCut(source: frame.originalSize),
               let resolved = FilmEdgeResolver.resolve(frame: frame, edit: edit, bodySeed: settings.bodySeed, source: filmGeometry,
                                                       budgetMP: .greatestFiniteMagnitude) else { return nil }
         let request = resolved.request, layout = filmGeometry
@@ -1520,6 +1525,7 @@ enum EngineDiagnostics {
 /// Everything a film edge's layout depends on.
 private struct FilmEdgeKey: Hashable {
     var frame: LibraryFrame.ID
+    var appliesFilm: Bool
     var size: PixelSize
     var edge: FilmEdgeSettings
     var date: DateBackSettings
@@ -1532,7 +1538,7 @@ private struct FilmEdgeKey: Hashable {
     var forcing: Bool
 
     static func == (a: FilmEdgeKey, b: FilmEdgeKey) -> Bool {
-        a.frame == b.frame && a.size == b.size && a.edge == b.edge && a.date == b.date && a.photo == b.photo
+        a.frame == b.frame && a.appliesFilm == b.appliesFilm && a.size == b.size && a.edge == b.edge && a.date == b.date && a.photo == b.photo
             && a.stock == b.stock && a.frameSeed == b.frameSeed && a.body == b.body && a.capture == b.capture
             && a.exposure == b.exposure && a.forcing == b.forcing
     }
@@ -1540,6 +1546,7 @@ private struct FilmEdgeKey: Hashable {
     /// The cheap parts; equality settles the rest.
     func hash(into hasher: inout Hasher) {
         hasher.combine(frame)
+        hasher.combine(appliesFilm)
         hasher.combine(edge.format)
         hasher.combine(edge.turn)
         hasher.combine(edge.mode)

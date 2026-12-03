@@ -1,4 +1,4 @@
-// Release-only-by-request measurement; no worker, timer or display link without --perf-probe.
+// Check-copy measurement; no worker, timer or display link without --perf-probe.
 import Darwin
 import Foundation
 import SwiftUI
@@ -7,23 +7,19 @@ import UIKit
 private func perfClock() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
 /// All mutable writer state belongs to queue. Only Sendable values cross into it.
-private final class PerfWriter: @unchecked Sendable {
+final class PerfWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.filmlab.perf.jsonl", qos: .utility)
     private var handle: FileHandle?
     private var buffer = Data()
     private var timer: DispatchSourceTimer?
-    init(path: String) {
+    init(handle: FileHandle, flushPeriodically: Bool = false) {
+        self.handle = handle
+        guard flushPeriodically else { return }
         queue.async { [self] in
-            do {
-                let url = URL(fileURLWithPath: path)
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                guard FileManager.default.createFile(atPath: path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-                handle = try FileHandle(forWritingTo: url)
-                let clock = DispatchSource.makeTimerSource(queue: queue)
-                clock.schedule(deadline: .now() + 1, repeating: 1)
-                clock.setEventHandler { [weak self] in self?.flush() }
-                timer = clock; clock.resume()
-            } catch { Self.fail(error) }
+            let clock = DispatchSource.makeTimerSource(queue: queue)
+            clock.schedule(deadline: .now() + 1, repeating: 1)
+            clock.setEventHandler { [weak self] in self?.flush() }
+            timer = clock; clock.resume()
         }
     }
     func record(_ ev: String, t: Double, text: [String: String], numbers: [String: Double], arrays: [String: [String]] = [:]) {
@@ -37,6 +33,17 @@ private final class PerfWriter: @unchecked Sendable {
                 // Keep t a JSON number with exactly three decimal places, including trailing zeroes.
                 buffer.append(Data(("{\"t\":" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), t) + ",").utf8))
                 buffer.append(json.dropFirst()); buffer.append(10)
+            } catch { Self.fail(error) }
+        }
+    }
+    // Tour rows carry integer Mach ticks and structured stall rankings. Serialize and write each
+    // row on this same FIFO so finish() drains the last summary before terminating the check.
+    func tourLine(_ fields: [String: any Sendable]) {
+        queue.async { [self] in
+            do {
+                var data = try JSONSerialization.data(withJSONObject: fields)
+                data.append(10)
+                try handle?.write(contentsOf: data)
             } catch { Self.fail(error) }
         }
     }
@@ -120,12 +127,13 @@ private final class PerfPings: @unchecked Sendable {
 
 @MainActor
 final class MacPerfProbe: NSObject {
-    static let enabled = CommandLine.arguments.contains("--perf-probe")
+    static let enabled = FilmLabCheckCopy.isOne && CommandLine.arguments.contains("--perf-probe")
     private(set) static var shared: MacPerfProbe?
-    fileprivate static weak var gridView: UIScrollView?
+    fileprivate(set) static weak var gridView: UIScrollView?
     private var grid: UIScrollView? { Self.gridView }
     private let model: AppServices
     private let writer: PerfWriter
+    private let pasteSource: URL?
     private let started = perfClock()
     private var store: any MacLibraryData { MacLibraryUI.store(model) }
     private var phase = "startup"
@@ -167,13 +175,35 @@ final class MacPerfProbe: NSObject {
     }
     static func startIfAsked(model: AppServices) {
         guard enabled, shared == nil else { return }
-        guard let path = argument("--perf-probe"), (path as NSString).isAbsolutePath else {
-            FileHandle.standardError.write(Data("perf-probe: absolute output path required\n".utf8)); Darwin.exit(2)
+        var pasteSource: URL?
+        if argument("--perf-scenario") == "paste" {
+            guard let source = isolatedPasteSource() else {
+                FileHandle.standardError.write(Data("perf-probe: paste requires --perf-source to resolve inside this check copy's Application Support directory\n".utf8))
+                Darwin.exit(2)
+            }
+            pasteSource = source
         }
-        let probe = MacPerfProbe(model: model, path: path); shared = probe
+        guard let handle = FilmLabCheckOutput.create(argument("--perf-probe") ?? "", extensions: ["jsonl"]) else {
+            Darwin.exit(2)
+        }
+        let probe = MacPerfProbe(model: model, handle: handle, pasteSource: pasteSource); shared = probe
         probe.begin()
     }
-    private init(model: AppServices, path: String) { self.model = model; writer = PerfWriter(path: path); super.init() }
+    private static func isolatedPasteSource() -> URL? {
+        let root = ImportService.root
+        guard let path = argument("--perf-source"), path.hasPrefix("/"),
+              let resolved = FilmLabCheckOutput.resolvedPath(path),
+              let support = FilmLabCheckOutput.resolvedPath(root.deletingLastPathComponent().path) else { return nil }
+        let source = MacLibraryDocuments.sourceURL(URL(fileURLWithPath: resolved))
+        guard source.path.hasPrefix(support + "/" + root.lastPathComponent + "/") else { return nil }
+        return source
+    }
+    private init(model: AppServices, handle: FileHandle, pasteSource: URL?) {
+        self.model = model
+        self.pasteSource = pasteSource
+        writer = PerfWriter(handle: handle, flushPeriodically: true)
+        super.init()
+    }
     private func mark(_ name: String, _ numbers: [String: Double] = [:], text: [String: String] = [:]) {
         var fields = text; fields["name"] = name
         writer.record("mark", t: perfClock() - started, text: fields, numbers: numbers)
@@ -417,7 +447,10 @@ final class MacPerfProbe: NSObject {
         await store.start()
         try await until(300) { store.sources.isEmpty || (store.selectedSource != nil && store.activity.working == nil) }
         model.macLibrary.move.notNow()
-        if let path = Self.argument("--perf-source") {
+        var openedPasteSource: MacSource.ID?
+        if let pasteSource {
+            openedPasteSource = try await store.open(pasteSource).id
+        } else if let path = Self.argument("--perf-source") {
             guard (path as NSString).isAbsolutePath else { throw failure("--perf-source must be absolute") }
             _ = try await store.open(URL(fileURLWithPath: path, isDirectory: true))
         }
@@ -434,13 +467,18 @@ final class MacPerfProbe: NSObject {
             stable = count == previous && !store.hasMore ? stable + 1 : 0; previous = count
         }
         guard !store.query.isFiltered else { throw failure("Clear library query filters before measuring") }
+        if scenario == "paste", openedPasteSource != store.selectedSourceID {
+            throw failure("The isolated paste source is no longer selected")
+        }
         let rows = store.images
         mark("rowsLoaded", ["rows": Double(rows.count), "total": Double(store.total)])
         if scenario == "develop" { try await develop(rows); return }
         setPhase("idle"); try await pause(scenario == "export" ? 3 : 5)
         switch scenario {
         case "scroll": setPhase("scroll"); try await scroll(2)
-        case "paste": try await paste(rows)
+        case "paste":
+            guard let openedPasteSource else { throw failure("No isolated paste source") }
+            try await paste(rows, source: openedPasteSource)
         default: try await export(rows); return
         }
         setPhase("idle2"); try await pause(5); mark("done")
@@ -497,9 +535,11 @@ final class MacPerfProbe: NSObject {
         }
         return ids
     }
-    private func paste(_ rows: [MacImage]) async throws {
+    private func paste(_ rows: [MacImage], source: MacSource.ID) async throws {
         setPhase("paste")
+        guard store.selectedSourceID == source else { throw failure("The isolated paste source is no longer selected") }
         guard let first = rows.first, let id = try await frames(for: [first]).first else { throw failure("Empty source") }
+        guard store.selectedSourceID == source else { throw failure("The isolated paste source is no longer selected") }
         model.copySettings(of: id, groups: ClipboardGroup.defaultSelection)
         guard var clip = model.library.clipboard else { throw failure("Copy failed") }
         let used = Set(model.library.frames.map { $0.edit.params.filmStock }).union([FrameEdit.default.params.filmStock])

@@ -1,26 +1,95 @@
-//  FilmLabUpdateViews.swift — what the updater shows: the main window's sheet (the launch's find, or 检查更新 from
-//  the FilmLab menu), the 检查更新 row in Settings › 关于, and the menu item. Short plain words; see FilmLabUpdater.
+//  FilmLabUpdateViews.swift — the main window's update sheets, the 检查更新 row in Settings › 关于, and the FilmLab menu.
 
 import SwiftUI
 import UIKit
 
-/// Hosted by `UpdateAnnounce` on the main window: the launch's check and the sheet it may put up.
+/// The offer and the release notes share one presenter. The next sheet waits for the previous dismissal.
 struct FilmLabUpdateHost: ViewModifier {
+    @Environment(AppRouter.self) private var router
     @State private var updater = FilmLabUpdater.shared
+    @State private var whatsNew = FilmLabWhatsNew.shared
+    @State private var sheet: Sheet?
+    @State private var visible = false
+
+    private enum Sheet: Equatable {
+        case update
+        case notes(FilmLabWhatsNew.Request)
+    }
+
+    private var wantsUpdate: Bool { updater.offer != nil || updater.shownItem != nil }
+
+    private var openingOrTour: Bool { FilmLabOpening.shared.active || FilmLabHome.shared.welcome }
+
+    private var nextSheet: Sheet? {
+        if wantsUpdate { return .update }
+        guard !openingOrTour, !whatsNew.replayPending, router.cover == nil, router.sheets.isEmpty, updater.menuAnswer == nil,
+              let request = whatsNew.request else { return nil }
+        return .notes(request)
+    }
 
     func body(content: Content) -> some View {
         content
             .task { updater.checkAtLaunch() }
-            .sheet(isPresented: Binding(get: { updater.offer != nil || updater.shownItem != nil },
-                                        set: { if !$0 { updater.later() } })) {
-                FilmLabUpdateSheet()
-                    .interactiveDismissDisabled(updater.isBusy)
+            .onChange(of: nextSheet, initial: true) { _, _ in presentNext() }
+            .onChange(of: openingOrTour) { _, active in
+                if active, case .notes? = sheet { visible = false }
+            }
+            .onChange(of: whatsNew.dismissRetry) { _, _ in retryDismissal() }
+            .sheet(isPresented: Binding(get: { visible }, set: { if !$0 { closeSheet() } }),
+                   onDismiss: finishedDismissal) {
+                switch sheet {
+                case .update:
+                    FilmLabUpdateSheet()
+                        .interactiveDismissDisabled(updater.isBusy)
+                case .notes(let request):
+                    FilmLabWhatsNewSheet(request: request, history: whatsNew.history, close: closeSheet)
+                        .onAppear {
+                            if !openingOrTour { whatsNew.didShow(request) }
+                        }
+                case nil:
+                    EmptyView()
+                }
             }
             .alert(updater.menuAnswer ?? "",
-                   isPresented: Binding(get: { updater.menuAnswer != nil && updater.offer == nil && updater.shownItem == nil },
+                   isPresented: Binding(get: { updater.menuAnswer != nil && !wantsUpdate && sheet == nil },
                                         set: { if !$0 { updater.menuAnswer = nil } })) {
                 Button(L("OK"), role: .cancel) { updater.menuAnswer = nil }
             }
+    }
+
+    private func presentNext() {
+        if sheet == .update, !wantsUpdate {
+            visible = false
+        } else if sheet == nil, let nextSheet {
+            sheet = nextSheet
+            if case .notes = nextSheet { whatsNew.sheetUp = true }
+            visible = true
+        }
+    }
+
+    private func closeSheet() {
+        if sheet == .update {
+            guard !updater.isBusy else { return }
+            updater.later()
+        }
+        visible = false
+    }
+
+    /// A replay is still waiting. Ask for the dismissal again; only when no window presents anything is the sheet
+    /// taken as gone without its `onDismiss`.
+    private func retryDismissal() {
+        visible = false
+        let presenting = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+            .contains { $0.rootViewController?.presentedViewController != nil }
+        guard !presenting else { return }
+        sheet = nil
+        whatsNew.sheetGone()
+    }
+
+    private func finishedDismissal() {
+        if case .notes? = sheet { whatsNew.sheetGone() }
+        sheet = nil
+        presentNext()
     }
 }
 
@@ -75,7 +144,7 @@ struct FilmLabUpdateSheet: View {
     }
 }
 
-private struct FittedSheet: ViewModifier {
+struct FittedSheet: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.presentationSizing(.fitted).presentationBackground(Theme.background)
@@ -149,14 +218,17 @@ struct FilmLabUpdateSettingsGroup: View {
     }
 }
 
-/// The FilmLab menu's 检查更新…, after About. `MacShortcuts.buildMenu` calls this once per build.
+/// The FilmLab menu's update items, after About. `MacShortcuts.buildMenu` calls this once per build.
 enum FilmLabUpdateMenu {
     static let identifier = UIMenu.Identifier("com.filmlab.update")
 
     @MainActor static func insert(into builder: UIMenuBuilder) {
         builder.remove(menu: identifier)
         let item = UIAction(title: L("Check for Updates…")) { _ in FilmLabUpdater.shared.checkFromMenu() }
-        builder.insertSibling(UIMenu(title: "", identifier: identifier, options: .displayInline, children: [item]),
+        let history = UIAction(title: L("Update History"), attributes: FilmLabWhatsNew.shared.history.isEmpty ? .disabled : []) { _ in
+            FilmLabWhatsNew.shared.showHistory()
+        }
+        builder.insertSibling(UIMenu(title: "", identifier: identifier, options: .displayInline, children: [item, history]),
                               afterMenu: .about)
     }
 }

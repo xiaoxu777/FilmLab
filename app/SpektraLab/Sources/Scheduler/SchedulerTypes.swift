@@ -184,13 +184,19 @@ struct FrontendState: Equatable, Sendable {
 }
 
 /// One thing to render.
+/// The immutable registered request knows the exact stand-in, canvas and digital scratch at submission.
+protocol EdgeOnlyJobPricing {
+    func pricedEdge(_ job: RenderJob) -> RenderJob
+}
+
 struct RenderJob: Identifiable, Equatable, Sendable {
     let id: UUID
     let frameID: UUID
     let kind: JobKind
     let tier: RenderTier
     /// The canvas the engine will render: the picture's pixels at this tier.
-    let canvas: PixelSize
+    var canvas: PixelSize
+    var edgeOnlyBytes: UInt64 = 0
     /// Which layers the edit touched. Empty is a first develop.
     let layers: Set<ParamLayer>
     /// What changed, as the status line says it: "Film Exp. +0.3".
@@ -230,7 +236,7 @@ struct RenderJob: Identifiable, Equatable, Sendable {
     /// a preview size must not change the meter), and renders the live tier's
     /// smallest, 800 px. The source plane is priced by it, and an open of it
     /// is not another job's cost. Nil: the canvas.
-    let opens: PixelSize?
+    var opens: PixelSize?
     /// Which card of a strip the job is for: a newer job of the same kind,
     /// frame and slot replaces it, queued or running (`RenderQueue.submit`).
     let slot: String?
@@ -346,6 +352,7 @@ struct RenderJob: Identifiable, Equatable, Sendable {
                   opens: opens, slot: slot, gainMap: gainMap, gainMaps: gainMaps, hdrRendition: hdrRendition,
                   composition: composition, rawDecode: rawDecode, scenePlanes: scenePlanes, scenePlaneBytes: scenePlaneBytes,
                   submitted: submitted)
+        out.edgeOnlyBytes = edgeOnlyBytes
         out.watermarkBytes = watermarkBytes
         return out
     }

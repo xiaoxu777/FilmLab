@@ -1292,15 +1292,32 @@ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& 
         }
     }
 
-    // --- the scan's view of the holes (RFC-032 §30.5, §31). White holes are
-    // the picture's own white; black holes are a black backing. Either way a
+    // --- the scan's view of the holes (RFC-032 §30.5, §31). By default white holes are
+    // the picture's own white and black holes are a black backing. Either way a
     // hole is bounded by a wall of base: the punch shears the top of the base
     // clean and fractures the rest at 3-11 degrees (per hole, in the kernel),
     // and a scan seen a little off-axis shows the wall on the side away from
     // its axis -- a band of thinning base, brown through the orange mask.
     {
         Rng rl(stream(frm ^ (cam << 32), kFrame, 3));
-        for (double& c : L.light_rgb) c = L.holes_light ? 1.0 : 0.0;
+        if (o.holes_rgb.empty()) {
+            for (double& c : L.light_rgb) c = L.holes_light ? 1.0 : 0.0;
+        } else {
+            // The wire validates #RRGGBB. Use the tint's D65 relative luminance
+            // for the backing choice so changing output space cannot flip it.
+            const auto hex = std::strtoul(o.holes_rgb.c_str() + 1, nullptr, 16);
+            double rgb[3];
+            for (int c = 0; c < 3; ++c) {
+                rgb[c] = colour_->cctf_decode(double((hex >> (16 - 8 * c)) & 0xff) / 255.0, "sRGB");
+            }
+            const Colour::Colourspace* srgb = nullptr;
+            if (!colour_->colourspace("sRGB", srgb, error)) return false;
+            double xyz[3];
+            srgb->rgb_to_xyz.apply(rgb, xyz);
+            L.holes_light = xyz[1] > 0.18;
+            if (!colour_->XYZ_to_RGB(xyz, params_.io.output_color_space, false, srgb->whitepoint,
+                                     "CAT02", L.light_rgb, error)) return false;
+        }
         L.light_fall = 0.0;
         L.light_dir = 0.0;
         L.perf_seed = uint32_t(rl.next() & 0xFFFFFFu);

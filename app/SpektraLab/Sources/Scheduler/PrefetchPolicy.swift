@@ -38,16 +38,18 @@ struct PrefetchPolicy: Equatable, Sendable {
     ///
     /// So a prefetch never leaves the host less than the page's own next develop and the critical level.
     var floorBytes: UInt64 = (600 + 2_400) << 20
+    var prefetchesNeighbours = true
 
     /// This Mac's: its physical memory, or — in a debug build — `SPK_SIMULATE_RAM_GB`, for a check of the
     /// 16 GB rule on a Mac with more.
     static func current() -> PrefetchPolicy {
+        let prefetchesNeighbours = DevicePolicy.current.limits.fullSizeNeighbourPrefetch
         #if DEBUG
         if let text = ProcessInfo.processInfo.environment["SPK_SIMULATE_RAM_GB"], let gb = Double(text), gb > 0 {
-            return PrefetchPolicy(physicalMemory: UInt64(gb * 1_073_741_824))
+            return PrefetchPolicy(physicalMemory: UInt64(gb * 1_073_741_824), prefetchesNeighbours: prefetchesNeighbours)
         }
         #endif
-        return PrefetchPolicy(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        return PrefetchPolicy(physicalMemory: ProcessInfo.processInfo.physicalMemory, prefetchesNeighbours: prefetchesNeighbours)
     }
 
     /// Whether this is a Mac of 16 GB or less.
@@ -57,6 +59,7 @@ struct PrefetchPolicy: Equatable, Sendable {
     /// is going first (`direction` +1 after a step forward, −1 after a step back), `reach` each side — or the
     /// next one alone on a small Mac.
     func offsets(direction: Int, reach: Int) -> [Int] {
+        guard prefetchesNeighbours else { return [] }
         let d = direction >= 0 ? 1 : -1
         if isSmallMac { return [d] }
         var out: [Int] = []

@@ -934,11 +934,8 @@ struct StockPreviewRow: View {
         let stock = StockCatalog.shared.stock(card.stock)
         let size = StripCard<EmptyView>.size(compact: compact)
         return StripCard(compact: compact, selected: selected, live: live) {
-            Rectangle().fill(stock?.color ?? Theme.card)
-            if let image = state?.image {
-                Image(uiImage: image).resizable().scaledToFill()
-                    .frame(width: size.width, height: size.height).clipped()
-            }
+            StockCardImage(session: session, card: card, state: state, swatch: stock?.color ?? Theme.card)
+                .frame(width: size.width, height: size.height).clipped()
             StripCardCaption(title: card.shownName,
                              size: labelSize) {
                 if card.strip == .paper, StockCatalog.shared.isRecommendedPairing(film: card.film, paper: card.stock) {
@@ -956,6 +953,49 @@ struct StockPreviewRow: View {
             .padding(5)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         }
+    }
+}
+
+/// The image layer shared by the strip and grid, below their progress rings.
+struct StockCardImage: View {
+    let session: OpenFrameSession
+    let card: StockPreviewCard
+    let state: StockPreviewState?
+    let swatch: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let image = state?.image
+        return swatch.overlay {
+            ZStack {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .transition(.identity)
+                }
+                if image == nil {
+                    // Fade the whole loading face to reveal the real image underneath.
+                    swatch.overlay {
+                        if let placeholder {
+                            Image(uiImage: placeholder).resizable().scaledToFill()
+                                .overlay(Color.black.opacity(0.45))
+                        }
+                    }
+                        .transition(.opacity)
+                        .zIndex(1)
+                }
+            }
+            .animation(image != nil ? .easeOut(duration: reduceMotion ? 0.15 : 0.2) : nil,
+                       value: image != nil)
+            // The kept panel suppresses inherited motion. Allow this image layer's fade.
+            .transaction { if image != nil { $0.disablesAnimations = false } }
+        }
+    }
+
+    private var placeholder: UIImage? {
+        guard case .rendering(previous: nil)? = state, let frame = session.frame else { return nil }
+        let picture = session.developed?.picture ?? frame.shownDevelop?.picture ?? frame.picture
+        let store = ThumbnailStore.shared
+        return store.cachedAny(picture) ?? (picture == frame.picture ? nil : store.cachedAny(frame.picture))
     }
 }
 

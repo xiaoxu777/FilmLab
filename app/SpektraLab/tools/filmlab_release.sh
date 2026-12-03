@@ -8,20 +8,23 @@
 #       version  what people see, e.g. 2.6.0 (CFBundleShortVersionString)
 #       build    a whole number higher than every earlier release's (CFBundleVersion), e.g. 3
 #       notes    a few short lines of plain Chinese, one change per line; shown in the update window as they are
+#                the same lines go into ReleaseHistory.json before building; add sibling files such as
+#                release-notes-2.8.0.zh-Hant.txt, .en.txt or .ja.txt for the other languages
+#                commit ReleaseHistory.json with the release; a local test never writes it
 #
 #   Options (environment):
 #     FL_ADHOC=1            sign ad-hoc even if the Developer ID identity is there (a local test)
 #     FL_NOTARIZE=0         do not notarize (a local test); otherwise a missing profile stops the release
 #     FL_KEY_FILE=<file>    sign the update with a key file instead of the keychain's key (tests only)
 #     FL_DOWNLOAD_BASE=<u>  where the zip will be downloaded from (tests: a local server); default the GitHub release
-#     FL_SKIP_BUILD=1       package the last built product as it is (must already have this version and build)
-#     FL_APP=<app>          package this app instead of building (a check: it must already have this version)
+#     FL_SKIP_BUILD=1       package the last built product (same version, build and notes; a real release records them)
+#     FL_APP=<app>          package this app instead of building (same checks as FL_SKIP_BUILD)
 #     FL_SKIP_DMG=1         no DMG (a local test of the update archive only)
 set -euo pipefail
 HERE=${0:A:h:h}
 cd "$HERE"
 source "$HERE/tools/filmlab_signing.zsh"
-[[ $# -eq 3 ]] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[[ $# -eq 3 ]] || { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 VERSION=$1 BUILD=$2 NOTES=${3:A}
 [[ "$VERSION" =~ '^[0-9]+(\.[0-9]+){1,2}$' ]] || { echo "Version must look like 2.6.0" >&2; exit 1; }
 [[ "$BUILD" =~ '^[0-9]+$' ]] || { echo "Build must be a whole number" >&2; exit 1; }
@@ -50,21 +53,96 @@ if [[ -z "${FL_KEY_FILE:-}" && "$INAPP" != "$PUB" ]]; then
   exit 1
 fi
 
-# 2. Build this version (the project is generated for it, then back to the ordinary project).
+# 2. Bundle the notes, then build this version. Only a real release writes the tracked history: a local test puts
+#    its entry into a private copy, and everything checked and signed from here on is a private copy of the app.
+HISTORY="$HERE/Resources/ReleaseHistory.json"
+local_test=0
+[[ -n "${FL_KEY_FILE:-}" || ${FL_ADHOC:-0} == 1 || ${FL_NOTARIZE:-1} == 0 ]] && local_test=1
+# release_history merge|verify <ReleaseHistory.json>: put this version's entry in from the notes files, or refuse a
+# file whose entry for this version and build is not exactly what those files say.
+release_history() {
+  python3 - "$1" "$2" "$VERSION" "$BUILD" "$NOTES" <<'PY'
+import datetime, json, sys
+from pathlib import Path
+
+mode, history, version, build, source = sys.argv[1:]
+history, source = Path(history), Path(source)
+
+def lines(path):
+    return [line.strip() for line in path.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+
+languages = ('zh-Hans', 'zh-Hant', 'en', 'ja')
+notes = {'zh-Hans': lines(source)}
+if not notes['zh-Hans']:
+    raise SystemExit(f'No release note lines in {source}')
+for language in languages[1:]:
+    sibling = source.with_name(f'{source.stem}.{language}{source.suffix}')
+    if sibling.is_file() and (translated := lines(sibling)):
+        notes[language] = translated
+
+if not history.is_file():
+    raise SystemExit(f'Missing release history: {history}')
+entries = json.loads(history.read_text(encoding='utf-8'))
+previous = next((entry for entry in entries if entry['version'] == version), None)
+
+if mode == 'verify':
+    if previous is None:
+        raise SystemExit(f'No release notes for {version} in {history}')
+    if previous.get('build') != build or previous.get('notes') != notes:
+        raise SystemExit(f'{history} has other notes for {version} ({build}) than {source} and its siblings: '
+                         'build again, or pass the notes the app was built with')
+    print(f"Bundled release notes for {version}: {', '.join(l for l in languages if l in notes)}")
+    if missing := [l for l in languages if l not in notes]:
+        print(f"Warning: missing release note languages: {', '.join(missing)}", file=sys.stderr)
+else:
+    date = previous['date'] if previous else datetime.date.today().isoformat()
+    entries = [entry for entry in entries if entry['version'] != version]
+    entries.append(dict(version=version, build=build, date=date, notes=notes))
+    entries.sort(key=lambda entry: tuple(map(int, entry['version'].split('.'))), reverse=True)
+    history.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+PY
+}
+project_needs_restore=0
+restore_project() {
+  if [[ $project_needs_restore == 1 ]]; then
+    python3 gen_project.py >/dev/null || echo "Could not restore the ordinary project: run python3 gen_project.py" >&2
+    project_needs_restore=0
+  fi
+}
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/filmlab-release.XXXXXXXX")
+cleanup_release() {
+  restore_project
+  rm -rf "$STAGE"
+}
+trap cleanup_release EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp "$HISTORY" "$STAGE/ReleaseHistory.json"
+release_history merge "$STAGE/ReleaseHistory.json"
 if [[ ${FL_SKIP_BUILD:-0} != 1 ]]; then
-  restore() { python3 gen_project.py >/dev/null || echo "Could not restore the ordinary project: run python3 gen_project.py" >&2; }
-  trap restore EXIT
+  if [[ $local_test == 0 ]]; then release_history merge "$HISTORY"; fi
+  project_needs_restore=1
   python3 gen_project.py --version "$VERSION" --build "$BUILD"
   zsh tools/filmlab_build.sh
-  restore; trap - EXIT
+  restore_project
 fi
-INFO="$PRODUCT/Contents/Info.plist"
+# The shared product can be rebuilt by anyone at any moment: copy it first, then look only at the copy.
+ditto "$PRODUCT" "$STAGE/FilmLab.app"
+INFO="$STAGE/FilmLab.app/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO")" == "$VERSION" &&
    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO")" == "$BUILD" ]] ||
   { echo "The built app is not $VERSION ($BUILD)" >&2; exit 1; }
+# A local test's build never saw its entry (the tracked file was left alone): the staged app gets it here.
+if [[ $local_test == 1 ]]; then cp "$STAGE/ReleaseHistory.json" "$STAGE/FilmLab.app/Contents/Resources/ReleaseHistory.json"; fi
+# The app to be signed must carry these very notes: a build made before they were revised is refused, not shipped stale.
+release_history verify "$STAGE/FilmLab.app/Contents/Resources/ReleaseHistory.json"
+# Packaging a build made earlier: a real release records the entry now, if the history lost it.
+if [[ ${FL_SKIP_BUILD:-0} == 1 && $local_test == 0 ]]; then release_history merge "$HISTORY"; fi
 mkdir -p "$OUT/notary"
-ditto "$PRODUCT" "$OUT/FilmLab.app"
+ditto "$STAGE/FilmLab.app" "$OUT/FilmLab.app"
 APP="$OUT/FilmLab.app"
+INFO="$APP/Contents/Info.plist"
 
 # 3. Sign, inside-out.
 fl_sign_app "$APP"
@@ -120,6 +198,7 @@ fi
 
 echo
 echo "Release $VERSION ($BUILD) is ready in $OUT — signed: $FL_SIGNED_WITH, notarized: $NOTARIZED. Nothing was published."
+echo "For publication, the controller must commit the updated Resources/ReleaseHistory.json with the release."
 ls -l "$OUT"
 cat <<EOF
 

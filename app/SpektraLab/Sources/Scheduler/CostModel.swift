@@ -328,6 +328,7 @@ struct CostModel: Sendable {
             // render's own was less (a small band plan, a 12 MP frame).
             peak = max(peak, Self.gainMapDelivery(pixels: pixels, maps: job.gainMaps))
         }
+        peak += Double(job.edgeOnlyBytes)
         // The source plane of the frame the job opens, which the footprint does not show.
         let source = 12 * opened
         return CostEstimate(peakBytes: UInt64(max(peak, 0)), phoneBytes: UInt64(max(peak, 0) + source), seconds: seconds)
@@ -374,6 +375,7 @@ struct CostModel: Sendable {
         // A slide's two renditions are learned apart: their peak and time are not one render's. So is a
         // double exposure's open of two decodes (RFC-048 §5): what it teaches is not a photograph's.
         return "\(job.tier.rawValue)|\(size)|\(how)" + (job.hdrRendition ? "|hdr" : "")
+            + (job.edgeOnlyBytes > 0 ? "|edge-only" : "")
             + (job.decodesOriginal && job.composition != nil ? "|double" : "")
             // A RAW's decode is not a HEIF's: learned apart, so a HEIF's lower peaks never teach the
             // model to price a RAW's under.

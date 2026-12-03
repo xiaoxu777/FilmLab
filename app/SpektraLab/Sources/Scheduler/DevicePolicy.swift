@@ -6,8 +6,50 @@
 //  where; the ones that were not are marked as targets or placeholders.
 
 import Foundation
+#if targetEnvironment(macCatalyst)
+import CoreGraphics
+import Metal
+import os
+#endif
 
 struct DevicePolicy: Sendable {
+    enum Tier: String, Sendable {
+        case low, standard, high
+    }
+
+    struct Limits: Sendable {
+        let previewLongEdge: Int
+        let thumbnailCacheBytes: Int
+        let thumbnailDecodes: Int
+        let fullSizeNeighbourPrefetch: Bool
+        let rawProxyNeighbourPrefetch: Bool
+        let engineDecodePermits: Int
+        let speculativeDecodeSlots: Int
+        let libraryFollowUps: Int
+        let otherFollowUps: Int
+        let dragReprintsPerSecond: Double?
+    }
+
+    let tier: Tier
+    let limits: Limits
+
+    init(developCapMegapixels: Double, tier: Tier = .standard) {
+        self.developCapMegapixels = developCapMegapixels
+        self.tier = tier
+        limits = switch tier {
+        case .low:
+            Limits(previewLongEdge: 1600, thumbnailCacheBytes: 48 << 20, thumbnailDecodes: 2,
+                   fullSizeNeighbourPrefetch: false, rawProxyNeighbourPrefetch: false,
+                   engineDecodePermits: 1, speculativeDecodeSlots: 0,
+                   libraryFollowUps: 1, otherFollowUps: 1, dragReprintsPerSecond: 12)
+        case .standard, .high:
+            Limits(previewLongEdge: 1920, thumbnailCacheBytes: 64 << 20, thumbnailDecodes: 4,
+                   fullSizeNeighbourPrefetch: true, rawProxyNeighbourPrefetch: true,
+                   engineDecodePermits: 3, speculativeDecodeSlots: 4,
+                   libraryFollowUps: 3, otherFollowUps: 1, dragReprintsPerSecond: nil)
+        }
+    }
+
     /// The largest frame this device develops. A file larger than this is not
     /// refused: it is decoded smaller and labelled with the size it was
     /// developed at (ARCHITECTURE §7.9).
@@ -20,10 +62,9 @@ struct DevicePolicy: Sendable {
     /// exports peaked at 26-54 bytes a pixel (1.27-2.6 GB, 2026-10-17/19); a whole
     /// render is 84-100, and the scheduler bands one that would not fit.
     var developCapMegapixels: Double
-    /// New-frame default: 1,920 px covers the fitted reference device canvas with zoom
-    /// headroom. A product size target, not a latency/device qualification.
+    /// New-frame default. 1,920 px covers the fitted reference canvas with zoom headroom.
     /// Cards use their separate 800 px live rendition; export remains native.
-    var previewLongEdge: Int = 1920
+    var previewLongEdge: Int { limits.previewLongEdge }
     /// Settings › Develop › *Preview size*'s choices (`MacSettingsDevelop`). 3,200 and 3,840 px (4K's long edge) since
     /// 2.4.0 (the owner, 2026-11-13: "we're supporting preview of up to 3840px long edge"). Nothing on the way caps a
     /// preview below them: the wire takes 800…8192 (`EngineWire`), a RAW's proxy is the whole decode made smaller by
@@ -56,7 +97,57 @@ struct DevicePolicy: Sendable {
 
     /// The Mac's: the 6,144 MB allowance of a machine with 7 GB or more of memory, which every Mac
     /// this app runs on has (8 GB at the least).
-    static let current = DevicePolicy(developCapMegapixels: ceiling(allowanceMB: 6_144))
+    static let current: DevicePolicy = {
+        let isCheckCopy = Bundle.main.bundleIdentifier?.contains(".check.") == true
+        let args = isCheckCopy ? CommandLine.arguments : []
+        let override = args.firstIndex(of: "--filmlab-device-tier").flatMap { index in
+            args.dropFirst(index + 1).first.flatMap(Tier.init(rawValue:))
+        }
+        #if targetEnvironment(macCatalyst)
+        let host = ProcessInfo.processInfo
+        var count: Int32 = 0
+        var size = MemoryLayout.size(ofValue: count)
+        let hasPerfCount = sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0 && count > 0
+        let cores = hasPerfCount ? Int(count) : host.activeProcessorCount
+        let memory = host.physicalMemory
+        let gpu = MTLCreateSystemDefaultDevice()
+        let workingSet = gpu?.recommendedMaxWorkingSetSize
+        let unified = gpu?.hasUnifiedMemory ?? false
+        let lowPower = gpu?.isLowPower ?? false
+        let display = CGDisplayCopyDisplayMode(CGMainDisplayID())
+        let pixels = display.map { $0.pixelWidth * $0.pixelHeight } ?? 0
+        let tier = override ?? classify(memory: memory, cores: cores, workingSet: workingSet,
+                                        unified: unified, lowPower: lowPower, pixels: pixels)
+        let source = override == nil ? "auto" : "override"
+        let cpuSource = hasPerfCount ? "perflevel0" : "active"
+        let log = Logger(subsystem: "com.spektralab.mac", category: "scheduler")
+        log.notice("""
+            device tier=\(tier.rawValue, privacy: .public) source=\(source, privacy: .public) ram_bytes=\(memory) \
+            cpu_cores=\(cores) cpu_source=\(cpuSource, privacy: .public) gpu=\(gpu?.name ?? "none", privacy: .public) \
+            gpu_working_set_bytes=\(workingSet ?? 0) gpu_unified=\(unified) gpu_low_power=\(lowPower) display_pixels=\(pixels)
+            """)
+        if args.contains("--filmlab-device-tier") || args.contains("--filmlab-perf-tour") {
+            // Check runs: the same line where the run script collects it.
+            FileHandle.standardError.write(Data("device tier=\(tier.rawValue) source=\(source) ram_gib=\(memory >> 30) cpu_cores=\(cores) gpu_working_set_gib=\((workingSet ?? 0) >> 30) gpu_unified=\(unified) display_pixels=\(pixels)\n".utf8))
+        }
+        #else
+        let tier = override ?? .standard
+        #endif
+        return DevicePolicy(developCapMegapixels: ceiling(allowanceMB: 6_144), tier: tier)
+    }()
+
+    static func classify(memory: UInt64, cores: Int, workingSet: UInt64?,
+                         unified: Bool, lowPower: Bool, pixels: Int) -> Tier {
+        let gib: UInt64 = 1 << 30
+        guard let workingSet else { return .low }
+        // The 16 GiB M1 has four performance cores.
+        if memory <= 8 * gib || cores <= 3 || (workingSet > 0 && workingSet < 4 * gib) || lowPower {
+            return .low
+        }
+        let displayAllowance: UInt64 = pixels > 10_000_000 ? 4 : 0
+        let highWorkingSet = ((unified ? 12 : 8) + displayAllowance) * gib
+        return memory >= 24 * gib && cores >= 8 && workingSet >= highWorkingSet ? .high : .standard
+    }
 
     /// The largest frame an allowance develops: less 1.5 GB for the app, at 40 bytes a pixel.
     static func ceiling(allowanceMB: Double) -> Double {

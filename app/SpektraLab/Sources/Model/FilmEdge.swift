@@ -247,6 +247,26 @@ enum FilmEdgeFormat: String, CaseIterable, Identifiable, Codable, Sendable {
         if self == .sprocket135 { return .black }
         return isCine ? .white : nil
     }
+    /// **The numbers a roll of this film carries by its frames** (round 9, the owner: "这个数字要合理，符合一卷胶片实际
+    /// 可以拍出来的胶片数量"): nil where the edge prints no frame number (every cine gauge). 135 and its wide and half
+    /// formats carry the film's own printed numbers, 1–36 (a 36-exposure roll; half frame shares each number between
+    /// two pictures, counted as separate positions). 120 counts the frames its backing paper numbers: 6×4.5 16,
+    /// 6×6 12, 6×7 10, 6×8 9, 6×9 8, 6×12 6, 6×17 4.
+    var rollFrames: ClosedRange<Int>? {
+        switch self {
+        case .half: 1...72
+        case .f135, .xpan, .sprocket135: 1...36
+        case .f645: 1...16
+        case .f6x6: 1...12
+        case .f6x7: 1...10
+        case .f6x8: 1...9
+        case .f6x9: 1...8
+        case .f6x12: 1...6
+        case .f6x17: 1...4
+        case .super8, .cine16, .cine35, .cine65, .cine65x15: nil
+        }
+    }
+
     /// Whether the film has holes on this format with `perforation`: every 135 format and every cine one, and 120
     /// with the keyholes.
     func hasHoles(perforation: FilmEdgePerforation) -> Bool {
@@ -501,13 +521,18 @@ enum FilmEdgeScan: String, CaseIterable, Codable, Identifiable, Sendable {
     var finishKey: String { "scan-v2-\(rawValue)-\(look.lift)-\(look.noise)-\(look.glow)-\(look.softnessDivisor)" }
 }
 
+enum EdgeOnlyFit: String, Codable, CaseIterable, Sendable {
+    case fill, whole
+}
+
 /// **Film Edge** (overscan): the film outside the frame.
 struct FilmEdgeSettings: Codable, Equatable, Sendable {
     /// The keys as they are written: renaming a property must not move its key.
     enum CodingKeys: String, CodingKey {
         case active = "active", format = "format", mode = "mode", gate = "gate", holes = "holes", fog = "fog",
-            leaks = "leaks", turn = "turn", cameraSeed = "cameraSeed", frameNumber = "frameNumber", framing = "framing",
-            edgeBrightness = "edgeBrightness", perforation = "perforation", orientation = "orientation", scan = "scan"
+            leaks = "leaks", turn = "turn", cameraSeed = "cameraSeed", frameNumber = "frameNumber", halfA, edgeOnlyFit, framing = "framing",
+            edgeBrightness = "edgeBrightness", perforation = "perforation", orientation = "orientation", scan = "scan",
+            holesTint = "holesTint"
     }
     var active = false
     var format = FilmEdgeFormat.f135
@@ -516,6 +541,8 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
     var mode = FilmEdgeView.strip
     var gate = FilmEdgeGate.auto
     var holes = FilmEdgeHoles.white
+    /// The light through the holes as an uppercase sRGB #RRGGBB. Nil uses `holes`.
+    var holesTint: String? = nil
     var fog = FilmEdgeScan.clean.look.fog       // 0…4; saved professional values still win except legacy automatic defaults
     var leaks = FilmEdgeScan.clean.look.leaks   // 0…4
     /// Quarter turns of the film around the picture, clockwise (the Frame
@@ -543,6 +570,8 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
     var cameraSeed = 0
     /// The frame's number on the edge print: 1…99, or 0 for the frame seed's draw.
     var frameNumber = 0
+    var edgeOnlyFit = EdgeOnlyFit.fill
+    var halfA = false
     /// The picture in the gate: Film Edge's own framing, kept beside the
     /// photo's crop and never mixed with it (design/overscan §3). A crop at
     /// the gate's shape, straightened; nil is the largest cut about the middle.
@@ -576,6 +605,7 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
         mode = (try? c.decodeIfPresent(FilmEdgeView.self, forKey: .mode)) ?? d.mode
         gate = (try? c.decodeIfPresent(FilmEdgeGate.self, forKey: .gate)) ?? d.gate
         holes = (try? c.decodeIfPresent(FilmEdgeHoles.self, forKey: .holes)) ?? d.holes
+        holesTint = try c.decodeIfPresent(String.self, forKey: .holesTint)?.uppercased()
         // An explicit scan keeps the previous decoder fallback too if its fog field was omitted.
         let defaultFog = c.contains(.scan) ? FilmEdgeScan.natural.look.fog : d.fog
         fog = try c.decodeIfPresent(Double.self, forKey: .fog) ?? defaultFog
@@ -590,6 +620,8 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
             fog = FilmEdgeScan.clean.look.fog
         }
         cameraSeed = try c.decodeIfPresent(Int.self, forKey: .cameraSeed) ?? d.cameraSeed
+        edgeOnlyFit = try c.decodeIfPresent(EdgeOnlyFit.self, forKey: .edgeOnlyFit) ?? .fill
+        halfA = try c.decodeIfPresent(Bool.self, forKey: .halfA) ?? false
         frameNumber = try c.decodeIfPresent(Int.self, forKey: .frameNumber) ?? d.frameNumber
         framing = try? c.decodeIfPresent(Geometry.self, forKey: .framing)
         edgeBrightness = try c.decodeIfPresent(Double.self, forKey: .edgeBrightness) ?? d.edgeBrightness
@@ -604,12 +636,15 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
         try c.encode(mode, forKey: .mode)
         try c.encode(gate, forKey: .gate)
         try c.encode(holes, forKey: .holes)
+        try c.encodeIfPresent(holesTint?.uppercased(), forKey: .holesTint)
         try c.encode(fog, forKey: .fog)
         try c.encode(leaks, forKey: .leaks)
         try c.encode(turn, forKey: .turn)
         try c.encodeIfPresent(orientation, forKey: .orientation)
         try c.encodeIfPresent(scan, forKey: .scan)
         try c.encode(cameraSeed, forKey: .cameraSeed)
+        if edgeOnlyFit != .fill { try c.encode(edgeOnlyFit, forKey: .edgeOnlyFit) }
+        if halfA { try c.encode(true, forKey: .halfA) }
         try c.encode(frameNumber, forKey: .frameNumber)
         try c.encodeIfPresent(framing, forKey: .framing)
         try c.encode(edgeBrightness, forKey: .edgeBrightness)
@@ -622,9 +657,74 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
     mutating func take(format new: FilmEdgeFormat, stockID: String) {
         // (a cine gauge: its holes start white, no keyholes -- the engine refuses them off 120)
         let was120 = format.is120
+        if new != .half { halfA = false }
         format = new
-        if let h = new.startingHoles { holes = h }
+        if let h = new.startingHoles {
+            holes = h
+            holesTint = nil
+        }
         if !new.is120 { perforation = .none } else if !was120 { perforation = FilmEdgePerforation.starting(stockID: stockID) }
+        frameNumber = Self.kept(frameNumber, on: new)
+    }
+
+    /// A chosen number on `format`: auto (0) stays auto; a number the roll cannot carry comes to its last frame.
+    static func kept(_ number: Int, on format: FilmEdgeFormat) -> Int {
+        guard number > 0, let roll = format.rollFrames else { return 0 }
+        return min(number, format == .half ? 36 : roll.upperBound)
+    }
+
+    /// The positions this edge actually prints beside a standalone picture.
+    struct Roll {
+        let format: FilmEdgeFormat
+        let lettered: Bool
+        var range: ClosedRange<Int>? { format == .half && !lettered ? 1...36 : format.rollFrames }
+
+        func text(_ edge: FilmEdgeSettings) -> String {
+            guard edge.frameNumber > 0 else { return "" }
+            return String(edge.frameNumber) + (lettered && edge.halfA ? "A" : "")
+        }
+
+        func position(_ edge: FilmEdgeSettings) -> Int {
+            let n = FilmEdgeSettings.kept(edge.frameNumber, on: format)
+            return lettered && n > 0 ? 2 * n - (edge.halfA ? 0 : 1) : n
+        }
+
+        func position(for text: String) -> Int? {
+            let a = lettered && text.uppercased().hasSuffix("A")
+            guard let n = Int(a ? String(text.dropLast()) : text), n > 0,
+                  FilmEdgeSettings.kept(n, on: format) == n else { return nil }
+            return lettered ? 2 * n - (a ? 0 : 1) : n
+        }
+
+        func set(_ position: Int, on edge: inout FilmEdgeSettings) {
+            let p = min(max(0, position), range?.upperBound ?? 0)
+            edge.halfA = lettered && p > 0 && p.isMultiple(of: 2)
+            edge.frameNumber = lettered ? (p + 1) / 2 : p
+        }
+
+        func counted(_ edge: FilmEdgeSettings, by step: Int) -> FilmEdgeSettings {
+            guard step != 0, edge.frameNumber > 0, let range else { return edge }
+            var next = edge
+            let n = range.count, first = position(edge) - range.lowerBound
+            set(range.lowerBound + ((first + step % n) % n + n) % n, on: &next)
+            return next
+        }
+    }
+
+    func roll(edgeText: String) -> Roll {
+        // Fuji negative/slide, HP5 and CineStill show N there. Vision3 has no numbers.
+        let lettered: Bool
+        switch edgeText {
+        case "S-400", "PRO400H", "FUJI RDPIII", "RVP100", "FUJI 100 ACROS II", "ILFORD HP5 PLUS": lettered = false
+        default: lettered = !edgeText.hasPrefix("EASTMAN") && !edgeText.hasPrefix("CINESTILL")
+        }
+        return Roll(format: format, lettered: format == .half && lettered)
+    }
+
+    func engineNumber(edgeText: String) -> Int {
+        let n = frameNumber.clamped(to: Self.frameNumberRange)
+        // On Kodak, the A beside the picture reads (N−1)A. Old numeric saves keep their phase.
+        return halfA && n > 0 && roll(edgeText: edgeText).lettered ? min(n + 1, 99) : n
     }
 
     /// True when the engine draws the film.
@@ -725,6 +825,10 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
         var fields: [(name: String, value: ParamValue, layer: ParamLayer)] = [
             ("overscan_active", .bool(effective), .shoot),
         ]
+        // Keep the empty reset on the wire when the edge is off so it reaches an open session.
+        if EngineFeatures.knows(.holesColour) {
+            fields.append(("overscan_holes_rgb", .string(effective ? (holesTint?.uppercased() ?? "") : ""), .shoot))
+        }
         guard effective else { return fields }
         fields += [
             ("overscan_format", .string(format.rawValue), .shoot),
@@ -733,7 +837,7 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
             ("overscan_holes", .string(holes.rawValue), .shoot),
             ("overscan_camera_seed", .double(Double(cameraSeed.clamped(to: Self.seedRange))), .shoot),
             ("overscan_frame_seed", .double(Double(frameSeed.clamped(to: Self.seedRange))), .shoot),
-            ("overscan_frame_number", .double(Double(frameNumber.clamped(to: Self.frameNumberRange))), .shoot),
+            ("overscan_frame_number", .double(Double(engineNumber(edgeText: edgeText))), .shoot),
             ("overscan_fog", .double(fog.clamped(to: Self.fogRange)), .shoot),
             ("overscan_leaks", .double(leaks.clamped(to: Self.leaksRange)), .shoot),
             // Display names only: the host chooses what the edge prints.

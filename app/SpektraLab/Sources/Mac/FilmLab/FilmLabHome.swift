@@ -59,7 +59,7 @@ final class FilmLabHome {
         guard entrance == run, entrancePlayed, shown, !welcome else { return }
         FilmLabOpening.shared.log("home entrance finished; long=\(entranceLong); run=\(run)")
         armReplayCheck()
-        guard !returnCheckStarted,
+        guard !returnCheckStarted, FilmLabCheckCopy.isOne,
               let seconds = FilmLabCheckArgs.value("--filmlab-home-return-after").flatMap(Double.init),
               seconds.isFinite, seconds >= 0 else { return }
         returnCheckStarted = true
@@ -84,7 +84,7 @@ final class FilmLabHome {
     }
 
     private func armReplayCheck() {
-        guard !replayCheckStarted,
+        guard !replayCheckStarted, FilmLabCheckCopy.isOne,
               let seconds = FilmLabCheckArgs.value("--filmlab-home-replay-after").flatMap(Double.init),
               seconds.isFinite, seconds >= 0 else { return }
         replayCheckStarted = true
@@ -473,6 +473,7 @@ struct FilmLabHomeView: View {
             home.homeAppeared()
             FilmLabCheckCorner.startIfAsked()
             FilmLabImportProbe.shared?.start(model: model) { openFolder(store) }
+            HDRProbe.startIfAsked(model)   // edr9 round 9: a check copy's `--hdr-probe` (HDRProbe.swift); nothing otherwise
             // A check's launch, for `--capture-window`: the sheet with a folder in it, or the first card lit as a drag lights it.
             if let path = FilmLabCheckArgs.value("--filmlab-newproject") {
                 FilmLabNewProject.shared.open(with: [URL(fileURLWithPath: path, isDirectory: true)])

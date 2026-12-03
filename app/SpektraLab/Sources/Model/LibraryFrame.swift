@@ -218,9 +218,7 @@ struct LibraryFrame: Identifiable, Equatable, Sendable {
     /// framing while a film edge is on (the photo's crop is kept beside it and
     /// returns when the film goes), the photo's crop otherwise.
     var pictureGeometry: Geometry {
-        guard edit.filmEdge.effective else { return edit.geometry }
-        return FilmFraming.resolved(edit.filmEdge, source: CGSize(width: originalSize.width, height: originalSize.height),
-                                    photo: edit.geometry)
+        edit.pictureGeometry(source: originalSize)
     }
 
     /// The picture's shape as it is shown and exported: the cut, then the
@@ -238,13 +236,14 @@ struct LibraryFrame: Identifiable, Equatable, Sendable {
     /// most of the photo, a film edge (the host cuts the gate, and the canvas is the film at the preview's
     /// size) and a half-frame pair are decoded at the preview's size, as before.
     func previewDevelopLongEdge(_ edit: FrameEdit) -> Int {
-        guard !isPair, !edit.filmEdge.effective else { return previewSize.longEdge }
+        guard !isPair, !(edit.appliesFilm && edit.filmEdge.effective), !usesEdgeOnly(edit) else { return previewSize.longEdge }
         return Geometry.previewDecodeLongEdge(edit.geometry, preview: previewSize.longEdge, original: originalSize)
     }
 
     /// The frame such a develop opens, where it is larger than its canvas (the preview): the job is priced
     /// by it (`RenderJob.opens`), and the engine refuses a decode larger than the job's price. Nil: the canvas.
     func previewDevelopOpens(_ edit: FrameEdit) -> PixelSize? {
+        if usesEdgeOnly(edit) { return previewEdgeOpen(edit) }
         let edge = previewDevelopLongEdge(edit)
         return edge > previewSize.longEdge ? originalSize.scaled(toLongEdge: edge) : nil
     }

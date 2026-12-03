@@ -27,13 +27,27 @@ enum FilmLabFlightSourceRole: Hashable { case cell, preview }
 private struct FilmLabFlightSourceContext {
     let row: MacImage
     let role: FilmLabFlightSourceRole
-    let owner: UUID
+}
+
+/// The selected tile owns its displayed bitmap even after ThumbnailStore evicts it. A camera
+/// tile already includes its camera crop. FrameView's pixels still need the held frame's map.
+struct FilmLabFlightPixels: PreferenceKey {
+    struct Drawn {
+        let image: UIImage
+        let picture: PictureRef?
+        var frame: LibraryFrame?
+    }
+    static var defaultValue: Drawn? { nil }
+    static func reduce(value: inout Drawn?, nextValue: () -> Drawn?) {
+        if let next = nextValue() { value = next }
+    }
 }
 
 /// Viewport (normalised) → this already-decoded bitmap (normalised). A second map removes a baked edge continuously
 /// during the flight, without re-rendering the photo or changing its measured material/profile.
 struct FilmLabFlightAsset {
     var image: UIImage
+    var pictureRef: PictureRef?
     var map = MaskMatrix.identity
     var landingMap: MaskMatrix?
     var imageToSource: MaskMatrix?
@@ -43,14 +57,15 @@ struct FilmLabFlightAsset {
     var identity: ObjectIdentifier { image.cgImage.map(ObjectIdentifier.init) ?? ObjectIdentifier(image) }
 
     @MainActor static func cached(frame: LibraryFrame, edit: FrameEdit, developed: DevelopedPicture? = nil,
-                                  original: Bool = false, model: AppServices) -> FilmLabFlightAsset? {
+                                  original: Bool = false, model: AppServices, drawn: FilmLabFlightPixels.Drawn? = nil) -> FilmLabFlightAsset? {
         let made = original ? nil : (developed ?? frame.shownDevelop)
         let ref = original ? (frame.originalPicture ?? frame.picture) : (made?.picture ?? frame.picture)
         let served = !original && developed == nil && made != nil ? (Layer2Copies.shared.served(frame) ?? ref) : ref
-        guard let image = ThumbnailStore.shared.cachedAny(served) else { return nil }
+        let displayed = drawn?.picture == served ? drawn?.image : nil
+        guard let image = displayed ?? ThumbnailStore.shared.cachedAny(served) else { return nil }
         let source = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
         let base = made.map { CGSize(width: $0.size.width, height: $0.size.height) } ?? source
-        var asset = FilmLabFlightAsset(image: image)
+        var asset = FilmLabFlightAsset(image: image, pictureRef: served)
         // The library can still be displaying the open session's bare develop after leaving Develop.
         // Its saved edit includes the edge. Register this bitmap using the edit that produced the displayed pixels.
         var bitmapEdit = edit
@@ -80,10 +95,40 @@ struct FilmLabFlightAsset {
         var asset = cached(frame: frame, edit: edit, developed: developed, original: original, model: model)
         if !original, edit.finishedActs(isComposite: frame.isComposite), let cg = model.openSession(frame.id)?.layer2.shown {
             asset?.image = UIImage(cgImage: cg)
+            asset?.pictureRef = nil
         }
         return asset
     }
 
+}
+
+// FramePicture requests the kept develop (sometimes its Layer 2 copy) by a different cache key
+// from the strip's camera thumbnail. Lend only the Develop canvas this frame's other sources.
+struct FilmLabCanvasSource {
+    let frame: LibraryFrame
+    let edit: FrameEdit
+    let served: PictureRef
+
+    @MainActor init?(frame: LibraryFrame, edit: FrameEdit) {
+        guard let kept = frame.shownDevelop else { return nil }
+        self.frame = frame
+        self.edit = edit
+        self.served = Layer2Copies.shared.served(frame) ?? kept.picture
+    }
+
+    var cameraFrame: LibraryFrame {
+        var camera = frame
+        camera.developed = nil
+        return camera
+    }
+}
+
+private struct FilmLabCanvasSourceKey: EnvironmentKey { static let defaultValue: FilmLabCanvasSource? = nil }
+extension EnvironmentValues {
+    var filmLabCanvasSource: FilmLabCanvasSource? {
+        get { self[FilmLabCanvasSourceKey.self] }
+        set { self[FilmLabCanvasSourceKey.self] = newValue }
+    }
 }
 
 @MainActor @Observable
@@ -144,6 +189,13 @@ final class FilmLabMotionFlight {
         var refreshAsset: @MainActor () -> FilmLabFlightAsset?
     }
     var active: Bool { phase != .idle }
+    func hasSourceCell(_ id: MacImage.ID) -> Bool { sources[.cell]?.row == id && sources[.cell]?.epoch == generation }
+    /// An endpoint can still own pixels evicted from ThumbnailStore. Borrow only an exact native
+    /// reference, never a pre-cropped camera tile or a live Layer 2 composite as its uncut source.
+    func retainedImage(for ref: PictureRef, row: MacImage.ID, frame: UUID) -> UIImage? {
+        if target?.id == frame, let asset = target?.asset, asset.pictureRef == ref { return asset.image }
+        return sources.values.first { $0.row == row && $0.asset.pictureRef == ref }?.asset.image
+    }
     func hidesOrReveals(_ id: LibraryFrame.ID) -> Bool {
         (phase == .flyingIn || phase == .landedWaitingForPicture || phase == .fading) && (frameID == nil || frameID == id)
     }
@@ -280,6 +332,8 @@ final class FilmLabMotionFlight {
     }
 
     private func prepare(_ row: MacImage, mode: WorkspaceMode, model: AppServices) -> Bool {
+        let perf = FilmLabPerfTour.begin("prepare cell flight")
+        defer { FilmLabPerfTour.end(perf) }
         guard MacShellPath.develop(model.router.path) == nil else { return false }
         intendedMode = mode
         target = nil
@@ -314,6 +368,7 @@ final class FilmLabMotionFlight {
         libraryOpacity = 1; phase = .flyingIn
         CATransaction.begin()
         surface.show(source.asset, at: start, radius: source.radius, opacity: source.opacity, preserveBackdrop: true)
+        surface.fadeBackdrop(seconds: duration)
         if !decorated, source.asset.gate != nil, let id = frameID, let frame = model.library.frame(id) {
             var bare = model.openSession(id)?.edit ?? frame.edit
             bare.filmEdge.active = false; bare.dateBack.active = false; bare.watermarks = []
@@ -323,9 +378,9 @@ final class FilmLabMotionFlight {
         travel(to: predicted.picture, map: departure?.asset.landingMap ?? departure?.asset.map ?? .identity,
                reverse: false, clip: predicted.canvas)
         CATransaction.commit()
-        CATransaction.flush()
+        FilmLabPerfTour.mark("flush flight transaction") { CATransaction.flush() }
         FilmLabMotionFlightProbe.committed()
-        // Navigation releases the snapshot when the destination mounts, including a cold catalog adoption.
+        // A cold adoption can outlast the flight. Only the opaque shield is visible behind the plate then.
         return true
     }
 
@@ -395,8 +450,9 @@ final class FilmLabMotionFlight {
 
     private func startIn(targetID: LibraryFrame.ID, target: Target?) {
         frameID = targetID; mounted = true
-        surface?.revealPage()
-        surface?.fadeBackdrop(seconds: max(fadeDuration, min(duration, movingUntil - CACurrentMediaTime())))
+        // The inward snapshot is already dissolving. A reversed outward flight may still have a fresh one.
+        surface?.fadeBackdrop(seconds: duration)
+        surface?.fadeShield(seconds: 0.22 * FilmLabFlightOptions.slow)
         libraryOpacity = FilmLabFlightOptions.hold.map { 1 - FilmLabFlightOptions.eased($0) } ?? 0
         if let target {
             reportTarget(id: targetID, rect: target.rect, clip: target.clip, asset: target.asset,
@@ -491,6 +547,8 @@ final class FilmLabMotionFlight {
     }
 
     @discardableResult private func beginOut(model: AppServices) -> Bool {
+        let perf = FilmLabPerfTour.begin("prepare return flight")
+        defer { FilmLabPerfTour.end(perf) }
         guard !FilmLabFlightOptions.off else {
             end(); FilmLabMotionFlightProbe.baseline("out-fallback"); return false
         }
@@ -594,7 +652,9 @@ final class FilmLabMotionFlight {
             if let row = flight.rowID ?? browser.focus { withTransaction(still) { browser.scrollTarget = row } }
             flight.libraryOpacity = FilmLabFlightOptions.hold.map(FilmLabFlightOptions.eased) ?? 1
             if flight.phase != .holdingOut {
-                flight.surface?.revealPage()
+                if flight.surface?.backdropIsFading == true {
+                    flight.surface?.fadeShield(seconds: flight.fadeDuration)
+                } else { flight.surface?.revealPage() }
                 flight.surface?.fadeBackdrop(seconds: flight.duration)
             }
         }
@@ -637,10 +697,14 @@ final class FilmLabMotionFlight {
         surface?.fade(seconds: fadeDuration)
         later(fadeDuration) { flight in
             guard flight.motion == ticket else { return }
-            FilmLabMotionFlightProbe.handoff(overlay: flight.surface?.pictureRect ?? .zero,
-                canvas: flight.target?.rect, destination: flight.inward ? flight.target?.rect : flight.returnDestination?.rect,
-                reason: reason)
-            flight.end()
+            let finish = { [weak flight] in
+                guard let flight, flight.motion == ticket else { return }
+                FilmLabMotionFlightProbe.handoff(overlay: flight.surface?.pictureRect ?? .zero,
+                    canvas: flight.target?.rect, destination: flight.inward ? flight.target?.rect : flight.returnDestination?.rect,
+                    reason: reason)
+                flight.end()
+            }
+            if let surface = flight.surface { surface.afterShieldFade(finish) } else { finish() }
         }
     }
 
@@ -661,6 +725,7 @@ final class FilmLabMotionFlight {
             }
         }
     }
+
     private func later(_ seconds: Double, _ action: @escaping @MainActor (FilmLabMotionFlight) -> Void) {
         let ticket = generation
         Task { @MainActor [weak self] in
@@ -689,6 +754,7 @@ final class FilmLabMotionFlight {
     private var originClip = CGRect.zero
     private var pageSnapshot: UIView?
     private var pageShield: UIView?
+    private var shieldHandoff: (() -> Void)?
     // A superseding navigation also removes this outgoing drawing.
     private var columnSnapshot: UIView?
     override init(frame: CGRect) {
@@ -716,6 +782,8 @@ final class FilmLabMotionFlight {
     /// page host (the toolbar remains live), and punch out the departing photograph so it never appears twice.
     /// The shield hides the old live page until SwiftUI can commit its replacement; the snapshot itself fades in CA.
     func capturePage(excluding photograph: CGRect) -> Bool {
+        let perf = FilmLabPerfTour.begin("snapshot page")
+        defer { FilmLabPerfTour.end(perf) }
         let start = FilmLabSwitchTiming.start()
         defer { FilmLabSwitchTiming.end("snapshot.page", start) }
         if pageSnapshot != nil { return true }
@@ -758,13 +826,39 @@ final class FilmLabMotionFlight {
         insertSubview(page, belowSubview: imageStage)
         pageShield = shield; pageSnapshot = page
     }
+    var backdropIsFading: Bool { pageSnapshot?.layer.opacity == 0 }
     func fadeBackdrop(seconds: Double) {
-        guard let pageSnapshot else { return }
+        guard let pageSnapshot, !backdropIsFading else { return }
         let from = (pageSnapshot.layer.presentation() ?? pageSnapshot.layer).opacity
         CATransaction.begin(); CATransaction.setDisableActions(true); pageSnapshot.layer.opacity = 0; CATransaction.commit()
         animate(pageSnapshot.layer, "opacity", from: NSNumber(value: from), to: NSNumber(value: 0), seconds: seconds)
     }
-    func revealPage() { pageShield?.removeFromSuperview(); pageShield = nil }
+    func fadeShield(seconds: Double) {
+        guard let shield = pageShield, shield.layer.opacity != 0 else { return }
+        let from = (shield.layer.presentation() ?? shield.layer).opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak self, weak shield] in
+            Task { @MainActor in
+                guard let self, let shield, self.pageShield === shield else { return }
+                let finish = self.shieldHandoff
+                self.revealPage()
+                finish?()
+            }
+        }
+        shield.layer.opacity = 0
+        // Begin with the destination's commit, even if laying it out blocks this turn.
+        animate(shield.layer, "opacity", from: from, to: Float(0), seconds: seconds, onCommit: true)
+        CATransaction.commit()
+    }
+    func afterShieldFade(_ finish: @escaping () -> Void) {
+        if pageShield?.layer.opacity == 0 { shieldHandoff = finish } else { finish() }
+    }
+    func revealPage() {
+        shieldHandoff = nil
+        pageShield?.removeFromSuperview(); pageShield = nil
+    }
+
     /// Read the old column before constructing any outgoing overlay. Crop in window coordinates, then put the
     /// retained drawing back in host coordinates; neither the live column nor the photo's geometry is changed.
     func captureColumn(at rect: CGRect?) -> UIView? {
@@ -1062,10 +1156,10 @@ final class FilmLabMotionFlight {
             revealPage()
         }
     }
-    private func animate(_ layer: CALayer, _ key: String, from: Any, to: Any, seconds: Double) {
+    private func animate(_ layer: CALayer, _ key: String, from: Any, to: Any, seconds: Double, onCommit: Bool = false) {
         let a = CABasicAnimation(keyPath: key)
         a.fromValue = from; a.toValue = to; a.duration = seconds
-        a.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+        if !onCommit { a.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) }
         a.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.6, 0.35, 1)
         if let hold = FilmLabFlightOptions.hold { a.speed = 0; a.timeOffset = seconds * hold }
         layer.add(a, forKey: key)
@@ -1102,18 +1196,29 @@ private struct FilmLabFlightHost: ViewModifier {
                 FilmLabMotionFlight.current = flight; flight.reduce = reduce
                 flight.route(develop, model: model)
                 FilmLabMotionFlightProbe.startIfAsked(model: model)
+                FilmLabPerfTour.startIfAsked(model: model)
             }
-            .onChange(of: develop) { _, now in flight.route(now, model: model) }
+            .onChange(of: develop) { _, now in
+                if now == nil { MacDevelopOpening.cancelPending() }
+                flight.route(now, model: model)
+            }
             .onChange(of: reduce) { _, now in
                 flight.reduce = now
                 if flight.active, flight.phase != .holdingOut, flight.phase != .holdingIn { flight.end() }
             }
             .onChange(of: MacShellBar.shared.develop?.surface) { previous, now in
+                if previous == .develop, now != .develop { MacDevelopOpening.cancelPending() }
                 if previous != nil, let now, flight.inward, flight.mounted, develop != nil {
                     flight.supersede(with: now)
                 }
             }
-            .onDisappear { flight.end(); if FilmLabMotionFlight.current === flight { FilmLabMotionFlight.current = nil } }
+            .onDisappear {
+                flight.end()
+                if FilmLabMotionFlight.current === flight {
+                    MacDevelopOpening.cancelPending()
+                    FilmLabMotionFlight.current = nil
+                }
+            }
     }
 }
 
@@ -1225,8 +1330,11 @@ private struct FilmLabFlightSource: ViewModifier {
     func body(content: Content) -> some View {
         let chosen = enabled && flight != nil && !FilmLabFlightOptions.off && (role != .preview || preview)
         let hidden = chosen && role == .cell && flight?.hidesPicture == true && flight?.rowID == row.id
+        // end() advances the generation even when the kept cell's bitmap and bounds stay identical.
+        let epoch = chosen ? flight?.generation ?? 0 : 0
+        let inLibrary = chosen && MacShellPath.develop(router.path) == nil
         content
-            .environment(\.flightSource, chosen ? FilmLabFlightSourceContext(row: row, role: role, owner: owner) : nil)
+            .environment(\.flightSource, chosen ? FilmLabFlightSourceContext(row: row, role: role) : nil)
             .background {
                 if FilmLabSwitchStress.enabled, role == .preview, preview, let id = row.develop?.frameID,
                    let kept = model.library.frame(id) {
@@ -1234,10 +1342,15 @@ private struct FilmLabFlightSource: ViewModifier {
                     FilmLabStressMark(.libraryPicture, frame: id, row: row.id, image: shown.shownDevelop?.picture ?? shown.picture)
                 }
             }
-            .background {
+            .backgroundPreferenceValue(FilmLabFlightPixels.self) { drawn in
                 if chosen {
-                    let frame = row.develop.flatMap { model.library.frame($0.frameID) }.map { MacShownFrame.of($0, model: model) }
-                    let asset = frame.flatMap { FilmLabFlightAsset.cached(frame: $0, edit: $0.edit, model: model) }
+                    let frame = drawn?.frame ?? row.develop.flatMap { model.library.frame($0.frameID) }
+                        .map { MacShownFrame.of($0, model: model) }
+                    let asset: FilmLabFlightAsset? = if let drawn, drawn.picture == nil {
+                        FilmLabFlightAsset(image: drawn.image)
+                    } else {
+                        frame.flatMap { FilmLabFlightAsset.cached(frame: $0, edit: $0.edit, model: model, drawn: drawn) }
+                    }
                     if role == .cell, row.id == flight?.rowID, flight?.inward == false, flight?.phase == .fading {
                         FilmLabLibraryPresentation(flight: flight, generation: flight?.generation)
                     }
@@ -1247,12 +1360,11 @@ private struct FilmLabFlightSource: ViewModifier {
                     Color.clear.onGeometryChange(for: FilmLabFlightReading.self) { geo in
                         let box = FilmLabFlightReading.sourceRect(geo, role: role, size: asset.map { $0.displaySize ?? $0.image.size })
                         return FilmLabFlightReading(rect: box, image: asset?.identity,
-                            stamp: frame?.shownDevelop?.stamp, generation: flight?.generation ?? 0,
-                            inLibrary: MacShellPath.develop(router.path) == nil)
+                            stamp: frame?.shownDevelop?.stamp, generation: epoch, inLibrary: inLibrary)
                     } action: { reading in
-                        guard let flight else { return }
+                        guard let flight, reading.inLibrary, reading.generation == flight.generation else { return }
                         guard let asset else {
-                            if frame != nil { flight.forgetSource(row.id, role: role, owner: owner) }
+                            flight.forgetSource(row.id, role: role, owner: owner)
                             return
                         }
                         flight.reportSource(row, role: role, rect: reading.rect, asset: asset,
@@ -1267,33 +1379,16 @@ private struct FilmLabFlightSource: ViewModifier {
 
 private struct FilmLabFlightBitmap: ViewModifier {
     let image: UIImage?
+    let picture: PictureRef?
     @Environment(\.flightSource) private var source
-    @Environment(\.filmLabFlight) private var flight
-    @Environment(AppRouter.self) private var router
     func body(content: Content) -> some View {
-        content.background {
-            if FilmLabMotionFlightProbe.enabled, let source, source.role == .cell, image != nil {
-                FilmLabStressMark(.libraryPicture, row: source.row.id, slot: -1)
-            }
-            if FilmLabSwitchStress.enabled, let source, source.role == .preview, let image, image.size.height > 0 {
-                FilmLabStressMark(.libraryPicture, row: source.row.id, aspect: image.size.width / image.size.height)
-            }
-            if let source, let flight {
-                Color.clear.onGeometryChange(for: FilmLabFlightReading.self) { geo in
-                    let box = FilmLabFlightReading.sourceRect(geo, role: source.role, size: image?.size)
-                    return FilmLabFlightReading(rect: box,
-                        image: image.map(ObjectIdentifier.init), stamp: nil, generation: flight.generation,
-                        inLibrary: MacShellPath.develop(router.path) == nil)
-                } action: { reading in
-                    guard let image else {
-                        if reading.inLibrary, source.row.develop == nil { flight.forgetSource(source.row.id, role: source.role, owner: source.owner) }
-                        return
-                    }
-                    flight.reportSource(source.row, role: source.role, rect: reading.rect, asset: FilmLabFlightAsset(image: image),
-                                        epoch: reading.generation, inLibrary: reading.inLibrary, owner: source.owner)
+        content
+            .preference(key: FilmLabFlightPixels.self, value: source == nil ? nil : image.map { .init(image: $0, picture: picture) })
+            .background {
+                if FilmLabSwitchStress.enabled, picture == nil, let source, source.role == .preview, let image, image.size.height > 0 {
+                    FilmLabStressMark(.libraryPicture, row: source.row.id, aspect: image.size.width / image.size.height)
                 }
             }
-        }
     }
 }
 
@@ -1320,7 +1415,7 @@ private struct FilmLabFlightTarget: ViewModifier {
     func body(content: Content) -> some View {
         if enabled, let flight, !FilmLabFlightOptions.off {
             let resolve = pictureResolver()
-            let asset = FilmLabSwitchTiming.measure("flight.canvasImage", resolve)
+            let asset = FilmLabPerfTour.mark("resolve flight bitmap") { FilmLabSwitchTiming.measure("flight.canvasImage", resolve) }
             let made = developed ?? frame.shownDevelop
             let ready = !original && !standIn && made != nil && asset != nil && (developed != nil || edit.filmEdge.active == frame.edit.filmEdge.active)
                 && (!flight.active || !flight.inward || model.openSession(frame.id)?.isCatchingUp != true)
@@ -1403,9 +1498,28 @@ extension View {
     func filmLabFlightSource(_ row: MacImage, role: FilmLabFlightSourceRole, enabled: Bool = true) -> some View {
         modifier(FilmLabFlightSource(row: row, role: role, enabled: enabled))
     }
-    func filmLabFlightBitmap(_ image: UIImage?) -> some View { modifier(FilmLabFlightBitmap(image: image)) }
-    func filmLabFlightTarget(frame: LibraryFrame, edit: FrameEdit, developed: DevelopedPicture?, original: Bool, standIn: Bool, enabled: Bool, canvas: CGRect) -> some View {
-        modifier(FilmLabFlightTarget(frame: frame, edit: edit, developed: developed, original: original, standIn: standIn, enabled: enabled, canvas: canvas))
+    func filmLabFlightBitmap(_ image: UIImage?, picture: PictureRef? = nil) -> some View {
+        modifier(FilmLabFlightBitmap(image: image, picture: picture))
+    }
+    @ViewBuilder func filmLabFlightTarget(frame: LibraryFrame, edit: FrameEdit, developed: DevelopedPicture?, original: Bool, standIn: Bool, enabled: Bool, canvas: CGRect) -> some View {
+        let source = enabled && developed == nil && !original ? FilmLabCanvasSource(frame: frame, edit: edit) : nil
+        let target = environment(\.filmLabCanvasSource, standIn ? nil : source)
+            .overlay {
+                // The edge morph samples its *edged* bitmap at the film gate. An uncut camera thumbnail
+                // belongs above that drawing, in the bare destination rect, not inside its gate transform.
+                if standIn, !edit.filmEdge.effective, let source, let kept = frame.shownDevelop,
+                   ThumbnailStore.shared.cachedAny(kept.picture) == nil,
+                   ThumbnailStore.shared.cachedAny(frame.picture) != nil {
+                    GeometryReader { geo in
+                        DevelopedFrameView(frame: source.cameraFrame, edit: edit, pointSize: max(geo.size.width, geo.size.height))
+                    }
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .modifier(FilmLabFlightTarget(frame: frame, edit: edit, developed: developed, original: original, standIn: standIn, enabled: enabled, canvas: canvas))
+        if FilmLabPerfTour.enabled && enabled && !original {
+            target.environment(\.filmLabPerfFrame, frame.id)
+        } else { target }
     }
     func filmLabFlightColumn(enabled: Bool = true) -> some View { modifier(FilmLabFlightColumn(enabled: enabled)) }
 }
