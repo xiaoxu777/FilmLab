@@ -1,5 +1,64 @@
 [
   {
+    "version": "2.8.0",
+    "build": "6",
+    "date": "2026-12-03",
+    "notes": {
+      "zh-Hans": [
+        "支持更多相机的 RAW：索尼、佳能、尼康、富士、松下、奥林巴斯、宾得、徕卡、飞思",
+        "很暗的 RAW 导入时自动提亮，曝光数值看得见，可以拉回",
+        "新增「高光亮度」：在 HDR 屏幕上让灯和天空更亮（冲洗 › 解码 › 高动态范围）",
+        "普通照片可以只加片边，不改颜色",
+        "普通版可以改齿孔颜色和片边数字",
+        "打开照片更顺：不再整窗切换，换照片不再出现空白",
+        "按电脑性能自动调整预览和缓存",
+        "更新后会显示更新内容，菜单里可以看更新日志",
+        "导出预览里点一下设备就能放大",
+        "开场卡片变小，开场更流畅",
+        "修复：引导最后一页翻过来时会闪一下"
+      ],
+      "zh-Hant": [
+        "支援更多相機的 RAW：Sony、Canon、Nikon、富士、Panasonic、Olympus、Pentax、Leica、Phase One",
+        "很暗的 RAW 匯入時自動提亮，曝光數值看得到，可以拉回",
+        "新增「高光亮度」：在 HDR 螢幕上讓燈光和天空更亮（沖洗 › 解碼 › 高動態範圍）",
+        "一般照片可以只加片邊，不改顏色",
+        "一般版可以改齒孔顏色和片邊數字",
+        "開啟照片更順：不再整個視窗切換，換照片不再出現空白",
+        "依電腦效能自動調整預覽和快取",
+        "更新後會顯示更新內容，選單裡可以看更新日誌",
+        "匯出預覽中點一下裝置就能放大",
+        "開場卡片變小，開場更流暢",
+        "修正：導覽最後一頁翻過來時會閃一下"
+      ],
+      "en": [
+        "Raw files from more cameras: Sony, Canon, Nikon, Fujifilm, Panasonic, Olympus, Pentax, Leica and Phase One.",
+        "Very dark raw files are brightened on import. The exposure value is visible and you can drag it back.",
+        "New Highlight Brightness: lamps and sky glow brighter on HDR screens (Develop › Decode › High Dynamic Range).",
+        "Add a film edge to an ordinary photo without changing its colour.",
+        "Normal mode can set the perforation colour and the edge frame number.",
+        "Opening a photo is smoother: no whole-window switch, no blank canvas between photos.",
+        "Previews and caches adjust to your Mac's performance.",
+        "See what's new after an update, and read the update log from the menu.",
+        "Click the device in the export preview to zoom in.",
+        "A smaller, smoother opening.",
+        "Fixed a flash when turning to the last page of the tour."
+      ],
+      "ja": [
+        "対応カメラの RAW を追加：ソニー、キヤノン、ニコン、富士フイルム、パナソニック、オリンパス、ペンタックス、ライカ、Phase One",
+        "とても暗い RAW は読み込み時に自動で明るくします。露出の値は表示され、元に戻せます。",
+        "「ハイライトの明るさ」を追加：HDR ディスプレイで照明や空がより明るく光ります（現像 › RAW処理 › ハイダイナミックレンジ）",
+        "ふつうの写真にフィルムの枠だけを付けられます。色は変わりません。",
+        "ノーマルモードでパーフォレーションの色とコマ番号を変更できます。",
+        "写真を開く動きがなめらかに：ウインドウ全体の切り替えや空白がなくなりました。",
+        "Mac の性能に合わせてプレビューとキャッシュを自動調整します。",
+        "アップデート後に新機能を表示。メニューから更新履歴も見られます。",
+        "書き出しプレビューでデバイスをクリックすると拡大します。",
+        "オープニングのカードを小さく、動きをなめらかにしました。",
+        "修正：ツアーの最後のページをめくるときのちらつき"
+      ]
+    }
+  },
+  {
     "version": "2.7.1",
     "date": "2026-12-02",
     "notes": {
