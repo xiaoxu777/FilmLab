@@ -489,7 +489,10 @@ def main() -> None:
 
     out = HERE / f"{APP}.xcodeproj"
     out.mkdir(exist_ok=True)
-    (out / "project.pbxproj").write_text(pbx)
+    # Write beside the file and rename over it: a reader (the gift script's plain-project check) never sees half a file.
+    _tmp = out / f".project.pbxproj.{os.getpid()}.tmp"
+    _tmp.write_text(pbx)
+    os.replace(_tmp, out / "project.pbxproj")
 
     scheme_dir = out / "xcshareddata" / "xcschemes"
     scheme_dir.mkdir(parents=True, exist_ok=True)

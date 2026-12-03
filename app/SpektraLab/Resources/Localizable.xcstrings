@@ -29880,6 +29880,28 @@
         }
       }
     },
+    "Raw files in, film out." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAWの写真を、フィルムの色に。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放进 RAW 原片，冲出胶片味道。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放進 RAW 原片，沖出底片味道。"
+          }
+        }
+      }
+    },
     "Radial Gradient" : {
       "localizations" : {
         "ja" : {
@@ -39946,6 +39968,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "把哈蘇照片沖成真底片的樣子。一共三步。"
+          }
+        }
+      }
+    },
+    "Turn your raw photos into real film. Three steps." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAW の写真を本物のフィルムの色に。3 ステップです。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "把 RAW 照片冲成真胶片的样子。一共三步。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "把 RAW 照片沖成真底片的樣子。一共三步。"
           }
         }
       }

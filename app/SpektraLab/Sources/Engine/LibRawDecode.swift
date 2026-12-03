@@ -36,6 +36,66 @@ enum LibRawDecode {
 
     static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
 
+    struct Header: Sendable {
+        let size: PixelSize
+        let orientation: Int
+        let make: String?, model: String?, lens: String?
+        let iso: Int?, shutter: Double?, aperture: Double?, focalLength: Double?
+
+        init?(_ reply: [String: Any]) {
+            guard reply["ok"] as? Bool == true, let w = reply["width"] as? Int, let h = reply["height"] as? Int,
+                  w > 0, h > 0 else { return nil }
+            let camera = reply["camera"] as? [String: Any]
+            orientation = camera?["orientation"] as? Int ?? 1
+            make = camera?["make"] as? String
+            model = camera?["model"] as? String
+            lens = (camera?["lens"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            iso = (camera?["iso"] as? NSNumber)?.intValue
+            shutter = camera?["shutter_s"] as? Double
+            aperture = camera?["aperture"] as? Double
+            focalLength = camera?["focal_mm"] as? Double
+            // spkraw-host's full-size --crop camera: the first inset, in sensor
+            // coordinates, must fit wholly inside the unturned visible area.
+            let turned = (5...8).contains(orientation)
+            let sizes = reply["sizes"] as? [String: Any]
+            if let visible = sizes?["visible"] as? [Int], visible == (turned ? [h,w] : [w,h]),
+               let margin = sizes?["margins"] as? [Int], margin.count == 2,
+               let c = (sizes?["inset_crops"] as? [[Int]])?.first, c.count == 4,
+               c[0] != 65535, c[2] > 0, c[3] > 0, c[0] >= margin[0], c[1] >= margin[1],
+               c[0] - margin[0] + c[2] <= visible[0], c[1] - margin[1] + c[3] <= visible[1] {
+                size = PixelSize(width: turned ? c[3] : c[2], height: turned ? c[2] : c[3])
+            } else {
+                size = PixelSize(width: w, height: h)
+            }
+        }
+    }
+
+    struct FileStamp: Equatable {
+        let bytes: Int, modified: Date
+        init?(_ file: URL) {
+            // A fresh URL avoids Foundation's per-instance resource-value cache.
+            let fresh = URL(fileURLWithPath: file.path)
+            guard let stat = try? fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let bytes = stat.fileSize, let modified = stat.contentModificationDate else { return nil }
+            self.bytes = bytes
+            self.modified = modified
+        }
+    }
+
+    private static let headers = Locked<[String: (stamp: FileStamp, header: Header?)]>([:])
+
+    /// Only for missing Apple metadata. Cache a checked refusal as well as a
+    /// readable header; a changed or reconnected original gets another probe.
+    static func header(_ url: URL) -> Header? {
+        let file = url.standardizedFileURL
+        guard isAvailable, let stamp = FileStamp(file) else { return nil }
+        if let old = headers.withLock({ $0[file.path] }), old.stamp == stamp { return old.header }
+        guard let reply = try? run(["probe", file.path]) else { return nil }
+        let header = Header(reply)
+        if FileStamp(file) == stamp { headers.withLock { $0[file.path] = (stamp, header) } }
+        return header
+    }
+
     // MARK: giving way
 
     /// FilmLab: a decode run inside `body` gives way when `check` turns true: the helper is ended (it is its own process,
@@ -122,6 +182,9 @@ enum LibRawDecode {
         // baseline of its own; without it a frame sat 0.35 EV (most Nikons, Sonys) to 1.3 EV (the GFX 100RF, the Z6III)
         // under Core Image's, and the E-300 0.5 over (measured 2026-11-18, `tools/libraw_decode_check.sh`).
         let frame = appleFrame(url)
+        if frame?.baseline == nil {
+            report("Apple RAW baseline unavailable; using 0 EV", ["file": url.lastPathComponent])
+        }
         let baseline = frame?.baseline ?? 0
         let scale = exp2(settings.rawExposureTreatment.sourceOffsetEV + baseline)
         var args = ["decode", url.path, out.path, "--rgba", "--scale", String(scale), "--crop", "camera"]
@@ -163,9 +226,16 @@ enum LibRawDecode {
         // FilmLab: Hasselblad 3FR/FFF (X1D II 50C: LibRaw 8278×6208, Core Image 8272×6200) is 6–8 px off, beyond the
         // 4 px allowed before, so a 3FR kept LibRaw's size and disagreed with every size the app planned. The cut is
         // now centred (the camera's margins are symmetric) and allowed up to 16 px on each axis.
+        // Pentax KP (raw.pixls.us IMGP0237.PEF): LibRaw 6016×4024, Core Image 6016×4000, 24 rows off. Kept at LibRaw's
+        // size it failed every film render ("decoded 1024x685 exceeds the priced open 1024x681"). The allowance is now
+        // 16 px or 1.5% of the axis, whichever is larger, when LibRaw's frame is the larger one (a cut of its margins);
+        // a smaller LibRaw frame is still padded by at most 16 repeated edge pixels.
         var size = (width: fw, height: fh)
+        func near(_ apple: Int, _ libraw: Int) -> Bool {
+            libraw >= apple ? libraw - apple <= max(16, Int(Double(libraw) * 0.015)) : apple - libraw <= 16
+        }
         if let apple = frame.map({ (width: $0.width, height: $0.height) }), apple != size,
-           abs(apple.width - fw) <= 16, abs(apple.height - fh) <= 16 {
+           near(apple.width, fw), near(apple.height, fh) {
             let dx = CGFloat(max(0, fw - apple.width) / 2), dy = CGFloat(max(0, fh - apple.height) / 2)
             image = image.clampedToExtent()
                 .cropped(to: CGRect(x: dx, y: dy, width: CGFloat(apple.width), height: CGFloat(apple.height)))
@@ -181,20 +251,35 @@ enum LibRawDecode {
                        baseline: baseline, sampling: "[\(halved ? "half" : "full") \(w)x\(h)]")
     }
 
+    private static let thumbnailGate = NSLock()
+
+    /// Last resort for an undecodable Apple tile. Serialize half-size helper buffers across both grids.
+    static func halfThumbnail(_ url: URL, edge: Int) -> CGImage? {
+        guard !Thread.isMainThread, edge > 0 else { return nil }
+        thumbnailGate.lock()
+        defer { thumbnailGate.unlock() }
+        guard let raw = decode(url, settings: DecodeSettings(), half: true),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let image = RawExposure.scaled(raw.image, toLongEdge: edge)
+        let context: CIContext? = CIContext(options: [.cacheIntermediates: false])
+        return context?.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: space)
+    }
+
     /// Core Image's frame of `url` (its output's extent: no pixels are decoded) and its baseline exposure, kept by path;
     /// nil where Core Image cannot open it.
-    static func appleFrame(_ url: URL) -> (width: Int, height: Int, baseline: Double)? {
+    static func appleFrame(_ url: URL) -> (width: Int, height: Int, baseline: Double?)? {
         let key = url.standardizedFileURL.path
-        if let kept = appleFrames.withLock({ $0[key] }) { return kept }
-        guard let filter = CIRAWFilter(imageURL: url), let extent = filter.outputImage?.extent.integral, extent.width > 0
+        let stamp = FileStamp(url)
+        if let stamp, let kept = appleFrames.withLock({ $0[key] }), kept.stamp == stamp { return kept.frame }
+        guard let filter = CIRAWFilter(imageURL: url), let extent = filter.outputImage?.extent.integral, !extent.isInfinite, extent.width >= 1, extent.height >= 1
         else { return nil }
         let baseline = Double(filter.baselineExposure)
-        let frame = (width: Int(extent.width), height: Int(extent.height), baseline: baseline.isFinite ? baseline : 0)
-        appleFrames.withLock { $0[key] = frame }
+        let frame = (width: Int(extent.width), height: Int(extent.height), baseline: baseline.isFinite ? baseline : nil)
+        if let stamp { appleFrames.withLock { $0[key] = (stamp, frame) } }
         return frame
     }
     static func appleSize(_ url: URL) -> (width: Int, height: Int)? { appleFrame(url).map { ($0.width, $0.height) } }
-    private static let appleFrames = Locked<[String: (width: Int, height: Int, baseline: Double)]>([:])
+    private static let appleFrames = Locked<[String: (stamp: FileStamp, frame: (width: Int, height: Int, baseline: Double?))]>([:])
 
     /// `RawExposure.prepare`'s answer from LibRaw's pixels: the same `Prepared`, the app's lens step on it where the frame
     /// has one (`LensResolution`), scaled to `longEdge` the same way.
@@ -202,8 +287,10 @@ enum LibRawDecode {
         // Half size where the preview asks for no more than half the frame's long edge (Core Image's frame, read
         // without decoding a pixel). An export, a 1:1 view or a long edge unknown is a full decode, as before.
         let half: Bool = {
-            guard let longEdge, longEdge > 0, let frame = appleFrame(url) else { return false }
-            return longEdge * 2 <= max(frame.width, frame.height)
+            // A file Core Image cannot open (a GFX RAF, an IIQ) is measured by the helper's own probe.
+            guard let longEdge, longEdge > 0,
+                  let frame = appleSize(url) ?? header(url).map({ ($0.size.width, $0.size.height) }) else { return false }
+            return longEdge * 2 <= max(frame.0, frame.1)
         }()
         guard let decoded = decode(url, settings: settings, half: half) ?? (half && !isCancelled ? decode(url, settings: settings) : nil)
         else { return nil }

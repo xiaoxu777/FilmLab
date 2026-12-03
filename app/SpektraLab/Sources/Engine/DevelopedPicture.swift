@@ -81,7 +81,7 @@ enum DevelopStamp {
     /// (`tools/watermark_base_selftest.swift` holds them to 2.4.0's).
     static func of(wire: [String: ParamValue], cut: Geometry? = nil, turns: Int = 0, decode: DecodeSettings, isRAW: Bool,
                    longEdge: Int, engine: String, piece: String? = nil, origin: String? = nil,
-                   prints: [String] = [], lens: String = "", base: String = "") -> String {
+                   prints: [String] = [], lens: String = "", fallback: String = "", base: String = "") -> String {
         var hash = SHA256()
         func add(_ s: String) { hash.update(data: Data(s.utf8)); hash.update(data: Data([0])) }
         add(engine)
@@ -103,6 +103,7 @@ enum DevelopStamp {
             } else if decode.whiteBalance != .asShot { add("\(decode.temperature)|\(decode.tint)") }
             add(decode.lensCorrection ? "lens" : "")
             if !lens.isEmpty { add(lens) }
+            if !fallback.isEmpty { add(fallback) }
             if !decode.exposureKey.isEmpty { add(decode.exposureKey) }
         }
         // A frame with no Decode curve is stamped as it was before the field existed.

@@ -558,6 +558,11 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                                                  cancelled: stop)
         if let facts = report.rawExposure { onDelivery?(.rawExposure(frame: r.frameID, facts: facts)) }
         if let event = report.proxy { onDelivery?(.proxy(frame: r.frameID, event: event)) }
+        #if targetEnvironment(macCatalyst)
+        if let facts = report.rawExposure {
+            RawE2ETrace.shared?.decoded(job.id, version: facts.decoderVersion, via: report.how)
+        }
+        #endif
         if let wb = report.asShot, r.decode.readsCamera {
             onDelivery?(.asShot(frame: r.frameID, temperature: wb.temperature, tint: wb.tint))
         }
@@ -711,10 +716,21 @@ final class EngineHost: FrameSource, @unchecked Sendable {
             let toSource = MaskFrame.finished(picture: geometry, source: CGSize(width: ask.source.width, height: ask.source.height))
             layers = { buffer, w, h in try host.apply(ask, planes: planes, frameToSource: toSource, to: buffer, width: w, height: h) }
         }
-        let pixels = try DigitalDecode.render(r.source, isRAW: r.isRAW, decode: r.decode, geometry: geometry,
-                                              canvas: job.canvas, device: device, layers: layers, lens: r.lens)
+        var usedDecoder: ((String) -> Void)?
+        #if targetEnvironment(macCatalyst)
+        if let trace = RawE2ETrace.shared {
+            usedDecoder = { trace.decoded(job.id, version: $0, via: "DigitalDecode") }
+        }
+        #endif
+        let pixels = try LibRawDecode.cancellable(cancelled(job)) {
+            if LibRawDecode.isCancelled { throw EngineError.cancelled }
+            let pixels = try DigitalDecode.render(r.source, isRAW: r.isRAW, decode: r.decode, geometry: geometry,
+                                                  canvas: job.canvas, device: device, layers: layers, lens: r.lens, usedDecoder: usedDecoder)
+            if LibRawDecode.isCancelled { throw EngineError.cancelled }
+            return pixels
+        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
-        log.info("Apple's decode of \(r.source.lastPathComponent, privacy: .public), no film: \(pixels.size.width) x \(pixels.size.height) in \(ms, format: .fixed(precision: 0)) ms")
+        log.info("Digital decode of \(r.source.lastPathComponent, privacy: .public), no film: \(pixels.size.width) x \(pixels.size.height) in \(ms, format: .fixed(precision: 0)) ms")
         return pixels
     }
 
@@ -960,6 +976,15 @@ final class EngineHost: FrameSource, @unchecked Sendable {
                     }
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            if let trace = RawE2ETrace.shared {
+                switch r.purpose {
+                case .keep, .export:
+                    trace.delivered(job, source: r.source, isRAW: r.isRAW, digital: r.digital != nil, stamp: r.stamp, film: r.wire["film_stock"])
+                default: break
+                }
+            }
+            #endif
             switch r.purpose {
             case .canvas:
                 // A pair's strip: where its two frames are on the picture that follows.

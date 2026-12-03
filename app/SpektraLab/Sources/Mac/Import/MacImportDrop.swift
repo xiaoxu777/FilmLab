@@ -49,7 +49,26 @@ enum MacImportDrop {
 
     /// The types the window's drop target accepts: Finder's file URLs first, then what an app may
     /// offer of a picture or a folder.
-    static let types: [UTType] = [.fileURL, .folder, .directory, .rawImage, .image]
+    nonisolated static let rawFileTypes = RawFormats.extensions.sorted().compactMap { UTType(filenameExtension: $0) }
+    static let types: [UTType] = [.fileURL, .folder, .directory, .rawImage, .image] + rawFileTypes
+
+    /// A Finder item can offer just a file representation and its suggested name.
+    nonisolated fileprivate static func rawRepresentation(_ p: NSItemProvider) -> String? {
+        let ids = p.registeredTypeIdentifiers
+        if let named = ids.first(where: isRawType) { return named }
+        guard MacDropOffer.isFile(ids), let name = p.suggestedName,
+              RawFormats.extensions.contains((name as NSString).pathExtension.lowercased()) else { return nil }
+        return ids.first { id in
+            guard id != MacDropOffer.finderNode, !MacDropOffer.isPromise(id), let type = UTType(id) else { return false }
+            return type == .data || (type.isDynamic && type.conforms(to: .data) && !type.conforms(to: .text)
+                && !type.conforms(to: .url) && !MacImportScan.imageIOTypes.contains(type))
+        }
+    }
+
+    nonisolated private static func isRawType(_ id: String) -> Bool {
+        guard let type = UTType(id) else { return false }
+        return type.conforms(to: .rawImage) || RawFormats.extensions.contains(type.preferredFilenameExtension?.lowercased() ?? "")
+    }
 
     /// A drop is taken now: no other page's cover or sheet is up, no import is running, and neither Import
     /// (`MacLibraryBrowser.askImport`) nor the import page is asking Finder (its answer would replace the
@@ -132,6 +151,7 @@ enum MacImportDrop {
         if providers.isEmpty { return true }
         let generic: [UTType] = [.fileURL, .url, .data, .item, .content, .text, .plainText, .utf8PlainText]
         return providers.contains { p in
+            if rawRepresentation(p) != nil { return true }
             let named = p.registeredTypeIdentifiers.compactMap { UTType($0) }.filter { t in !generic.contains(t) }
             if named.isEmpty { return true }
             return named.contains { t in
@@ -203,10 +223,19 @@ enum MacImportDrop {
 
     nonisolated private static func one(_ p: NSItemProvider, keep: URL) async -> (URL, Bool)? {
         if let url = await fileURL(p) { return (url, false) }
-        guard let type = p.registeredTypeIdentifiers.first(where: { id in
-            UTType(id).map { t in t.conforms(to: .image) || t.conforms(to: .folder) || t.conforms(to: .directory) } ?? false
-        }) else { return nil }
-        return await inPlace(p, type: type, keep: keep)
+        let ids = p.registeredTypeIdentifiers
+        var types = ids.filter(isRawType)
+        if types.isEmpty, let named = rawRepresentation(p) { types.append(named) }
+        types += ids.filter { id in
+            guard !types.contains(id), let t = UTType(id) else { return false }
+            return MacImportScan.imageIOTypes.contains(t) || t.conforms(to: .image) || t.conforms(to: .directory)
+        }
+        for type in types {
+            guard let file = await inPlace(p, type: type, keep: keep) else { continue }
+            if usable(file.0) { return file }
+            if file.1 { discard([file.0]) }
+        }
+        return nil
     }
 
     /// `public.file-url`: Finder's drag. Read as data (the URL's bytes) or as a URL, as the provider
@@ -240,12 +269,18 @@ enum MacImportDrop {
     /// The system's file for `type`: in place if the provider can give it so, else copied under `keep`
     /// while the system's temporary file still exists (only during the completion handler).
     nonisolated private static func inPlace(_ p: NSItemProvider, type: String, keep: URL) async -> (URL, Bool)? {
-        await withCheckedContinuation { (done: CheckedContinuation<(URL, Bool)?, Never>) in
+        let suggestedExtension = ((p.suggestedName ?? "") as NSString).pathExtension.lowercased()
+        let rawExtension = RawFormats.extensions.contains(suggestedExtension) && type == rawRepresentation(p)
+            ? suggestedExtension : UTType(type)?.preferredFilenameExtension
+        return await withCheckedContinuation { (done: CheckedContinuation<(URL, Bool)?, Never>) in
             _ = p.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, isInPlace, _ in
                 guard let url else { done.resume(returning: nil); return }
-                if isInPlace { done.resume(returning: (url.standardizedFileURL, false)); return }
+                let needsExtension = url.pathExtension.isEmpty && RawFormats.extensions.contains(rawExtension ?? "")
+                if isInPlace && !needsExtension { done.resume(returning: (url.standardizedFileURL, false)); return }
                 let fm = FileManager.default
-                let target = keep.appending(path: UUID().uuidString).appending(path: url.lastPathComponent)
+                var name = url.lastPathComponent
+                if needsExtension, let rawExtension { name += "." + rawExtension }
+                let target = keep.appending(path: UUID().uuidString).appending(path: name)
                 do {
                     try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.copyItem(at: url, to: target)
@@ -396,7 +431,12 @@ struct MacImportDropZone: UIViewRepresentable {
         nonisolated func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
         private func verdict(_ session: UIDropSession) -> MacDropVerdict {
-            MacDropOffer.verdict(local: session.localDragSession != nil, items: session.items.map(\.itemProvider.registeredTypeIdentifiers))
+            let ids = session.items.map(\.itemProvider.registeredTypeIdentifiers)
+            let verdict = MacDropOffer.verdict(local: session.localDragSession != nil, items: ids)
+            if verdict == .notImportable, session.items.contains(where: {
+                MacDropOffer.isFile($0.itemProvider.registeredTypeIdentifiers) && MacImportDrop.rawRepresentation($0.itemProvider) != nil
+            }) { return .files }
+            return verdict
         }
 
         // MARK: UIDropInteractionDelegate

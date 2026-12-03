@@ -409,6 +409,14 @@ enum LogJSON {
     }
 }
 
+/// File suffixes shared by import and filename redaction, including when the log runs standalone.
+enum RawFormats {
+    static let extensions: Set<String> = [
+        "3fr", "fff", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "srf", "raf",
+        "rw2", "rwl", "orf", "pef", "iiq", "srw", "x3f", "erf", "mef", "mos", "kdc", "dcr",
+    ]
+}
+
 /// What must not be in a line, taken out of a string that may carry it: an
 /// error's own words name the file it failed on, and the engine's may name a
 /// profile by its id.
@@ -419,7 +427,8 @@ enum LogScrub {
     /// make every path a different line on every host.
     nonisolated(unsafe) static var home = NSHomeDirectory()
 
-    private static let kinds = "dng|heic|heif|hif|jpe?g|png|tiff?|arw|cr2|cr3|nef|nrw|raf|rw2|orf|pef|srw|x3f|3fr|iiq|gpr|avif|webp|psd|mov|mp4|xmp"
+    private static let kinds = RawFormats.extensions.sorted().joined(separator: "|")
+        + "|heic|heif|hif|jpe?g|png|tiff?|gpr|avif|webp|psd|mov|mp4|xmp"
     /// A path's last part; a name in quotes of each kind (it may hold spaces
     /// and an apostrophe: “Mum’s birthday.JPG”); a bare word that ends as a
     /// picture's file does. Where they cannot tell, they take more, not less.

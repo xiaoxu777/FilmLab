@@ -1,11 +1,10 @@
-//  FilmLabCopier.swift — the import's file work, apart from the app so `tools/filmlab_copy_check.swift` runs it as it is.
+//  FilmLabCopier.swift — import file work. The standalone copy check also compiles Diagnostics/LogStore.swift for RawFormats.
 
 import Foundation
 
 enum FilmLabCopier {
     /// The photographs an import copies and a project's cover is found among.
-    static let pictureExtensions: Set<String> = ["3fr", "fff", "dng", "jpg", "jpeg", "tif", "tiff", "png", "heic", "heif",
-                                                  "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "iiq"]
+    static let pictureExtensions = RawFormats.extensions.union(["jpg", "jpeg", "tif", "tiff", "png", "heic", "heif"])
 
     enum Outcome: Sendable, Equatable { case copied, skipped, failed(String) }
 

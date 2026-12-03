@@ -13,9 +13,9 @@ import UIKit
 /// chosen, not kept). `--filmlab-welcome-storage copy|inPlace` starts the last page on that choice.
 @MainActor
 enum WelcomeCheck {
-    static let page: Int? = FilmLabCheckArgs.value("--filmlab-welcome").flatMap { Int($0) }
+    static let page: Int? = FilmLabOpeningCheck.value("--filmlab-welcome").flatMap { Int($0) }
     static var on: Bool { page != nil }
-    static var storage: FilmLabImport.Mode? { FilmLabCheckArgs.value("--filmlab-welcome-storage").flatMap(FilmLabImport.Mode.init(rawValue:)) }
+    static var storage: FilmLabImport.Mode? { FilmLabOpeningCheck.value("--filmlab-welcome-storage").flatMap(FilmLabImport.Mode.init(rawValue:)) }
 }
 
 @MainActor
@@ -34,8 +34,10 @@ struct FilmLabWelcome: View {
     @State private var page = WelcomeCheck.page.map { min(max($0, 0), FilmLabWelcome.pages - 1) } ?? 0
     @State private var forward = true
     @State private var refused: String?
-    @State private var calmPageVisible = false
+    @State private var calmPageVisible = FilmLabOpeningSnapshot.requested
     @State private var naturalGroup = CGSize.zero
+    @State private var storageHeight: CGFloat = 0
+    @State private var controlsHeight = MacMetric.pt(67)
     @State private var skipSize = CGSize.zero
 
     init(firstArtReady: Bool = true, firstArtCalm: Bool = false, firstPageStaged: Bool = false,
@@ -46,7 +48,7 @@ struct FilmLabWelcome: View {
         self.firstTitleHidden = firstTitleHidden
         self.firstTitleOpacity = firstTitleOpacity
         self.immersive = immersive
-        _page = State(initialValue: immersive && FilmLabOpening.shared.replaying ? 0
+        _page = State(initialValue: FilmLabOpeningSnapshot.requested || (immersive && FilmLabOpening.shared.replaying) ? 0
                       : WelcomeCheck.page.map { min(max($0, 0), Self.pages - 1) } ?? 0)
     }
 
@@ -54,17 +56,24 @@ struct FilmLabWelcome: View {
     private var home: FilmLabHome { .shared }
 
     private var calm: Bool {
-        reduceMotion || UIAccessibility.isReduceMotionEnabled || CommandLine.arguments.contains("--filmlab-reduce-motion")
+        reduceMotion || UIAccessibility.isReduceMotionEnabled || FilmLabOpeningCheck.contains("--filmlab-reduce-motion")
+    }
+
+    private struct RevealKey: Equatable {
+        let page: Int
+        let calm: Bool
     }
 
     @ViewBuilder var body: some View {
         // MainWindowLayout keeps its cover mounted; only the surface's instance can draw during a lease.
-        if immersive || !FilmLabOpening.shared.active {
+        if FilmLabOpeningSnapshot.requested {
+            immersiveGroup()
+        } else if immersive || !FilmLabOpening.shared.active {
             Group {
                 if immersive { immersiveTour }
                 else { windowedTour }
             }
-            .task(id: page) {
+            .task(id: RevealKey(page: page, calm: calm)) {
                 guard calm else { return }
                 calmPageVisible = false
                 await Task.yield()
@@ -123,41 +132,31 @@ struct FilmLabWelcome: View {
         GeometryReader { surface in
             let real = CGSize(width: surface.size.width * MacMetric.scale,
                               height: surface.size.height * MacMetric.scale)
-            let layout = FilmLabOpeningLayout.metrics(real: real, natural: naturalGroup)
+            let normal = FilmLabOpening.shared.normalSize
+            let tall = page == Self.pages - 1   // the storage page shows all its rows; the main window is its only height limit
+            let room = FilmLabOpeningLayout.limits(real: real, normal: normal, screen: FilmLabOpeningLayout.fakeScreen ?? real, report: false, tall: tall)
+            let layout = FilmLabOpeningLayout.metrics(real: real, natural: naturalGroup, normal: normal, tall: tall)
+            let unit = MacMetric.scale
             ZStack(alignment: .topTrailing) {
-                VStack(spacing: 0) {
-                    ZStack(alignment: .bottom) {
-                        content(page)
-                            .transaction { if calm { $0.animation = nil; $0.disablesAnimations = true } }
-                            .opacity(!calm || calmPageVisible ? 1 : 0)
-                            .id(page)
-                            .transition(calm ? .opacity : .asymmetric(
-                                insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
-                                removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)))
-                    }
-                    .frame(width: MacMetric.pt(720))
-                    .frame(minHeight: MacMetric.pt(367), alignment: .bottom)
-                    .mask {
-                        LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
-                                               .init(color: .black, location: 0.95), .init(color: .clear, location: 1)],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .padding(.vertical, -MacMetric.pt(400))
-                    }
-                    controls
-                }
-                .frame(width: 900 / MacMetric.scale)
-                .fixedSize(horizontal: false, vertical: true)
-                .background {
-                    GeometryReader { group in
-                        Color.clear.onChange(of: group.size, initial: true) { _, size in
-                            // Store the measured *unscaled* group in AppKit points, including controls.
-                            naturalGroup = CGSize(width: size.width * MacMetric.scale, height: size.height * MacMetric.scale)
+                immersiveGroup(storageLimit: storageLimit(room: room, screenWidth: (FilmLabOpeningLayout.fakeScreen ?? real).width))
+                    .background {
+                        GeometryReader { group in
+                            Color.clear.onChange(of: group.size, initial: true) { _, size in
+                                // Store the measured *unscaled* group in AppKit points, including controls.
+                                naturalGroup = CGSize(width: size.width * MacMetric.scale, height: size.height * MacMetric.scale)
+                            }
                         }
                     }
-                }
-                .environment(\.displayScale, displayScale * layout.scale)
-                .scaleEffect(layout.scale, anchor: .center)
-                .position(x: surface.size.width / 2, y: surface.size.height / 2)
+                    .environment(\.displayScale, displayScale * max(0.01, layout.scale))
+                    // A new translation or page can lay out before its measurement reaches
+                    // @State. Limit that first painted frame too; the steady correction is 1.
+                    .visualEffect { effect, group in
+                        let drawnWidth = group.size.width * unit * layout.scale
+                        let drawnHeight = group.size.height * unit * layout.scale
+                        return effect.scaleEffect(min(1, room.width / max(1, drawnWidth), room.height / max(1, drawnHeight)))
+                    }
+                    .scaleEffect(layout.scale, anchor: .center)
+                    .position(x: surface.size.width / 2, y: surface.size.height / 2)
 
                 Button { finishWelcome() } label: {
                     Text(L("Skip"))
@@ -182,12 +181,63 @@ struct FilmLabWelcome: View {
             .onChange(of: real) { _, _ in reportLayout(real: real) }
             .onChange(of: skipSize) { _, _ in reportLayout(real: real) }
             .onChange(of: page) { _, _ in reportLayout(real: real) }
+            .onChange(of: storageHeight) { _, _ in reportLayout(real: real) }
         }
+    }
+
+    // The storage page includes a 187.5 pt diagram plus folder controls. Keep its text and
+    // the navigation buttons readable on a laptop; only excess page content needs to scroll.
+    private func storageLimit(room: CGSize, screenWidth: CGFloat) -> CGFloat {
+        // No scrolling: the page keeps its whole height and the card's scale shrinks to fit the
+        // main window instead (FilmLabOpeningLayout.metrics, tall).
+        10_000
+    }
+
+    @ViewBuilder private func immersiveContent(storageLimit: CGFloat?) -> some View {
+        if page == Self.pages - 1, let storageLimit {
+            ScrollView(.vertical) {
+                content(page)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { storageHeight = $0 }
+            }
+            .frame(height: min(storageHeight > 0 ? storageHeight : storageLimit, storageLimit))
+            .scrollBounceBehavior(.basedOnSize)
+        } else {
+            content(page)
+        }
+    }
+
+    private func immersiveGroup(storageLimit: CGFloat? = nil) -> some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                immersiveContent(storageLimit: storageLimit)
+                    .transaction { if calm { $0.animation = nil; $0.disablesAnimations = true } }
+                    .opacity(!calm || calmPageVisible ? 1 : 0)
+                    .id(page)
+                    .transition(calm ? .opacity : .asymmetric(
+                        insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+                        removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)))
+            }
+            .frame(width: MacMetric.pt(620))
+            .frame(minHeight: MacMetric.pt(250), alignment: .bottom)
+            .mask {
+                LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+                                       .init(color: .black, location: 0.95), .init(color: .clear, location: 1)],
+                               startPoint: .leading, endPoint: .trailing)
+                    .padding(.vertical, -MacMetric.pt(400))
+            }
+            controls
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
+        }
+        .frame(width: FilmLabOpeningLayout.cardWidth / MacMetric.scale)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func reportLayout(real: CGSize) {
         guard naturalGroup.height > 0, skipSize.width > 0 else { return }
-        FilmLabOpeningLayout.report(real: real, natural: naturalGroup, skip: skipSize, page: page)
+        FilmLabOpeningLayout.report(real: real, natural: naturalGroup, skip: skipSize, page: page,
+                                    storageBody: page == Self.pages - 1 ? storageHeight * MacMetric.scale : nil,
+                                    controls: controlsHeight * MacMetric.scale)
     }
 
     private var skipRow: some View {
@@ -213,8 +263,8 @@ struct FilmLabWelcome: View {
             WelcomePage(art: AnyView(WelcomeArt(ready: firstArtReady, calm: firstArtCalm || calm)),
                         eyebrow: nil,
                         title: L("Welcome to FilmLab"),
-                        text: L("Turn your Hasselblad photos into real film. Three steps."),
-                        staged: firstPageStaged, hideTitle: firstTitleHidden,
+                        text: L("Turn your raw photos into real film. Three steps."),
+                        staged: firstPageStaged, ready: firstArtReady, hideTitle: firstTitleHidden,
                         handwrittenTitle: FilmLabGreeting.name != nil, titleOpacity: firstTitleOpacity, immersive: immersive)
                 .transaction { if firstArtCalm { $0.disablesAnimations = true } }
         case 1:
@@ -233,7 +283,7 @@ struct FilmLabWelcome: View {
                         title: L("Save the finished photos"),
                         text: L("Choose a folder and press Export to save JPEGs. Originals are never changed."), immersive: immersive)
         case 4:
-            ChooseModePage(refused: nil)
+            ChooseModePage(refused: nil, compact: immersive)
         default:
             WelcomeStoragePage(refused: refused)
         }
@@ -242,13 +292,13 @@ struct FilmLabWelcome: View {
     @ViewBuilder private var controls: some View {
         if immersive {
             VStack(spacing: 0) {
-                pageDots.padding(.top, 40 / MacMetric.scale)
+                pageDots.padding(.top, FilmLabOpeningLayout.dotsInset / MacMetric.scale)
                 HStack(spacing: MacMetric.pt(14)) {
                     if page > 0 && page < Self.pages - 1 { backButton }
                     advanceButtons
                 }
                 .fixedSize()
-                .padding(.top, 28 / MacMetric.scale)
+                .padding(.top, FilmLabOpeningLayout.buttonsInset / MacMetric.scale)
             }
         } else {
             HStack(spacing: MacMetric.pt(14)) {
@@ -359,16 +409,18 @@ private struct WelcomePage: View {
     let title: String
     let text: String
     var staged = false
+    var ready = true
     var hideTitle = false
     var handwrittenTitle = false
     var titleOpacity = 1.0
     var immersive = false
-    @State private var shown = false
+    @State private var shown = FilmLabOpeningSnapshot.requested
 
     var body: some View {
-        VStack(spacing: MacMetric.pt(14)) {
+        VStack(spacing: MacMetric.pt(immersive ? 8 : 14)) {
             art
-                .frame(height: MacMetric.pt(250))
+                .scaleEffect(immersive ? 0.76 : 1)
+                .frame(height: MacMetric.pt(immersive ? 166 : 250))
                 .frame(maxWidth: .infinity)
                 .scaleEffect(shown ? 1 : 0.92)
                 .opacity(shown ? 1 : 0)
@@ -377,9 +429,9 @@ private struct WelcomePage: View {
                     if let eyebrow {
                         Text(eyebrow.uppercased()).font(MacMetric.font(11, .bold)).tracking(1.2).foregroundStyle(Theme.accent)
                             .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 8)
-                    } else { Color.clear }
+                    }
                 }
-                .frame(height: MacMetric.pt(24))
+                .frame(height: MacMetric.pt(eyebrow == nil ? 0 : 18))
             } else if let eyebrow {
                 Text(eyebrow.uppercased()).font(MacMetric.font(11, .bold)).tracking(1.2).foregroundStyle(Theme.accent)
                     .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 8)
@@ -408,7 +460,12 @@ private struct WelcomePage: View {
                 // The windowless gift supplies the page's fade. Keep its layout ready for that fade;
                 // WelcomeArt's separate gate still holds its spring and loop until the page is visible.
                 shown = true
-            } else {
+            } else if ready {
+                withAnimation(.spring(duration: 0.7, bounce: 0.2).delay(0.08)) { shown = true }
+            }
+        }
+        .onChange(of: ready) { _, ready in
+            if ready && !shown {
                 withAnimation(.spring(duration: 0.7, bounce: 0.2).delay(0.08)) { shown = true }
             }
         }
@@ -418,12 +475,13 @@ private struct WelcomePage: View {
 /// The last page: 普通版 or 专业版, as two cards; the first folder is the button under them.
 private struct ChooseModePage: View {
     let refused: String?
+    let compact: Bool
     @State private var shown = false
     /// A check's tour shows the choice without saving it (`WelcomeCheck`).
     @State private var checkPro = ProMode.shared.on
 
     var body: some View {
-        VStack(spacing: MacMetric.pt(14)) {
+        VStack(spacing: MacMetric.pt(compact ? 7 : 14)) {
             Text(L("Simple or Pro?")).font(MacMetric.font(28, .bold)).foregroundStyle(Theme.text)
                 .multilineTextAlignment(.center)
             Text(L("Switch any time, top right of the window."))
@@ -438,7 +496,7 @@ private struct ChooseModePage: View {
                      lines: [L("Curves for the light and dark parts"), L("Glow around highlights"),
                              L("Local edits, like the sky or a face"), L("More formats, print colour settings")])
             }
-            .padding(.top, MacMetric.pt(16))
+            .padding(.top, MacMetric.pt(compact ? 3 : 16))
             if let refused {
                 Text(L(shown: refused)).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
             }
@@ -453,7 +511,7 @@ private struct ChooseModePage: View {
         return Button {
             if WelcomeCheck.on { withAnimation(.smooth(duration: 0.25)) { checkPro = pro } } else { FilmLabHome.shared.setPro(pro) }
         } label: {
-            VStack(alignment: .leading, spacing: MacMetric.pt(10)) {
+            VStack(alignment: .leading, spacing: MacMetric.pt(compact ? 6 : 10)) {
                 HStack {
                     Image(systemName: symbol).font(MacMetric.font(20, .semibold))
                         .foregroundStyle(chosen ? Theme.accent : Theme.secondaryText)
@@ -464,25 +522,25 @@ private struct ChooseModePage: View {
                 }
                 VStack(alignment: .leading, spacing: MacMetric.pt(2)) {
                     Text(title).font(MacMetric.font(18, .bold)).foregroundStyle(Theme.text)
-                    Text(who).font(MacMetric.font(12, .medium)).foregroundStyle(chosen ? Theme.accent : Theme.dim)
+                    Text(who).font(MacMetric.font(compact ? 13 : 12, .medium)).foregroundStyle(chosen ? Theme.accent : Theme.dim)
                 }
                 VStack(alignment: .leading, spacing: MacMetric.pt(5)) {
                     if let lead {
                         Text(lead).foregroundStyle(Theme.secondaryText).fixedSize(horizontal: false, vertical: true)
-                            .font(MacMetric.font(12.5))
+                            .font(MacMetric.font(compact ? 13 : 12.5))
                     }
                     ForEach(lines, id: \.self) { line in
                         HStack(alignment: .firstTextBaseline, spacing: MacMetric.pt(6)) {
                             Text("·").foregroundStyle(Theme.dim)
                             Text(line).foregroundStyle(Theme.secondaryText).fixedSize(horizontal: false, vertical: true)
                         }
-                        .font(MacMetric.font(12.5))
+                        .font(MacMetric.font(compact ? 13 : 12.5))
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(MacMetric.pt(18))
-            .frame(width: MacMetric.pt(270), height: MacMetric.pt(250), alignment: .topLeading)
+            .padding(MacMetric.pt(compact ? 12 : 18))
+            .frame(width: MacMetric.pt(270), height: MacMetric.pt(compact ? 211 : 250), alignment: .topLeading)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.panel.opacity(0.92)))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(chosen ? Theme.accent : Theme.wall, lineWidth: chosen ? 2 : 1))
@@ -537,7 +595,7 @@ struct SceneSketch: View {
 private struct WelcomeArt: View {
     var ready = true
     var calm = false
-    @State private var up = false
+    @State private var up = FilmLabOpeningSnapshot.requested
     var body: some View {
         ZStack {
             FilmStripLoop(height: MacMetric.pt(96), speed: ready && !calm ? 30 : 0)
@@ -561,7 +619,7 @@ private struct WelcomeArt: View {
 private struct LibraryArt: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date.now
-    private var still: Bool { reduceMotion || FilmLabExportFlight.calmCheck }
+    private var still: Bool { reduceMotion || FilmLabOpeningCheck.contains("--filmlab-reduce-motion") }
 
     private static let size = CGSize(width: 500, height: 176)
     private static let panel = CGPoint(x: 100, y: 88)
@@ -578,7 +636,7 @@ private struct LibraryArt: View {
     private static let cycle = fadeAt + fade // 6.75 s; the reset happens only while invisible.
     /// A check's multiplier stretches every phase, including the hold; bad values leave normal timing.
     private static let slow: Double = {
-        guard let n = FilmLabCheckArgs.value("--filmlab-welcome-slow").flatMap(Double.init),
+        guard let n = FilmLabOpeningCheck.value("--filmlab-welcome-slow").flatMap(Double.init),
               n.isFinite, n > 0 else { return 1 }
         return n
     }()
@@ -625,7 +683,7 @@ private struct LibraryArt: View {
             HStack(spacing: 4) {
                 ForEach(0..<3, id: \.self) { _ in Circle().fill(Theme.dim).frame(width: 4, height: 4) }
                 Spacer()
-                Text("3FR").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondaryText)
+                Text("RAW").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondaryText)
             }
             .frame(width: 156, height: 12)
             .position(x: 100, y: 24)

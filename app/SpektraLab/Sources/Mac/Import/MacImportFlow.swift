@@ -257,7 +257,7 @@ private enum MacImportPicker: Hashable {
 
     var types: [UTType] {
         switch self {
-        case .sources: [.folder, .rawImage, .image]
+        case .sources: [.folder, .rawImage, .image] + MacImportDrop.rawFileTypes
         case .copyFolder, .catalogFolder: [.folder]
         }
     }

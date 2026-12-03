@@ -116,9 +116,7 @@ enum MacImportCheck {
     // MARK: - independent counts
 
     /// The extensions a camera or an editor writes as pictures ImageIO reads: the count the scan is held to.
-    static let pictureExtensions: Set<String> = ["nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2",
-                                                 "pef", "dng", "srw", "3fr", "fff", "iiq", "x3f", "erf", "mos", "rwl",
-                                                 "jpg", "jpeg", "heic", "heif", "hif", "tif", "tiff", "png", "webp", "avif"]
+    static let pictureExtensions = RawFormats.extensions.union(["jpg", "jpeg", "heic", "heif", "hif", "tif", "tiff", "png", "webp", "avif"])
 
     /// Every regular file under `folder` not hidden and not below a `CaptureOne` folder, by lower-case
     /// extension ("" for none), with or without subfolders: what `find` sees.

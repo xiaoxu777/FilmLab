@@ -82,6 +82,7 @@ struct ImportService {
         var exposure: String?
         var size: PixelSize
         var isRAW: Bool
+        var fallbackHeader: LibRawDecode.Header?
         /// A new frame's Develop crop, as the file's header gives it (`CameraCrop.newFrameGeometry`): the
         /// crop a camera wrote into a DNG (DefaultUserCrop: a Leica Q3's digital zoom or aspect setting),
         /// in the picture as `size` has it — turned as the file says. No crop for any other file.
@@ -105,26 +106,37 @@ struct ImportService {
     /// and for a search through a folder, which looks at the size last.
     nonisolated static func probe(_ url: URL, name: String? = nil, rawFromDecoder: Bool = true) -> Probe? {
         autoreleasepool {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  CGImageSourceGetCount(source) > 0,
-                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
-            var w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-            var h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-            guard w > 0, h > 0 else { return nil }
-            // A portrait frame is stored on its side with an orientation tag.
-            if let o = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue, (5...8).contains(o) { swap(&w, &h) }
-            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
-            let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
-            let type = (CGImageSourceGetType(source) as String?).flatMap { UTType($0) }
-                ?? UTType(filenameExtension: url.pathExtension)
-            let isRAW = type?.conforms(to: .rawImage) ?? false
-            var size = PixelSize(width: w, height: h)
-            // Where the decoder will not open the file at all, the first image's size stands:
-            // the frame arrives, and its develop says that it could not be decoded.
-            if isRAW, rawFromDecoder, let own = rawSize(url) { size = own }
+            let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            let props = source.flatMap { CGImageSourceGetCount($0) > 0 ? CGImageSourceCopyPropertiesAtIndex($0, 0, nil) : nil } as? [CFString: Any] ?? [:]
+            let imageType = source.flatMap { CGImageSourceGetType($0) as String? }
+            let isRAW = RawFormats.recognizes(url, imageType: imageType)
+            var w = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+            var h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+            if let o = props[kCGImagePropertyOrientation] as? Int, (5...8).contains(o) { swap(&w, &h) }
+            var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+            var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+            var size = w > 0 && h > 0 ? PixelSize(width: w, height: h) : nil
+            var fallback: LibRawDecode.Header?
+            let appleRAW = imageType.flatMap { UTType($0) }?.conforms(to: .rawImage) == true
+            if isRAW, rawFromDecoder || size == nil || !appleRAW {
+                if let extent = appleRawSize(url) {
+                    size = extent
+                } else if let header = LibRawDecode.header(url) {
+                    size = header.size
+                    fallback = header
+                    if exif[kCGImagePropertyExifExposureTime] == nil { exif[kCGImagePropertyExifExposureTime] = header.shutter }
+                    if exif[kCGImagePropertyExifFNumber] == nil { exif[kCGImagePropertyExifFNumber] = header.aperture }
+                    if exif[kCGImagePropertyExifISOSpeedRatings] == nil, let iso = header.iso, iso > 0 { exif[kCGImagePropertyExifISOSpeedRatings] = [iso] }
+                    if tiff[kCGImagePropertyTIFFMake] == nil { tiff[kCGImagePropertyTIFFMake] = header.make }
+                    if tiff[kCGImagePropertyTIFFModel] == nil { tiff[kCGImagePropertyTIFFModel] = header.model }
+                } else if !appleRAW {
+                    return nil  // A suffix alone cannot turn a renamed JPEG into a RAW.
+                }
+            }
+            guard let size else { return nil }
             let date = captureDate(exif) ?? ((try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate) ?? Date()
             return Probe(url: url, fileName: name ?? url.lastPathComponent, captureDate: date, camera: camera(tiff),
-                         exposure: exposure(exif), size: size, isRAW: isRAW,
+                         exposure: exposure(exif), size: size, isRAW: isRAW, fallbackHeader: fallback,
                          geometry: CameraCrop.newFrameGeometry(properties: props, size: size))
         }
     }
@@ -141,6 +153,10 @@ struct ImportService {
     /// reference device's DNG upright and on its side — and is what `PhotosHarness`
     /// holds this against.)
     nonisolated static func rawSize(_ url: URL) -> PixelSize? {
+        appleRawSize(url) ?? LibRawDecode.header(url)?.size
+    }
+
+    nonisolated private static func appleRawSize(_ url: URL) -> PixelSize? {
         guard let extent = CIRAWFilter(imageURL: url)?.outputImage?.extent.integral,
               !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
         return PixelSize(width: Int(extent.width), height: Int(extent.height))
@@ -371,7 +387,7 @@ struct ImportService {
             if walk.level == 1, skipping.contains(url.lastPathComponent) { walk.skipDescendants(); continue }
             guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
             let type = v.contentType ?? UTType(filenameExtension: url.pathExtension)
-            if type?.conforms(to: .image) == true || type?.conforms(to: .rawImage) == true { found.append(url) }
+            if type?.conforms(to: .image) == true || RawFormats.recognizes(url, imageType: type?.identifier) { found.append(url) }
         }
         return found.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
@@ -450,21 +466,24 @@ struct ImportService {
     /// photograph is not decoded again for being small.
     nonisolated static func previewCopy(of url: URL, isRAW: Bool, longEdge: Int, ownLongEdge: Int? = nil) -> URL? {
         autoreleasepool {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-            else { return nil }
-            func reduced(_ how: CFString) -> CGImage? {
-                CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    how: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: longEdge,
-                    kCGImageSourceShouldCacheImmediately: true,
-                ] as CFDictionary)
+            let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            let thumbnail = RawEmbeddedPreview.thumbnail(url, source: source, longEdge: longEdge, isRAW: isRAW)
+            var made = thumbnail?.image
+            if isRAW, made == nil, let source {
+                // A persistent preview can still use Apple's original image recipe
+                // when neither the RAW container nor ImageIO offered a camera JPEG.
+                let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                kCGImageSourceCreateThumbnailWithTransform: true,
+                                                kCGImageSourceThumbnailMaxPixelSize: longEdge,
+                                                kCGImageSourceShouldCacheImmediately: true]
+                made = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                    .flatMap { RawEmbeddedPreview.fits($0, RawEmbeddedPreview.frameAspect(url, source: source)) ? $0 : nil }
             }
-            var made = isRAW ? reduced(kCGImageSourceCreateThumbnailFromImageIfAbsent) ?? reduced(kCGImageSourceCreateThumbnailFromImageAlways)
-                             : reduced(kCGImageSourceCreateThumbnailFromImageAlways)
-            // …or a grey one of a colour RAW: the camera's black-and-white style, not the photo (`RawPreviewColour`).
-            if isRAW, (made.map { max($0.width, $0.height) } ?? 0) < Self.previewWanted(longEdge: longEdge, own: ownLongEdge) * 9 / 10
-                || (made.map { RawPreviewColour.lost($0, in: source) } ?? false),
+            // Recovered JPEGs can carry the same monochrome camera style as an ImageIO preview.
+            // Keep direct JPEGs at their own size unless their colour needs repair.
+            let smallApplePreview = (thumbnail == nil || thumbnail?.source == "ImageIO") &&
+                (made.map { max($0.width, $0.height) } ?? 0) < Self.previewWanted(longEdge: longEdge, own: ownLongEdge) * 9 / 10
+            if isRAW, smallApplePreview || (source.flatMap { src in made.map { RawPreviewColour.lost($0, in: src) } } ?? false),
                let decoded = rawDecoded(url, longEdge: longEdge) {
                 made = decoded
             }

@@ -25,14 +25,44 @@ enum DigitalDecode {
 
     /// The file as Apple decodes it, upright: nil where it cannot be read.
     /// `lens`: the frame's lens correction as resolved; nil asks the resolver (`LensResolver.current`).
-    static func image(_ url: URL, isRAW: Bool, decode: DecodeSettings, lens: LensResolution? = nil) -> CIImage? {
+    static func image(_ url: URL, isRAW: Bool, decode: DecodeSettings, lens: LensResolution? = nil, longEdge: Int? = nil,
+                      usedDecoder: ((String) -> Void)? = nil) -> CIImage? {
         guard isRAW else { return CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) }
-        guard let filter = CIRAWFilter(imageURL: url) else { return nil }
-        // Core Image's own where it has one, else the app's profile of the file, in linear light before Apple's tone
-        // curve (`LensCorrection`).
-        LensCorrection.prepare(filter, url: url, decode: decode, coreImageAlways: false, resolution: lens)
-        RawExposure.whiteBalance(filter, settings: decode)
-        return filter.outputImage
+        if let filter = CIRAWFilter(imageURL: url) {
+            LensCorrection.prepare(filter, url: url, decode: decode, coreImageAlways: false, resolution: lens)
+            RawExposure.whiteBalance(filter, settings: decode)
+            if let image = filter.outputImage, !image.extent.isEmpty, !image.extent.isInfinite {
+                usedDecoder?(filter.decoderVersion.rawValue)
+                return image
+            }
+        }
+        guard !LibRawDecode.isCancelled,
+              let raw = LibRawDecode.prepare(url, settings: decode, longEdge: longEdge, lens: lens) else { return nil }
+        usedDecoder?(raw.facts.decoderVersion)
+        // Film-off only: a mild contrast curve in CIToneCurve's perceptual space.
+        // The helper already applied WB and source exposure; render owns the output transfer.
+        return raw.image.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0), "inputPoint1": CIVector(x: 0.25, y: 0.23),
+            "inputPoint2": CIVector(x: 0.5, y: 0.52), "inputPoint3": CIVector(x: 0.75, y: 0.78),
+            "inputPoint4": CIVector(x: 1, y: 1),
+        ])
+    }
+
+    /// The long edge a LibRaw decode of `url` needs for `canvas` after the cut (`geometry`): the picture's whole frame at
+    /// the canvas's scale, a little over. Nil (a full decode) where the frame is unknown or the canvas needs all of it.
+    /// A 3FR's film-off preview at full size took 2.3 s and 2.27 GB; at half size 0.3–0.4 s.
+    static func decodeLongEdge(_ url: URL, geometry: Geometry, canvas: PixelSize) -> Int? {
+        let frame = LibRawDecode.appleSize(url) ?? LibRawDecode.header(url).map { ($0.size.width, $0.size.height) }
+        guard let frame, frame.0 > 0, frame.1 > 0, canvas.width > 0, canvas.height > 0 else { return nil }
+        let size = CGSize(width: frame.0, height: frame.1)
+        let out = geometry.isIdentity ? size : HostCut.map(geometry, imageSize: size).size
+        guard out.width >= 1, out.height >= 1 else { return nil }
+        // Long edge to long edge and short to short: the helper's size may be the sensor's way round.
+        let scale = max(CGFloat(max(canvas.width, canvas.height)) / max(out.width, out.height),
+                        CGFloat(min(canvas.width, canvas.height)) / min(out.width, out.height))
+        let long = max(frame.0, frame.1)
+        let need = Int((CGFloat(long) * scale * 1.02).rounded(.up))
+        return need >= long ? nil : max(need, 64)
     }
 
     #if SPK_ENGINE
@@ -43,9 +73,13 @@ enum DigitalDecode {
     /// The frame, cut by `geometry` and scaled to `canvas`, in the engine's result's encoding. With `layers` the cut
     /// frame is made linear first, the layers applied to it, and then encoded as without them.
     static func render(_ url: URL, isRAW: Bool, decode: DecodeSettings, geometry: Geometry, canvas: PixelSize,
-                       device: MTLDevice, layers: Layers? = nil, lens: LensResolution? = nil) throws -> RenderedPixels {
-        guard let decoded = image(url, isRAW: isRAW, decode: decode, lens: lens) else {
-            throw EngineError.failed("Apple's decoder could not read \(url.lastPathComponent)")
+                       device: MTLDevice, layers: Layers? = nil, lens: LensResolution? = nil,
+                       usedDecoder: ((String) -> Void)? = nil) throws -> RenderedPixels {
+        guard let decoded = image(url, isRAW: isRAW, decode: decode, lens: lens,
+                                  longEdge: isRAW ? decodeLongEdge(url, geometry: geometry, canvas: canvas) : nil,
+                                  usedDecoder: usedDecoder) else {
+            if LibRawDecode.isCancelled { throw EngineError.cancelled }
+            throw EngineError.failed("The decoder could not read \(url.lastPathComponent)")
         }
         let whole = decoded.extent.integral
         let upright = decoded.transformed(by: .init(translationX: -whole.origin.x, y: -whole.origin.y))

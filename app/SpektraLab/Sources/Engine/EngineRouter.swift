@@ -246,6 +246,7 @@ final class EngineRouter {
                                origin: frame.stampOrigin,
                                lens: LensCorrection.word(source: frame.developSource, fileName: frame.fileName, decode: edit.decode,
                                                          isRAW: frame.developsFromRAW),
+                               fallback: frame.developsFromRAW ? RawExposure.fallbackWord(frame.developSource, fileName: frame.fileName, settings: edit.decode) : "",
                                base: WatermarkComposite.Base.word(edit, isComposite: false))
     }
 
@@ -505,7 +506,9 @@ final class EngineRouter {
         let base = WatermarkComposite.Base(edit, isComposite: false)
         let stamp = DevelopStamp.of(wire: wire, cut: cut, turns: turns, decode: edit.decode, isRAW: frame.developsFromRAW,
                                     longEdge: longEdge ?? frame.originalSize.longEdge, engine: scanIdentity(edit, wire: wire),
-                                    origin: frame.stampOrigin, lens: lens?.word ?? "", base: base?.key ?? "")
+                                    origin: frame.stampOrigin, lens: lens?.word ?? "",
+                                    fallback: frame.developsFromRAW ? RawExposure.fallbackWord(source, fileName: frame.fileName, settings: edit.decode) : "",
+                                    base: base?.key ?? "")
         var request = EngineHost.Request(frameID: frame.id, source: source, isRAW: frame.developsFromRAW,
                                          decode: edit.decode, longEdge: longEdge, cut: cut, wire: wire, turnsAfter: turns,
                                          stamp: stamp, purpose: purpose == .canvas ? .canvas : .keep, proxy: proxy)
@@ -1210,7 +1213,8 @@ final class EngineRouter {
         let lens = given ?? (isRAW ? LensResolver.current(source, fileName: frame.fileName, decode: frame.edit.decode) : nil)
         let stamp = DevelopStamp.of(wire: wire, cut: plan.cut, turns: plan.turnsAfter, decode: frame.edit.decode, isRAW: isRAW,
                                     longEdge: plan.decodeLongEdge ?? 0, engine: scanIdentity(frame.edit, wire: wire), origin: frame.stampOrigin,
-                                    lens: lens?.word ?? "", base: WatermarkComposite.Base.word(frame.edit, isComposite: frame.isComposite))
+                                    lens: lens?.word ?? "", fallback: isRAW ? RawExposure.fallbackWord(source, fileName: frame.fileName, settings: frame.edit.decode) : "",
+                                    base: WatermarkComposite.Base.word(frame.edit, isComposite: frame.isComposite))
             + "|\(plan.engineCanvas.width)x\(plan.engineCanvas.height)|\(source.lastPathComponent)"
         return FullRender.Ask(url: folder.appendingPathComponent(FullRender.fileName(frame: frame.id, stamp: stamp)), stamp: stamp, lens: lens)
     }

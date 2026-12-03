@@ -44,7 +44,6 @@ import ImageIO
 import Metal
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 @MainActor
 final class LightTableTextures {
@@ -322,27 +321,9 @@ final class LightTableTextures {
     }
 
     nonisolated private static func thumbnail(_ picture: PictureRef, maxPixel: Int) -> CGImage? {
-        guard let url = ThumbnailStore.url(for: picture),
-              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else { return nil }
-        // A RAW's embedded preview, as a tile reads it, unless it is too small to show.
-        let isRAW = (CGImageSourceGetType(source) as String?).flatMap { UTType($0) }?.conforms(to: .rawImage) ?? false
-        func make(fromImage: Bool) -> CGImage? {
-            let options: [CFString: Any] = [
-                (fromImage ? kCGImageSourceCreateThumbnailFromImageAlways : kCGImageSourceCreateThumbnailFromImageIfAbsent): true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            ]
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        }
-        var made = make(fromImage: !isRAW)
-        if isRAW, let preview = made {
-            // A grey preview of a colour RAW: the RAW decoded (`RawPreviewColour`).
-            if RawPreviewColour.lost(preview, in: source) { made = ImportService.rawDecoded(url, longEdge: maxPixel) ?? preview }
-            else if max(preview.width, preview.height) < min(maxPixel, 512) / 2 { made = make(fromImage: true) ?? preview }
-        }
-        return made
+        guard let url = ThumbnailStore.url(for: picture) else { return nil }
+        let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        return RawPreviewColour.tile(url, source: source, longEdge: maxPixel)?.image
     }
 
     /// One film's picture read at `edge` and put on the GPU outside the table's own set and budget:

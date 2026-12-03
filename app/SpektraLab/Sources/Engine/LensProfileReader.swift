@@ -103,19 +103,28 @@ enum LensProfileReader {
         /// The largest JPEG picture the file carries (JPEGInterchangeFormat 0x201/0x202, or a strip of compression 6/7
         /// that is not the raw data itself — a compressed ARW's and a DNG's raw are lossless JPEG, photometric CFA or
         /// linear raw): its bytes' range. A Sony ARW's camera preview, which the self-test registers against.
-        var largestJPEG: Range<Int>? {
-            var best: Range<Int>?
+        var largestJPEG: Range<Int>? { jpegRanges.max { $0.count < $1.count } }
+
+        var jpegRanges: [Range<Int>] {
+            var ranges: [Range<Int>] = []
             func take(_ start: Int, _ length: Int) {
-                guard length > 1024, start > 0, start + length <= data.count, u8(start) == 0xFF, u8(start + 1) == 0xD8 else { return }
-                if best == nil || length > best!.count { best = start ..< start + length }
+                guard length >= 4, start > 0, length <= data.count, start <= data.count - length,
+                      u8(start) == 0xff, u8(start + 1) == 0xd8 else { return }
+                ranges.append(start..<start + length)
             }
             for ifd in ifds {
                 if let s = ifd.entries[0x201].flatMap(uint), let l = ifd.entries[0x202].flatMap(uint) { take(s, l) }
-                let photometric = ifd.entries[0x106].flatMap(uint) ?? 0
-                if let c = ifd.entries[0x103].flatMap(uint), c == 6 || c == 7, photometric != 32803, photometric != 34892,
+                // A single RGB/YCbCr JPEG strip, never the lossless sensor tiles.
+                // Canon CR2's colour IFD can omit PhotometricInterpretation.
+                let photo = ifd.entries[0x106].flatMap(uint)
+                let colour = photo == 2 || photo == 6 || (photo == nil && ifd.entries[0x102]?.count == 3)
+                let greyPreview = (photo == 0 || photo == 1) && ((ifd.entries[0xfe].flatMap(uint) ?? 0) & 1) != 0
+                if colour || greyPreview, let c = ifd.entries[0x103].flatMap(uint), c == 6 || c == 7,
+                   ifd.entries[0x111]?.count == 1, ifd.entries[0x117]?.count == 1,
                    let s = ifd.entries[0x111].flatMap(uint), let l = ifd.entries[0x117].flatMap(uint) { take(s, l) }
+                if let jpeg = ifd.entries[0x2e], jpeg.type == 7 { take(jpeg.offset, jpeg.count) } // Panasonic JpgFromRaw
             }
-            return best
+            return ranges
         }
     }
 

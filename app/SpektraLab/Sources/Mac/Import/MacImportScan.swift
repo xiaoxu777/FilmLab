@@ -5,12 +5,11 @@
 //
 //  1. **The listing.** Each folder is walked (its subfolders too unless *Include Subfolders* is off),
 //     hidden files and packages never entered, a `CaptureOne/` folder (a session's caches) never walked.
-//     A file is a picture when its type conforms to `.rawImage` or `.image` *and* ImageIO reads that type
-//     (`CGImageSourceCopyTypeIdentifiers`, no file opened). Sidecars (`.xmp`, `.spektra.json`, Capture
+//     RAW suffixes and RAW UTIs are candidates. Raster types must have an ImageIO reader. Sidecars (`.xmp`, `.spektra.json`, Capture
 //     One's `.cos`…), movies and anything else are counted and left out. Rows go to the page in batches.
 //  2. **The headers.** Each picture's header is read (`MacHeaders.readIfReadable`: ImageIO's properties,
 //     no pixel decoded) four at a time: the date, the camera, the size for the grid and the filters, and
-//     the metadata the import hands the helper. A file ImageIO cannot open after all is dropped then.
+//     the metadata the import hands the helper. A RAW with missing Apple dimensions can use the cached LibRaw header.
 
 import Foundation
 import ImageIO
@@ -83,6 +82,7 @@ enum MacImportScan {
     static func classify(_ url: URL, type: UTType?) -> Kind {
         let name = url.lastPathComponent.lowercased()
         if sidecarExtensions.contains(url.pathExtension.lowercased()) || name.hasSuffix(".spektra.json") { return .sidecar }
+        if RawFormats.extensions.contains(url.pathExtension.lowercased()) { return .picture(.raw) }
         // JPEG needs no Launch Services request per loose URL. ImageIO still
         // validates each header, including a file merely named .jpg.
         if type == nil, jpegExtensions.contains(url.pathExtension.lowercased()), imageIOIdentifiers.contains("public.jpeg") {
@@ -90,10 +90,10 @@ enum MacImportScan {
         }
         guard let type = type ?? UTType(filenameExtension: url.pathExtension) else { return .other }
         if type.conforms(to: .movie) || type.conforms(to: .audiovisualContent) { return .movie }
-        let raw = type.conforms(to: .rawImage)
-        guard raw || type.conforms(to: .image) else { return .other }
+        if type.conforms(to: .rawImage) { return .picture(.raw) }
+        guard type.conforms(to: .image) else { return .other }
         guard imageIOTypes.contains(where: { type.conforms(to: $0) }) else { return .unreadable }
-        return .picture(raw ? .raw : .raster)
+        return .picture(.raster)
     }
 
     /// A folder's entries in the enumerator's order, `body` given each one and the enumerator (to skip a

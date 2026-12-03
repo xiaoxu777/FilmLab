@@ -13,7 +13,7 @@ enum FilmLabCheckCopy {
 @MainActor
 final class FilmLabImportProbe {
     static let shared: FilmLabImportProbe? = FilmLabCheckCopy.isOne
-        && ["--filmlab-import-list", "--filmlab-stall-monitor"].contains(where: CommandLine.arguments.contains) ? FilmLabImportProbe() : nil
+        && ["--filmlab-import-list", "--filmlab-stall-monitor", RawE2ECheck.flag].contains(where: CommandLine.arguments.contains) ? FilmLabImportProbe() : nil
     let hasList = CommandLine.arguments.contains("--filmlab-import-list")
     let folder: URL
     let mode: FilmLabImport.Mode?
@@ -23,6 +23,12 @@ final class FilmLabImportProbe {
 
     private init() {
         let folderPath = FilmLabCheckArgs.value("--filmlab-import-destination") ?? FilmLabCheckArgs.value("-filmlab.import.folder")
+        if CommandLine.arguments.contains(RawE2ECheck.flag) {
+            folder = CatalogSourcesStore.root.appending(path: "RawChecks/" + UUID().uuidString)
+            mode = .copy
+            RawE2ECheck.arm()
+            return
+        }
         folder = folderPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.temporaryDirectory.appending(path: "FilmLab-home7-" + UUID().uuidString)
         switch FilmLabCheckArgs.value("--filmlab-import-mode") {
@@ -37,6 +43,10 @@ final class FilmLabImportProbe {
         guard !launched else { return }
         launched = true
         self.model = model
+        if CommandLine.arguments.contains(RawE2ECheck.flag) {
+            Task { await RawE2ECheck.run(model, projectParent: folder) }
+            return
+        }
         guard hasList else { return }
         DispatchQueue.main.async {
             if FilmLabOpening.shared.active { FilmLabOpening.shared.leave(completion: action) }
@@ -175,7 +185,10 @@ final class FilmLabImportProbe {
         return nil
     }
 
+    private(set) var openedProjectID: MacSource.ID?
+
     func published(source: MacSource.ID, imported: Int, partial: Bool = false) {
+        if CommandLine.arguments.contains(RawE2ECheck.flag) { openedProjectID = source }
         guard let monitor else { return }
         added = imported
         guard let model else { fail("Main window did not attach to import monitor"); return }

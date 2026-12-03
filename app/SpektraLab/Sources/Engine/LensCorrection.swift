@@ -58,9 +58,9 @@ enum LensCorrection {
     /// is open: Core Image where it is supported, else the file's own profile, else nobody.
     @discardableResult
     static func prepare(_ filter: CIRAWFilter, url: URL, decode: DecodeSettings, coreImageAlways: Bool,
-                        resolution: LensResolution? = nil) -> Corrector {
+                        resolution: LensResolution? = nil, recordApplied: Bool = true) -> Corrector {
         let r = resolution ?? LensResolver.current(url, decode: decode)
-        applied.withLock { $0[url.standardizedFileURL.path] = r.word }
+        if recordApplied { applied.withLock { $0[url.standardizedFileURL.path] = r.word } }
         let supported = filter.isLensCorrectionSupported
         func coreImage(_ on: Bool) { if coreImageAlways || supported { filter.isLensCorrectionEnabled = on } }
         guard r.on else { coreImage(false); return .nobody }
@@ -158,13 +158,14 @@ extension DecodeSettings {
     /// `pixelsKey` with the lens word of `source` (`LensCorrection.word`): what every key of a RAW's pixels is made
     /// from, where the file is known.
     func pixelsKey(source: URL?, fileName: String? = nil) -> String {
-        pixelsKey + LensCorrection.word(source: source, fileName: fileName, decode: self)
+        let lens = LensResolver.current(source, fileName: fileName, decode: self)
+        return pixelsKey(source: source, lens: lens)
     }
 
     /// The same, from an answer already taken (`lens`, a request's: `EngineHost.Request.lens`), where there is one.
     func pixelsKey(source: URL?, lens: LensResolution?) -> String {
         guard let lens else { return pixelsKey(source: source) }
-        return pixelsKey + lens.word
+        return pixelsKey + lens.word + RawExposure.fallbackWord(source, settings: self)
     }
 }
 

@@ -18,19 +18,48 @@
 import ImageIO
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 /// A RAW's embedded preview is its camera's own JPEG, made in the camera's picture style: a camera set
 /// to a black-and-white style embeds a grey preview of a colour RAW (the owner's Leica Q3, 2026-11-05:
 /// the crop page's "before the film" picture was black and white; `L1026319.DNG`'s embedded preview
 /// measured 0.0 mean chroma of 255, its RAW decoded 54.5). The preview stands for the photo only where
 /// it keeps the photo's colour: a grey preview of a colour RAW is the camera's look, and the RAW is
-/// decoded in its place by Core Image's RAW filter (`ImportService.rawDecoded`), off the main thread,
+/// decoded for an imported preview copy by Core Image's RAW filter (`ImportService.rawDecoded`), off the main thread,
 /// once per size. Not by ImageIO's `kCGImageSourceCreateThumbnailFromImageAlways`: asked for 3,000 px
 /// or more of that Q3 DNG it returns the camera's full-size embedded JPEG, grey (measured: 1,600 px
 /// decoded, chroma 54.4; 3,000, 5,000 and 9,520 px chroma 0.0). A monochrome sensor's RAW (a Leica Monochrom, whose model says so, or a DNG ImageIO
 /// does not call RGB) keeps its grey preview. A toned black-and-white style is not caught.
 enum RawPreviewColour {
+    /// Library and Light Table workers share the same repair. Keep generated grid images small even
+    /// when a zoomed view asks for a large texture. Synchronous snapshot reads never demosaic on main.
+    static func tile(_ url: URL, source: CGImageSource?, longEdge: Int) -> RawEmbeddedPreview.Thumbnail? {
+        let isRAW = RawFormats.recognizes(url, imageType: source.flatMap { CGImageSourceGetType($0) as String? })
+        let embedded = RawEmbeddedPreview.thumbnail(url, source: source, longEdge: longEdge, isRAW: isRAW)
+        guard isRAW else { return embedded }
+        let grey = embedded.flatMap { e in source.map { lost(e.image, in: $0) } } == true
+        // A preview under half the tile asked (at most 512 px) is made again from the RAW where it can be: an Indigo
+        // DNG's 252 × 189 was blurred up in the grid and the Light Table. The small one stays if nothing better comes.
+        let small = embedded.map { max($0.image.width, $0.image.height) < min(longEdge, 512) / 2 } == true
+        if let embedded, !grey, !small { return embedded }
+        guard !Thread.isMainThread, longEdge > 0 else { return grey ? nil : embedded }
+
+        let edge = min(longEdge, 1600)
+        var candidate = embedded
+        if candidate == nil || small, let source {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: edge]
+            if let made = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+               RawEmbeddedPreview.fits(made, RawEmbeddedPreview.frameAspect(url, source: source)) {
+                if !lost(made, in: source) { return (made, "ImageIO generated thumbnail") }
+                if candidate == nil { candidate = (made, "ImageIO generated thumbnail") }
+            }
+        }
+        if let image = ImportService.rawDecoded(url, longEdge: edge) { return (image, "CIRAWFilter thumbnail") }
+        // No Apple reader or it could not repair the colour. A grid never retries this at full size.
+        if let image = LibRawDecode.halfThumbnail(url, edge: edge) { return (image, "LibRaw half thumbnail") }
+        return candidate
+    }
+
     /// Whether `preview` is grey while the RAW in `source` holds colour.
     static func lost(_ preview: CGImage, in source: CGImageSource) -> Bool {
         isGrey(preview) && holdsColour(source)
@@ -187,38 +216,12 @@ final class ThumbnailStore: @unchecked Sendable {
         if let hit = cache.object(forKey: key) { return hit }
         guard let url = Self.url(for: picture) else { return nil }
         return autoreleasepool {
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-            else { return nil }
-            // A RAW file carries its camera's own preview, and that is what a
-            // tile should be made from: asking ImageIO to make the thumbnail
-            // "from the image, always" develops the whole RAW to draw 390
-            // pixels of it. So a RAW uses its embedded preview, and is decoded
-            // only when that preview is too small to show (some cameras embed
-            // 160 px). Everything else is scaled from the image itself, which
-            // for JPEG and HEIC ImageIO does without the full bitmap.
-            let isRAW = (CGImageSourceGetType(source) as String?)
-                .flatMap { UTType($0) }?.conforms(to: .rawImage) ?? false
-            func thumbnail(fromImage: Bool) -> CGImage? {
-                let options: [CFString: Any] = [
-                    (fromImage ? kCGImageSourceCreateThumbnailFromImageAlways
-                               : kCGImageSourceCreateThumbnailFromImageIfAbsent): true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-                ]
-                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            }
-            var made = thumbnail(fromImage: !isRAW)
-            if isRAW, let preview = made {
-                if RawPreviewColour.lost(preview, in: source) {
-                    // Decoded by Core Image's RAW filter: ImageIO's "from the image" hands back the
-                    // same embedded JPEG at 3,000 px and over (`RawPreviewColour`).
-                    made = ImportService.rawDecoded(url, longEdge: maxPixel) ?? preview
-                } else if max(preview.width, preview.height) < min(maxPixel, 512) / 2 {
-                    made = thumbnail(fromImage: true) ?? preview
-                }
-            }
-            guard let cg = made else { return nil }
+            let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            guard let preview = RawPreviewColour.tile(url, source: source, longEdge: maxPixel) else { return nil }
+            #if targetEnvironment(macCatalyst)
+            RawE2ETrace.shared?.tile(url, edge: maxPixel, source: preview.source)
+            #endif
+            let cg = preview.image
             let image = UIImage(cgImage: cg)
             cache.setObject(image, forKey: key, cost: cg.bytesPerRow * cg.height)
             lock.lock()

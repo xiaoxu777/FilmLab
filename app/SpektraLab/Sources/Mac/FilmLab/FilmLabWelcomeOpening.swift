@@ -8,27 +8,31 @@ final class FilmLabOpening {
     static let shared = FilmLabOpening()
     enum Phase { case arriving, shown, leaving, done }
     static let slow: Double = {
-        guard let n = FilmLabCheckArgs.value("--filmlab-opening-slow").flatMap(Double.init), n.isFinite, n > 0 else { return 1 }
+        guard let n = FilmLabOpeningCheck.value("--filmlab-opening-slow").flatMap(Double.init), n.isFinite, n > 0 else { return 1 }
         return n
     }()
     // Snapshot launch eligibility once; explicit replays acquire their own fresh lease.
-    static let launchRequested = !CommandLine.arguments.contains("--filmlab-opening-off")
+    static let launchRequested = !FilmLabOpeningCheck.contains("--filmlab-opening-off")
         && (WelcomeCheck.on || !UserDefaults.standard.bool(forKey: FilmLabHome.welcomedKey))
     private(set) var active = FilmLabOpening.launchRequested
     private(set) var phase: Phase = FilmLabOpening.launchRequested ? .arriving : .done
     private(set) var contentOpacity = 0.0
-    private(set) var rootScale: CGFloat = 1
     private(set) var rootVisible = false
     private(set) var tourReady = false
     private(set) var shownAt: Date?
-    @ObservationIgnored var nativeRestored = false
-    var holdsMinimumSize: Bool { active && !nativeRestored }
+    @ObservationIgnored var normalSizePolicyAllowed = false
+    var holdsMinimumSize: Bool { active && !normalSizePolicyAllowed }
     var elapsed: TimeInterval { shownAt.map { Date.now.timeIntervalSince($0) } ?? 0 }
-    var calm: Bool { UIAccessibility.isReduceMotionEnabled || CommandLine.arguments.contains("--filmlab-reduce-motion") }
+    var calm: Bool { UIAccessibility.isReduceMotionEnabled || FilmLabOpeningCheck.contains("--filmlab-reduce-motion") }
     private(set) var replaying = false
     private(set) var runID = 0
-    private var replayGreeting: FilmLabGreetingRun?
-    var greeting: FilmLabGreetingRun? { replaying ? replayGreeting : FilmLabGreeting.run }
+    private(set) var greeting: FilmLabGreetingRun?
+    @ObservationIgnored var captureBounds: CGRect?
+    private(set) var preparedTour = false
+    private(set) var normalSize: CGSize?
+    private(set) var heldShellSize: CGSize?
+    @ObservationIgnored private var measuredShellSize: CGSize?
+    @ObservationIgnored private var lastShellResize = 0.0
     @ObservationIgnored private var lease: MacWindow.OpeningWindow?
     @ObservationIgnored private var arrivalTask: Task<Void, Never>?
     @ObservationIgnored private var autoLeaveTask: Task<Void, Never>?
@@ -41,9 +45,10 @@ final class FilmLabOpening {
     @ObservationIgnored private let logEpoch = CACurrentMediaTime()
     @ObservationIgnored private var completions: [() -> Void] = []
     private init() {
+        if active { FilmLabOpeningProbe.current?.start() }
         // The root creates this coordinator even on --filmlab-opening-off / already-welcomed launches.
         // Read once, before waiting for any window geometry or opening eligibility.
-        if let seconds = FilmLabCheckArgs.value("--filmlab-quit-after").flatMap(Double.init), seconds.isFinite, seconds >= 0 {
+        if let seconds = FilmLabOpeningCheck.value("--filmlab-quit-after").flatMap(Double.init), seconds.isFinite, seconds >= 0 {
             let deadline = logEpoch + seconds
             log("quit timer armed; launch deadline=\(seconds)s (opening requested=\(active))")
             quitTask = Task { @MainActor [weak self] in
@@ -52,6 +57,7 @@ final class FilmLabOpening {
                 self.log("quit deadline; restoring synchronously before exit(0)")
                 self.lease?.restoreNow(reason: "check quit deadline")
                 self.restoreLaunchWindow?()
+                FilmLabOpeningProbe.current?.write(reason: "quit deadline")
                 exit(0)
             }
         }
@@ -70,25 +76,63 @@ final class FilmLabOpening {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             replaying = true
-            replayGreeting = FilmLabGreeting.name.map {
-                FilmLabGreetingRun(name: $0, style: FilmLabGreeting.style, chineseFontName: FilmLabGreeting.chineseFontName)
-            }
-            nativeRestored = false
-            rootVisible = false; rootScale = 1; contentOpacity = 0
+            greeting = nil
+            preparedTour = false; captureBounds = nil
+            normalSize = nil; heldShellSize = nil
+            normalSizePolicyAllowed = false
+            rootVisible = false; contentOpacity = 0
             tourReady = false; shownAt = nil
             phase = .arriving
             runID += 1
             active = true
         }
-        log("replay requested; run=\(runID); current window frame=\(String(describing: replayFrame)); page=0; gift=\(replayGreeting != nil)")
+        log("replay requested; run=\(runID); current window frame=\(String(describing: replayFrame)); page=0")
+    }
+
+    func noteShellSize(_ size: CGSize) {
+        guard heldShellSize == nil, size.width > 0, size.height > 0 else { return }
+        if let previous = measuredShellSize, previous != size { lastShellResize = CACurrentMediaTime() }
+        measuredShellSize = size
+    }
+
+    // On cold launch the normal minimum can widen the window (1024 -> 1059 pt in the box
+    // traces). Let Catalyst do that once, still decorated and invisible, before taking the
+    // restore frame. Keep the original normal-window cap for the tour artwork.
+    func prepareNormalMinimum(original: CGSize) {
+        guard active, !replaying, !normalSizePolicyAllowed else { return }
+        FilmLabOpeningProbe.current?.mark("entry-normal-minimum")
+        normalSize = original
+        normalSizePolicyAllowed = true
+        MacWindow.applyMinimumSize()
     }
 
     func attach(_ lease: MacWindow.OpeningWindow) {
         guard active, self.lease == nil else { lease.restoreNow(reason: "unused lease"); return }
         self.lease = lease
         lease.failed = { [weak self] in self?.fallback() }
-        lease.show { [weak self, weak lease] in
+        normalSizePolicyAllowed = false
+        let captured = lease.capturedNormalSize
+        let cap = normalSize ?? captured
+        normalSize = CGSize(width: min(cap.width, captured.width), height: min(cap.height, captured.height))
+        FilmLabOpeningProbe.current?.normalSize = normalSize
+        heldShellSize = measuredShellSize ?? lease.normalContentSize
+        lease.show(prepare: { [weak self, weak lease] in
+            guard let self, let lease else { return }
+            if let name = FilmLabGreeting.name, self.replaying || FilmLabGreeting.shouldShow {
+                let run = await FilmLabGreeting.prepareRun(name: name)
+                guard self.active, self.lease === lease, self.phase != .leaving else { return }
+                run.calm = self.calm
+                self.greeting = run
+                if !self.replaying { FilmLabGreeting.run = run }
+            }
+            self.preparedTour = true
+            // ShellContent.resized reattaches LibraryScreen 400 ms after a real resize.
+            // Allow that work to commit behind zero alpha if the normal minimum just grew.
+            let remaining = self.lastShellResize + 0.4 - CACurrentMediaTime()
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+        }) { [weak self, weak lease] in
             guard let self, let lease, self.active, self.phase != .leaving else { return }
+            FilmLabOpeningProbe.current?.mark("surface-ready")
             self.shownAt = .now
             self.log("surface clock started; reduceMotion=\(self.calm); backdrop arrival=\(1.6 * Self.slow)s")
             self.contentOpacity = 1
@@ -107,11 +151,12 @@ final class FilmLabOpening {
                 self.arrivalTask = Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .seconds(0.5)) } catch { return }
                     guard let self, self.active, self.phase != .leaving else { return }
+                    FilmLabOpeningProbe.current?.tourEntrance(duration: 0.3 * Self.slow)
                     self.log("ordinary tour entrance, after 0.5s")
                     withAnimation(.easeInOut(duration: 0.3 * Self.slow)) { self.tourReady = true }
                 }
             }
-            if let seconds = FilmLabCheckArgs.value("--filmlab-opening-leave-after").flatMap(Double.init), seconds.isFinite, seconds >= 0 {
+            if let seconds = FilmLabOpeningCheck.value("--filmlab-opening-leave-after").flatMap(Double.init), seconds.isFinite, seconds >= 0 {
                 self.autoLeaveTask = Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
                     self?.leave()
@@ -141,33 +186,34 @@ final class FilmLabOpening {
         guard phase != .leaving else { return }
         phase = .leaving
         log("leave start; content fade=\(0.3 * Self.slow)s")
+        FilmLabOpeningProbe.current?.mark("exit-start")
         lease?.beginLeaveBackdrop()
         arrivalTask?.cancel(); autoLeaveTask?.cancel()
         lease?.endGreetingMonitor()
-        // Capture the last committed tour/pen frame before any state can remove its content.
-        guard let lease, lease.freezeContentForLeave() else { fallback(); return }
-        // The native window becomes invisible synchronously inside leave(), on this same turn.
-        // The snapshot stays full-opacity until its restored layout wins the reveal race.
-        greeting?.skip()
-        // Prepare the hidden root during the content fade, never via finishWelcome's separate
-        // 0.45s dismissal completion. The entrance stays held until the native reveal callback.
-        FilmLabHome.shared.openingWelcome(reveal: false)
-        var preparation = Transaction(animation: nil)
-        preparation.disablesAnimations = true
-        withTransaction(preparation) { rootScale = calm ? 1 : 0.96 }
-        contentOpacity = 0
-        log("home prepared; entrance held; snapshot owns content fade; restoring immediately")
-        lease.leave(reduceMotion: calm, reveal: { [weak self] in
+        guard let lease else { fallback(); return }
+        lease.leave(hideTour: { [weak self] in
+            guard let self else { return }
+            var preparation = Transaction(animation: nil)
+            preparation.disablesAnimations = true
+            withTransaction(preparation) {
+                self.contentOpacity = 0
+                // Paint the real root underneath the native alpha hold, before the reveal clock.
+                self.rootVisible = true
+            }
+        }, prepareHome: { [weak self] in
+            self?.greeting?.skip()
+            FilmLabHome.shared.openingWelcome(reveal: false)
+        }, reveal: { [weak self] in
             guard let self, self.active, self.phase == .leaving else { return }
-            self.rootVisible = true
             self.log("root/home reveal; scale duration=\(0.5 * Self.slow)s, calm=\(self.calm)")
             FilmLabHome.shared.openingWelcome(reveal: true)
-            withAnimation(self.calm ? .easeOut(duration: 0.5 * Self.slow)
-                          : .spring(duration: 0.5 * Self.slow, bounce: 0.12)) { self.rootScale = 1 }
         }, completion: { [weak self] in self?.finish() })
     }
 
+    func releaseShellSize() { heldShellSize = nil }
+
     func fallback() {
+        FilmLabOpeningProbe.current?.ended("fallback")
         log("in-window fallback")
         arrivalTask?.cancel(); autoLeaveTask?.cancel()
         lease?.restoreNow(reason: "fallback to in-window tour")
@@ -175,8 +221,8 @@ final class FilmLabOpening {
         let wasLeaving = phase == .leaving
         // MainWindowLayout still passes the greeting's staging flags; settle them before revealing it.
         greeting?.skip()
-        active = false; phase = .done; rootVisible = true; rootScale = 1
-        nativeRestored = true
+        heldShellSize = nil; active = false; phase = .done; rootVisible = true
+        normalSizePolicyAllowed = true
         MacWindow.applyMinimumSize()
         MacWindow.hideTitle()
         if wasLeaving {
@@ -193,9 +239,10 @@ final class FilmLabOpening {
     }
     private func finish() {
         lease?.restoreNow(reason: "opening done")
+        FilmLabOpeningProbe.current?.ended("opening-done")
         log("opening done; deferred actions released")
         lease = nil
-        active = false; phase = .done; rootVisible = true; rootScale = 1
+        heldShellSize = nil; active = false; phase = .done; rootVisible = true
         MacWindow.hideTitle()
         drainCompletions()
         if replayQueued {
@@ -214,7 +261,7 @@ final class FilmLabOpening {
     }
 }
 
-/// The ordinary root stays mounted throughout. The only tour that can paint while the lease is held
+/// The ordinary root is pre-mounted before the opening becomes visible. The only tour that can paint while the lease is held
 /// is this surface's instance, so the title preference comes from its actual screen-sized layout.
 struct FilmLabOpeningRoot: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -224,10 +271,9 @@ struct FilmLabOpeningRoot: ViewModifier {
         ZStack {
             content
                 .opacity(!opening.active || opening.rootVisible ? 1 : 0)
-                .scaleEffect(opening.rootScale)
                 .allowsHitTesting(!opening.active)
                 .accessibilityHidden(opening.active)
-            if opening.active {
+            if opening.active && !opening.rootVisible {
                 surface
                     .id(opening.runID)
                     .opacity(opening.contentOpacity)
@@ -249,14 +295,17 @@ struct FilmLabOpeningRoot: ViewModifier {
             if let run = opening.greeting {
                 FilmLabWelcome(firstArtReady: run.finished, firstArtCalm: run.calm,
                                firstPageStaged: !run.finished,
-                               firstTitleHidden: !run.finished && (run.elapsed < run.moveStart || (!run.calm && run.hasTitleAnchor)),
+                               firstTitleHidden: !run.finished && (!run.handingOff || (!run.calm && run.hasTitleAnchor)),
                                firstTitleOpacity: run.calm ? run.revealing : 1, immersive: true)
-                    .opacity(run.elapsed >= run.moveStart ? 1 : 0)
+                    .opacity(run.handingOff ? 1 : 0)
                     .allowsHitTesting(run.finished)
                     .disabled(!run.finished)
                     .accessibilityHidden(!run.finished)
-            } else if opening.tourReady {
-                FilmLabWelcome(firstArtCalm: opening.calm, immersive: true)
+            } else if opening.preparedTour && (opening.tourReady || (WelcomeCheck.page ?? 0) == 0) {
+                FilmLabWelcome(firstArtReady: opening.tourReady, firstArtCalm: opening.calm, immersive: true)
+                    .opacity(opening.tourReady ? 1 : 0)
+                    .allowsHitTesting(opening.tourReady)
+                    .accessibilityHidden(!opening.tourReady)
             }
         }
         .overlayPreferenceValue(FilmLabGreetingTitleKey.self) { anchor in
@@ -313,6 +362,11 @@ private struct FilmLabOpeningBridge: UIViewRepresentable {
             } else if attempted { teardown() }
         }
         override func layoutSubviews() {
+            guard heldLease?.waitingForLayoutCommit == true else {
+                super.layoutSubviews()
+                update()
+                return
+            }
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
                 MainActor.assumeIsolated {
@@ -386,6 +440,10 @@ private struct FilmLabOpeningBridge: UIViewRepresentable {
                 let prepared = MacWindow.OpeningWindow.recoverIfNeeded(window: window)
                 earlyAlpha?.keepHidden() // A heal/resize must not release the opening's alpha hold.
                 guard prepared else { return }
+                if earlyAlpha != nil, let repaired = MacWindow.OpeningWindow.nativeFrame(native),
+                   MacWindow.OpeningWindow.normalFrameFitsScreens(native) {
+                    opening.prepareNormalMinimum(original: repaired.size)
+                }
                 launchPrepared = true
                 stableSamples = 0
                 sampledFrame = nil // Wait again after a recovery/heal may have resized the scene.
@@ -460,7 +518,7 @@ private struct FilmLabOpeningBridge: UIViewRepresentable {
 /// Values are AppKit/screen points (not Catalyst scene points and not backing pixels).
 @MainActor enum FilmLabOpeningLayout {
     static let fakeScreen: CGSize? = {
-        guard let value = FilmLabCheckArgs.value("--filmlab-opening-fake-screen") else { return nil }
+        guard let value = FilmLabOpeningCheck.value("--filmlab-opening-fake-screen") else { return nil }
         let parts = value.lowercased().split(separator: "x")
         guard parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]),
               w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
@@ -470,42 +528,64 @@ private struct FilmLabOpeningBridge: UIViewRepresentable {
         let scale: CGFloat
         let frame: CGRect
     }
-    static func metrics(real: CGSize, natural: CGSize, screenOverride: CGSize? = nil, report: Bool = false) -> Metrics {
-        let screen = screenOverride ?? fakeScreen ?? real
-        let size = natural.height > 0 ? natural : CGSize(width: 900, height: 478)
-        let box = !report && CommandLine.arguments.contains("--filmlab-opening-box")
-        // Usually 62% exactly. On the 1117pt reference screen, protect a 40pt title if a
-        // longer translation/storage page makes the natural group slightly taller than 485pt.
-        let titleFloor = min(CGFloat(40.0 / 28.0), screen.height / 1117 * CGFloat(40.0 / 28.0))
-        var scale = min(CGFloat(1.6), max(box ? 0 : 1, max(screen.height * 0.62 / size.height, titleFloor)))
-        if box {
-            scale = min(scale, min(max(1, screen.width - 64) / size.width, max(1, screen.height - 64) / size.height))
+    static let reportRequested = FilmLabOpeningCheck.contains("--filmlab-opening-layout-report")
+    static let box = FilmLabOpeningCheck.contains("--filmlab-opening-box")
+    static let cardWidth: CGFloat = 640
+    /// The owner chose the card at about 34 % of the screen's width (1.6x of the 640 pt card on a
+    /// 3008 pt screen). Small screens keep the old 1.15x ceiling; the room limits still win.
+    static func scaleCeiling(screenWidth: CGFloat) -> CGFloat {
+        max(1.15, min(1.6, 0.34 * screenWidth / cardWidth))
+    }
+    static let dotsInset: CGFloat = 14
+    static let buttonsInset: CGFloat = 10
+
+    /// `tall` is the storage page: its list must show whole, so only the main window limits its height.
+    static func limits(real: CGSize, normal: CGSize?, screen: CGSize, report: Bool, tall: Bool = false) -> CGSize {
+        let normal = normal ?? real
+        var width = min(screen.width * 0.45, normal.width)
+        var height = tall ? normal.height : min(screen.height * 0.40, normal.height)
+        if !report && box {
+            width = min(width, max(1, real.width - 64))
+            height = min(height, max(1, real.height - 64))
         }
+        return CGSize(width: width, height: height)
+    }
+
+    static func metrics(real: CGSize, natural: CGSize, normal: CGSize?, screenOverride: CGSize? = nil,
+                        report: Bool = false, tall: Bool = false) -> Metrics {
+        let screen = screenOverride ?? fakeScreen ?? real
+        let size = natural.width > 0 && natural.height > 0 ? natural : CGSize(width: cardWidth, height: 360)
+        let room = limits(real: real, normal: normal, screen: screen, report: report, tall: tall)
+        let scale = min(scaleCeiling(screenWidth: screen.width), room.width / size.width, room.height / size.height)
         return Metrics(scale: scale, frame: CGRect(x: (screen.width - size.width * scale) / 2,
                                                     y: (screen.height - size.height * scale) / 2,
                                                     width: size.width * scale, height: size.height * scale))
     }
-    static func report(real: CGSize, natural: CGSize, skip: CGSize, page: Int) {
+    static func report(real: CGSize, natural: CGSize, skip: CGSize, page: Int, storageBody: CGFloat?, controls: CGFloat) {
         guard real.width > 0, real.height > 0 else { return }
-        let screen = fakeScreen ?? real
-        let layout = metrics(real: real, natural: natural)
+        let layout = metrics(real: real, natural: natural, normal: FilmLabOpening.shared.normalSize, tall: storageBody != nil)
         let actual = CGRect(x: (real.width - natural.width * layout.scale) / 2,
                             y: (real.height - natural.height * layout.scale) / 2,
                             width: natural.width * layout.scale, height: natural.height * layout.scale)
         let skipFrame = CGRect(x: real.width - CGFloat(44) - skip.width,
                                y: CGFloat(44), width: skip.width, height: skip.height)
+        FilmLabOpening.shared.captureBounds = actual.union(skipFrame)
+        guard reportRequested else { return }
+        let screen = fakeScreen ?? real
         log(label: "layout page=\(page) real=\(real) fake=\(String(describing: fakeScreen)) layoutScreen=\(screen)",
             natural: natural, layout: layout, actual: actual, skip: skipFrame)
-        if CommandLine.arguments.contains("--filmlab-opening-layout-report") {
-            for size in [CGSize(width: 1440, height: 900), CGSize(width: 1736, height: 1117), CGSize(width: 2560, height: 1440)] {
-                let sample = metrics(real: size, natural: natural, screenOverride: size, report: true)
-                log(label: "layout-report page=\(page) screen=\(size)", natural: natural, layout: sample,
-                    actual: sample.frame, skip: CGRect(x: size.width - CGFloat(44) - skip.width,
-                                                       y: CGFloat(44), width: skip.width, height: skip.height))
+        for size in [CGSize(width: 1440, height: 900), CGSize(width: 1736, height: 1117), CGSize(width: 2560, height: 1440)] {
+            var fitted = natural
+            if let storageBody {
+                fitted.height = controls + storageBody
             }
+            let sample = metrics(real: size, natural: fitted, normal: FilmLabOpening.shared.normalSize, screenOverride: size, report: true, tall: storageBody != nil)
+            log(label: "layout-report page=\(page) screen=\(size)", natural: fitted, layout: sample,
+                actual: sample.frame, skip: CGRect(x: size.width - CGFloat(44) - skip.width,
+                                                   y: CGFloat(44), width: skip.width, height: skip.height))
         }
     }
     private static func log(label: String, natural: CGSize, layout: Metrics, actual: CGRect, skip: CGRect) {
-        FilmLabOpening.shared.log("\(label); units=AppKit pt/top-left relative to surface; natural=\(natural); scale=\(layout.scale); layoutGroup=\(layout.frame); groupOnSurface=\(actual); heightFraction=\(layout.frame.height / (layout.frame.maxY + layout.frame.minY)); title=\(28 * layout.scale)pt; text-to-dots=\(40 * layout.scale)pt; dots-to-buttons=\(28 * layout.scale)pt; skip=\(skip); skipFont=15pt")
+        FilmLabOpening.shared.log("\(label); units=AppKit pt/top-left relative to surface; natural=\(natural); scale=\(layout.scale); layoutGroup=\(layout.frame); groupOnSurface=\(actual); widthFraction=\(layout.frame.width / (layout.frame.maxX + layout.frame.minX)); heightFraction=\(layout.frame.height / (layout.frame.maxY + layout.frame.minY)); title=\(28 * layout.scale)pt; body14=\(14 * layout.scale)pt; controls13=\(13 * layout.scale)pt; normal=\(String(describing: FilmLabOpening.shared.normalSize)); text-to-dots=\(dotsInset * layout.scale)pt; dots-to-buttons=\(buttonsInset * layout.scale)pt; skip=\(skip); skipFont=15pt")
     }
 }

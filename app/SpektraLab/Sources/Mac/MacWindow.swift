@@ -38,18 +38,23 @@ enum MacWindow {
     }
 }
 
+// Declare the AppKit setter's ABI for dynamic dispatch through the animator proxy.
+@objc private protocol OpeningWindowAlphaAnimator {
+    @objc(setAlphaValue:) optional func setOpeningAlpha(_ value: CGFloat)
+}
+
 extension MacWindow {
     /// One lease on the scene window; the desktop blur is a separate, non-key AppKit window.
     /// All AppKit calls stay behind the existing runtime bridge, including before first display.
     @MainActor final class OpeningWindow {
         static let normalFrameKey = "filmlab.opening.normalFrame"
         // Check alternative if this Catalyst version's live effect ignores its ancestor layer opacity.
-        // Default: compositor-driven content opacity; true restores the window-alpha timer path.
+        // Default: compositor-driven content opacity; true uses the NSWindow animator.
         private static let useBackdropWindowAlphaFallback = false
         // Invalid/missing dimensions still select a safe corner check, never a full-screen run.
         private static let boxSize: CGSize? = {
-            guard CommandLine.arguments.contains("--filmlab-opening-box") else { return nil }
-            let parts = (FilmLabCheckArgs.value("--filmlab-opening-box") ?? "").lowercased().split(separator: "x")
+            guard FilmLabOpeningLayout.box else { return nil }
+            let parts = (FilmLabOpeningCheck.value("--filmlab-opening-box") ?? "").lowercased().split(separator: "x")
             guard parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]),
                   w.isFinite, h.isFinite, w > 0, h > 0 else { return CGSize(width: 900, height: 600) }
             return CGSize(width: w, height: h)
@@ -59,6 +64,12 @@ extension MacWindow {
         private let native: NSObject
         private weak var uiWindow: UIWindow?
         private var normalFrame = CGRect.zero
+        var capturedNormalSize: CGSize { normalFrame.size }
+        var normalContentSize: CGSize? {
+            guard let window = uiWindow else { return nil }
+            let size = window.bounds.inset(by: window.safeAreaInsets).size
+            return size.width > 0 && size.height > 0 ? size : nil
+        }
         private var values: [(String, Any)] = []
         private var buttons: [(NSObject, Bool)] = []
         private var views: [(UIView, UIColor?, Bool, CGColor?)] = []
@@ -76,7 +87,9 @@ extension MacWindow {
         private var greetingSkip: (@MainActor () -> Void)?
         private var activationObservers: [NSObjectProtocol] = []
         private var termination: NSObjectProtocol?
-        private var timers: [UUID: Timer] = [:]
+        private var leaveStages: [() -> Void] = []
+        private var stagingLink: CADisplayLink?
+        private var stagingTimeout: Timer?
         private var restored = false
         private var normal = false
         private var started = false
@@ -101,6 +114,7 @@ extension MacWindow {
         @MainActor private final class RevealFrameProbe: NSObject {
             weak var owner: OpeningWindow?
             init(owner: OpeningWindow) { self.owner = owner; super.init() }
+            @objc func stage(_ link: CADisplayLink) { owner?.advanceLeave() }
             @objc func tick(_ link: CADisplayLink) { owner?.revealDisplayFrame() }
         }
 
@@ -119,6 +133,7 @@ extension MacWindow {
                 self.native = native
                 self.alpha = alpha
                 native.setValue(0.0, forKey: "alphaValue")
+                FilmLabOpeningProbe.current?.mark("entry-alpha-held")
                 FilmLabOpening.shared.log("early native alpha hold=0; ordered=\(native.value(forKey: "isVisible") ?? "?"); native frame=\(String(describing: OpeningWindow.nativeFrame(native))); UIKit scene bounds=\(window.bounds)")
                 termination = NotificationCenter.default.addObserver(forName: NSNotification.Name("NSApplicationWillTerminateNotification"),
                                                                       object: nil, queue: .main) { [weak self] _ in
@@ -261,7 +276,6 @@ extension MacWindow {
             var stable = 0
             while !restored, !normal, CACurrentMediaTime() - began < 1 {
                 guard !Task.isCancelled, let restrictions = uiWindow?.windowScene?.sizeRestrictions else { return false }
-                logNativeValues(step: "size-policy settling")
                 let sample = "\(String(describing: rect(native))) / \(String(describing: uiWindow?.bounds)) / \(String(describing: number(native, "styleMask"))) / \(String(describing: number(native, "level"))) / \(String(describing: number(native, "opaque"))) / \(restrictions.minimumSize) / \(restrictions.maximumSize)"
                 stable = sample == previous ? stable + 1 : 0
                 previous = sample
@@ -286,7 +300,7 @@ extension MacWindow {
             log("scene size policy restored before native values; minimum=\(restrictions.minimumSize), maximum=\(restrictions.maximumSize)")
         }
 
-        private func applySurfaceStyle(frame: CGRect, alpha: Double = 0) {
+        private func applySurfaceStyle(alpha: Double = 0) {
             guard let clear = surfaceClear else { return }
             for (view, _, _, _) in views {
                 view.backgroundColor = .clear; view.isOpaque = false; view.layer.backgroundColor = UIColor.clear.cgColor
@@ -300,16 +314,16 @@ extension MacWindow {
             native.setValue(1, forKey: "titleVisibility")
             native.setValue(1, forKey: "titlebarSeparatorStyle")
             native.setValue(0, forKey: "styleMask")
-            Self.setFrame(native, frame)
             native.setValue(surfaceLevel, forKey: "level")
             native.setValue(337, forKey: "collectionBehavior")
             buttons.forEach { $0.0.setValue(true, forKey: "hidden") }
             native.setValue(alpha, forKey: "alphaValue")
         }
 
-        func show(completion: @escaping () -> Void) {
+        func show(prepare: @escaping @MainActor () async -> Void, completion: @escaping () -> Void) {
             guard !restored, !started else { return }
             started = true
+            FilmLabOpeningProbe.current?.mark("entry-policy")
             guard liftSizeRestrictions() else { refused("scene size policy unavailable"); return }
             surfaceTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -320,7 +334,14 @@ extension MacWindow {
                 guard !self.restored, !Task.isCancelled else { return }
                 guard let screens = Self.screenGeometry() else { self.refused("surface screen geometry unavailable"); return }
                 let frame = Self.surfaceFrame(screens)
-                self.applySurfaceStyle(frame: frame)
+                FilmLabOpeningProbe.current?.mark("entry-style")
+                self.applySurfaceStyle()
+                // Changing styleMask and resizing can each force a Catalyst scene layout.
+                // Let the borderless normal-size scene commit while both windows are invisible.
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                guard !self.restored, !Task.isCancelled else { return }
+                FilmLabOpeningProbe.current?.mark("entry-frame")
+                Self.setFrame(self.native, frame)
                 guard self.verifySurface(frame: frame, alpha: 0, step: "after policy settled / surface applied") else {
                     self.refused("surface apply refused; see verification differences"); return
                 }
@@ -343,6 +364,9 @@ extension MacWindow {
                 // Ordering/key activation can reconcile native attributes again. Keep the surface
                 // hidden until two post-order display turns agree; repair the full native style,
                 // not just its frame, if a queued Catalyst write overtakes our settled policy.
+                FilmLabOpeningProbe.current?.mark("entry-tour-layout")
+                await prepare()
+                guard !self.restored, !self.normal, !Task.isCancelled else { return }
                 var stable = 0
                 for attempt in 0..<10 {
                     do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
@@ -354,7 +378,8 @@ extension MacWindow {
                         if stable >= 2 { break }
                     } else {
                         stable = 0
-                        self.applySurfaceStyle(frame: frame)
+                        self.applySurfaceStyle()
+                        Self.setFrame(self.native, frame)
                     }
                 }
                 guard stable >= 2 else { self.refused("post-order surface did not settle; see verification differences"); return }
@@ -403,7 +428,8 @@ extension MacWindow {
             let frame = Self.surfaceFrame(screens)
             if !verifySurface(frame: frame, step: reason) {
                 let alpha = number(native, "alphaValue") ?? 0
-                applySurfaceStyle(frame: frame, alpha: alpha)
+                applySurfaceStyle(alpha: alpha)
+                Self.setFrame(native, frame)
                 if !verifySurface(frame: frame, alpha: alpha, step: "\(reason), full style reasserted") {
                     refused("surface reassertion refused; see verification differences")
                 }
@@ -465,9 +491,13 @@ extension MacWindow {
 
         func fadeBackdrop(to target: Double, duration: Double, completion: @escaping () -> Void = {}) {
             guard let backdrop, !restored else { return }
+            FilmLabOpeningProbe.current?.backdrop(target == 1 ? "backdrop-in" : "backdrop-out")
             if Self.useBackdropWindowAlphaFallback {
                 log("backdrop window-alpha fallback to \(target), duration=\(duration)s")
-                fade(backdrop, to: target, duration: duration, easeOut: false, completion: completion)
+                fade(backdrop, to: target, duration: duration, easeOut: false) {
+                    FilmLabOpeningProbe.current?.backdrop(nil)
+                    completion()
+                }
                 return
             }
             guard let layer = backdropLayer else { return }
@@ -496,13 +526,13 @@ extension MacWindow {
                     self.backdropFadeID = nil
                     layer?.removeAnimation(forKey: "filmlab.opening.backdrop.opacity")
                     self.log("CA backdrop opacity end target=\(target), mediaEnd=\(end), completion delivery delay=\(max(0, CACurrentMediaTime() - end))s")
+                    FilmLabOpeningProbe.current?.backdrop(nil)
                     completion()
                 }
             }
             layer.opacity = Float(target) // model first; the explicit animation owns the whole fade
             layer.add(animation, forKey: "filmlab.opening.backdrop.opacity")
             CATransaction.commit()
-            CATransaction.flush() // submit before launch work can occupy the main thread again
         }
 
         private func cancelBackdropFade() {
@@ -522,29 +552,53 @@ extension MacWindow {
         func freezeContentForLeave() -> Bool {
             guard let window = uiWindow, let host = snapshotHost, !restored, !normal,
                   window.bounds.width > 0, window.bounds.height > 0 else { return false }
+            FilmLabOpeningProbe.current?.mark("exit-snapshot")
             let began = CACurrentMediaTime()
+            let opening = FilmLabOpening.shared
+            let scene = window.bounds
+            let crop: CGRect
+            if let run = opening.greeting, !run.finished, !run.handingOff {
+                let real = CGSize(width: scene.width * MacMetric.scale, height: scene.height * MacMetric.scale)
+                let line = run.elapsed < FilmLabGreetingRun.eraseEnd ? run.helloLine : run.welcomeLine
+                let fit = FilmLabGreetingWelcome.fit(line, real: real, normal: opening.normalSize)
+                let radiusX = line.size.width * fit + 24 / MacMetric.scale
+                let radiusY = line.size.height * fit * 1.5 + 24 / MacMetric.scale
+                crop = CGRect(x: scene.midX - radiusX, y: scene.midY - radiusY,
+                              width: 2 * radiusX, height: 2 * radiusY).integral.intersection(scene)
+            } else if let content = opening.captureBounds, opening.greeting?.finished != false {
+                // The measured card and detached Skip button are the only paint over the backdrop.
+                // Convert AppKit points into the actual UIKit surface, including the art's glow.
+                let k = MacMetric.scale
+                crop = CGRect(x: content.minX / k, y: content.minY / k,
+                              width: content.width / k, height: content.height / k)
+                    .insetBy(dx: -32 / k, dy: -32 / k).integral.intersection(scene)
+            } else {
+                // The title can be between its two anchors, or the first layout may still be pending.
+                crop = scene
+            }
+            guard !crop.isEmpty, !crop.isNull else { return false }
             let format = UIGraphicsImageRendererFormat()
             format.opaque = false
-            format.scale = window.screen.scale * MacMetric.scale
+            // This plate is held briefly and then faded. One pixel per Mac point bounds readback.
+            format.scale = MacMetric.scale
             var captured = false
-            let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
-                captured = window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+            let image = UIGraphicsImageRenderer(size: crop.size, format: format).image { _ in
+                captured = window.drawHierarchy(in: scene.offsetBy(dx: -crop.minX, dy: -crop.minY), afterScreenUpdates: false)
             }
-            guard captured, let cgImage = image.cgImage else {
-                log("surface snapshot refused; use synchronous in-window fallback")
-                return false
-            }
+            guard captured, let cgImage = image.cgImage else { return false }
             let snapshot = CALayer()
-            snapshot.frame = CGRect(origin: .zero, size: rect(native)?.size ?? host.bounds.size)
+            let hostSize = host.bounds.size
+            let x = hostSize.width / scene.width, y = hostSize.height / scene.height
+            let top = host.isGeometryFlipped ? crop.minY : scene.height - crop.maxY
+            snapshot.frame = CGRect(x: crop.minX * x, y: top * y, width: crop.width * x, height: crop.height * y)
             snapshot.contents = cgImage
-            snapshot.contentsScale = format.scale / MacMetric.scale
+            snapshot.contentsScale = 1
             snapshot.contentsGravity = .resize
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             host.addSublayer(snapshot)
             leavingSnapshot = snapshot
             CATransaction.commit()
-            CATransaction.flush()
             log("snapshot shown; AppKit frame=\(snapshot.frame); capture=\(CACurrentMediaTime() - began)s")
             return true
         }
@@ -595,45 +649,104 @@ extension MacWindow {
             completeLeaveIfReady()
         }
 
-        func leave(reduceMotion: Bool, reveal: @escaping () -> Void, completion: @escaping () -> Void) {
-            guard !restored, !normal else { return }
-            // The snapshot holds the last full-screen frame while this same window is restored.
-            // Its fade waits for the reveal winner, so even the 120ms timeout cannot leave a veil alone.
+        /// Keep the committed opening visible until its plate has had a display turn on the
+        /// backdrop. Give Catalyst separate turns for policy, decoration, geometry and Home layout.
+        func leave(hideTour: @escaping () -> Void, prepareHome: @escaping () -> Void, reveal: @escaping () -> Void, completion: @escaping () -> Void) {
+            guard !restored, !normal, surfacePrepared else { refused("leave before surface ready"); return }
             surfaceTask?.cancel(); surfaceTask = nil
             removeActivationHandling()
-            restoreBegan = CACurrentMediaTime()
             pendingReveal = reveal
             leaveCompletion = completion
-            log("native restore begin; surface alpha=0; reduceMotion=\(reduceMotion)")
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            CATransaction.setCompletionBlock { [weak self] in
-                MainActor.assumeIsolated { self?.normalLayoutCommitted(source: "restore CATransaction completion") }
+            leaveStages = [
+                { [weak self] in
+                    guard let self else { return }
+                    guard self.freezeContentForLeave() else { self.refused("could not capture opening"); return }
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    self.native.setValue(0.0, forKey: "alphaValue")
+                    self.normal = true
+                    FilmLabOpeningProbe.current?.mark("exit-hide-tour")
+                    hideTour()
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    self.restoreBegan = CACurrentMediaTime()
+                    FilmLabOpeningProbe.current?.mark("restore-style")
+                    self.restoreStyleMask()
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    // Restore the decorated frame with the relaxed policy. Applying the normal
+                    // minimum to the small borderless box first causes a second Catalyst resize.
+                    FilmLabOpeningProbe.current?.mark("restore-frame")
+                    self.restoreNormalFrame(reason: "decorated window, before minimum size")
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    FilmLabOpeningProbe.current?.mark("restore-decoration")
+                    self.restoreAppearance(keepLevel: true, keepInvisible: true)
+                    if self.number(self.native, "level") != self.surfaceLevel {
+                        self.native.setValue(self.surfaceLevel, forKey: "level")
+                    }
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    FilmLabOpeningProbe.current?.mark("restore-policy")
+                    FilmLabOpening.shared.normalSizePolicyAllowed = true
+                    self.restoreSizeRestrictions()
+                    MacWindow.applyMinimumSize()
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    FilmLabOpeningProbe.current?.mark("restore-shell-layout")
+                    self.adoptRestoredFrame(reason: "after minimum size")
+                    guard self.restoredCoreMatches(keepLevel: true, checkFrame: false) else {
+                        self.refused("restored style differs"); return
+                    }
+                    FilmLabOpening.shared.releaseShellSize()
+                },
+                {
+                    FilmLabOpeningProbe.current?.mark("exit-prepare-home")
+                    prepareHome()
+                },
+                { [weak self] in
+                    guard let self else { return }
+                    self.restoreReady = true
+                    FilmLabOpeningProbe.current?.mark("reveal-wait")
+                    self.armRevealRace()
+                }
+            ]
+            let link = CADisplayLink(target: RevealFrameProbe(owner: self), selector: #selector(RevealFrameProbe.stage(_:)))
+            stagingLink = link
+            link.add(to: .main, forMode: .common)
+            // Closing or covering the window can suspend display callbacks mid-restore.
+            let timeout = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.advanceLeave() }
             }
-            defer { CATransaction.commit() }
-            native.setValue(0.0, forKey: "alphaValue")
-            checkAlpha(native, target: 0, step: "leave")
-            normal = true
-            FilmLabOpening.shared.nativeRestored = true
-            log("restoring scene size policy; applying minimum size BEFORE native values")
-            restoreSizeRestrictions()
-            MacWindow.applyMinimumSize()
-            restoreValues(keepLevel: true, keepInvisible: true)
-            native.setValue(surfaceLevel, forKey: "level")
-            // Changing sizeRestrictions may reset Catalyst's geometry. The final write is native,
-            // after that policy change, and invalidates the state that otherwise keeps the surface.
-            restoreNormalFrame(reason: "leave after minimum size")
-            adoptRestoredFrame(reason: "after minimum size")
-            guard restoredCoreMatches(keepLevel: true, checkFrame: false) else { refused("minimum size changed normal styleMask/level/opaque"); return }
-            if !restoredValuesMatch(keepLevel: true, keepInvisible: true) { log("normal decoration/alpha read-back differs; continuing reveal") }
-            restoreReady = true
-            armRevealRace()
-            uiWindow?.setNeedsLayout()
-            uiWindow?.layoutIfNeeded()
-            log("restore done; normal frame/style restored at alpha=0; restore work=\(CACurrentMediaTime() - restoreBegan)s; reveal race: commit / matched next display frame / 120ms timeout; post-minimum native=\(String(describing: Self.nativeFrame(native)))")
+            stagingTimeout = timeout
+            RunLoop.main.add(timeout, forMode: .common)
+        }
+
+        private func advanceLeave() {
+            guard !restored, !leaveStages.isEmpty else { return }
+            let stage = leaveStages.removeFirst()
+            if leaveStages.isEmpty { cancelStaging() }
+            stage()
+            // An expensive native setter can consume the timer's whole interval. Re-arm
+            // after it returns so the watchdog cannot also run the next stage on that turn.
+            stagingTimeout?.fireDate = Date(timeIntervalSinceNow: 0.12)
+        }
+
+        private func cancelStaging() {
+            stagingLink?.invalidate(); stagingLink = nil
+            stagingTimeout?.invalidate(); stagingTimeout = nil
+            leaveStages.removeAll()
         }
 
         /// A commit is one independent winner, never gated on pre-opening/captured dimensions.
+        var waitingForLayoutCommit: Bool { restoreReady && pendingReveal != nil }
+
         func normalLayoutCommitted(source: String) {
             startReveal(reason: "commit: \(source)")
         }
@@ -687,21 +800,41 @@ extension MacWindow {
             adoptRestoredFrame(reason: "reveal winner")
             log("window fade-in start; leave-to-reveal=\(CACurrentMediaTime() - leaveBegan)s; reveal fired: \(reason); geometry-wait=\(CACurrentMediaTime() - revealWaitBegan)s, restore-to-reveal=\(CACurrentMediaTime() - restoreBegan)s; native=\(String(describing: Self.nativeFrame(native))), scene=\(String(describing: uiWindow?.bounds.size)); window fade=\(0.45 * FilmLabOpening.slow)s")
             // Both appearances start on this turn; the frozen content is never removed first.
+            FilmLabOpeningProbe.current?.mark("home-reveal")
+            if !FilmLabOpening.shared.calm, let layer = uiWindow?.layer {
+                let spring = CASpringAnimation(perceptualDuration: 0.5 * FilmLabOpening.slow, bounce: 0.12)
+                spring.keyPath = "transform.scale"
+                spring.fromValue = 0.96
+                spring.toValue = 1
+                spring.duration = spring.settlingDuration
+                layer.add(spring, forKey: "filmlab.opening.home.scale")
+            }
             fadeLeavingSnapshot()
-            fade(native, to: 1, duration: 0.45 * FilmLabOpening.slow, easeOut: true) { [weak self] in
-                guard let self, !self.restored else { return }
+            let duration = 0.45 * FilmLabOpening.slow
+            let finishFade = { [weak self] in
+                guard let self, !self.restored, !self.windowRevealed else { return }
                 self.windowRevealed = true
                 self.restoreNormalPresentation(reason: "window reveal ended")
                 self.retireBackdropIfReady()
                 self.completeLeaveIfReady()
             }
+            fade(native, to: 1, duration: duration, easeOut: true, completion: finishFade)
+            // In inactive box windows AppKit can omit the animator completion entirely.
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration + 1.0 / 60) { finishFade() }
             reveal()
         }
 
         private func completeLeaveIfReady() {
             guard backdropGone, windowRevealed, let completion = leaveCompletion else { return }
             leaveCompletion = nil
-            restoreNow(reason: "leave complete")
+            if restoredValuesMatch(keepLevel: false, keepInvisible: false) {
+                UserDefaults.standard.removeObject(forKey: Self.normalFrameKey)
+                if let termination { NotificationCenter.default.removeObserver(termination) }
+                termination = nil
+                restored = true
+            } else {
+                restoreNow(reason: "repair after reveal")
+            }
             completion()
         }
 
@@ -709,14 +842,16 @@ extension MacWindow {
             guard !restored else { return }
             surfaceTask?.cancel(); surfaceTask = nil
             cancelRevealRace()
-            cancelFades()
+            cancelStaging()
+            uiWindow?.layer.removeAnimation(forKey: "filmlab.opening.home.scale")
+            cancelBackdropFade()
             pendingReveal = nil
             leaveCompletion = nil
             removeActivationHandling()
             // Do this before anything can save a borderless full-screen frame, including termination.
             native.setValue(0.0, forKey: "alphaValue")
             normal = true
-            FilmLabOpening.shared.nativeRestored = true
+            FilmLabOpening.shared.normalSizePolicyAllowed = true
             restoreSizeRestrictions()
             MacWindow.applyMinimumSize()
             restoreValues(keepLevel: false, keepInvisible: true)
@@ -765,11 +900,23 @@ extension MacWindow {
         }
 
         private func restoreValues(keepLevel: Bool, keepInvisible: Bool) {
-            // style first, frame last: Catalyst may resize when its decoration is restored.
-            for (key, value) in values where !(keepLevel && key == "level") && !(keepInvisible && key == "alphaValue") {
-                native.setValue(value, forKey: key)
+            restoreStyleMask()
+            restoreAppearance(keepLevel: keepLevel, keepInvisible: keepInvisible)
+        }
+
+        private func restoreStyleMask() {
+            if let (_, mask) = values.first(where: { $0.0 == "styleMask" }),
+               (native.value(forKey: "styleMask") as? NSObject) != (mask as? NSObject) {
+                native.setValue(mask, forKey: "styleMask")
             }
-            restoreNormalFrame(reason: "restore")
+        }
+
+        private func restoreAppearance(keepLevel: Bool, keepInvisible: Bool) {
+            for (key, value) in values where key != "styleMask" && !(keepLevel && key == "level") && !(keepInvisible && key == "alphaValue") {
+                if (native.value(forKey: key) as? NSObject) != (value as? NSObject) {
+                    native.setValue(value, forKey: key)
+                }
+            }
             for (view, background, opaque, layerColour) in views {
                 view.backgroundColor = background; view.isOpaque = opaque; view.layer.backgroundColor = layerColour
             }
@@ -778,7 +925,6 @@ extension MacWindow {
         }
 
         private func restoredCoreMatches(keepLevel: Bool, checkFrame: Bool = true) -> Bool {
-            logNativeValues(step: "restored core", expected: "saved native values=\(values); expected frame=\(normalFrame), keepLevel=\(keepLevel), checkFrame=\(checkFrame)")
             var differences: [String] = []
             if checkFrame && !Self.framesAgree(rect(native), normalFrame) { differences.append("frame actual=\(String(describing: rect(native))) expected=\(normalFrame)") }
             for (key, saved) in values where ["styleMask", "level", "opaque"].contains(key) {
@@ -786,6 +932,9 @@ extension MacWindow {
                 let actual = native.value(forKey: key) as? NSObject
                 if let expected = expected as? NSObject, actual?.isEqual(expected) == true { continue }
                 differences.append("\(key) actual=\(String(describing: actual)) expected=\(expected)")
+            }
+            if !differences.isEmpty {
+                logNativeValues(step: "restored core", expected: differences.joined(separator: ", "))
             }
             log("restored core verification: differences=\(differences.isEmpty ? "none" : differences.joined(separator: "; "))")
             return differences.isEmpty
@@ -803,7 +952,6 @@ extension MacWindow {
         }
 
         private func verifySurface(frame: CGRect, alpha: Double? = nil, step: String) -> Bool {
-            logNativeValues(step: step, expected: "expected frame=\(frame), styleMask=0, level=\(surfaceLevel), opaque=0, alpha=\(String(describing: alpha))")
             var differences: [String] = []
             let actualFrame = rect(native)
             if !Self.framesAgree(actualFrame, frame) { differences.append("frame actual=\(String(describing: actualFrame)) expected=\(frame)") }
@@ -817,7 +965,7 @@ extension MacWindow {
             }
             let actualBackdrop = backdrop.flatMap { rect($0) }
             if !Self.framesAgree(actualBackdrop, frame) { differences.append("backdrop frame actual=\(String(describing: actualBackdrop)) expected=\(frame)") }
-            log("surface verification (\(step)): differences=\(differences.isEmpty ? "none" : differences.joined(separator: "; "))")
+            if !differences.isEmpty { logNativeValues(step: step, expected: differences.joined(separator: "; ")) }
             return differences.isEmpty
         }
 
@@ -850,36 +998,30 @@ extension MacWindow {
 
         private func fade(_ window: NSObject, to target: Double, duration: Double, easeOut: Bool,
                           completion: @escaping () -> Void = {}) {
-            let from = number(window, "alphaValue") ?? 0
-            let start = CACurrentMediaTime()
-            let id = UUID()
-            var loggedAlphaMismatch = false
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let window, !self.restored else { return }
-                    let t = min(1, (CACurrentMediaTime() - start) / max(duration, 0.001))
-                    let eased = easeOut ? 1 - pow(1 - t, 3) : t * t * (3 - 2 * t)
-                    let alpha = from + (target - from) * eased
-                    window.setValue(alpha, forKey: "alphaValue")
-                    if !loggedAlphaMismatch, abs((self.number(window, "alphaValue") ?? -1) - alpha) >= 0.002 {
-                        loggedAlphaMismatch = true
-                        self.checkAlpha(window, target: alpha, step: "fade; continuing to target")
-                    }
-                    if t >= 1 {
-                        self.timers.removeValue(forKey: id)?.invalidate()
-                        self.log("fade reached \(target) in \(CACurrentMediaTime() - start)s")
-                        completion()
-                    }
-                }
+            // NSWindow conforms to NSAnimatablePropertyContainer. The animator proxy owns the
+            // window-server fade; Catalyst need not set/read alpha on every main-run-loop tick.
+            let begin = NSSelectorFromString("beginGrouping"), end = NSSelectorFromString("endGrouping")
+            let animator = NSSelectorFromString("animator")
+            guard let cls = NSClassFromString("NSAnimationContext") as? NSObject.Type,
+                  cls.responds(to: begin), cls.responds(to: end), window.responds(to: animator) else {
+                window.setValue(target, forKey: "alphaValue"); completion(); return
             }
-            timers[id] = timer
-            RunLoop.main.add(timer, forMode: .common)
+            cls.perform(begin)
+            defer { cls.perform(end) }
+            guard let context = cls.value(forKey: "currentContext") as? NSObject,
+                  let proxy = window.perform(animator)?.takeUnretainedValue(),
+                  let setAlpha = proxy.setOpeningAlpha else {
+                window.setValue(target, forKey: "alphaValue"); completion(); return
+            }
+            context.setValue(duration, forKey: "duration")
+            context.setValue(CAMediaTimingFunction(name: easeOut ? .easeOut : .easeInEaseOut), forKey: "timingFunction")
+            let finished: @convention(block) () -> Void = { DispatchQueue.main.async { completion() } }
+            context.setValue(finished, forKey: "completionHandler")
+            // KVC on the proxy can route to the window's KVC implementation instead of animating.
+            // Send the typed setter so NSAnimator handles its normal Objective-C forwarding.
+            setAlpha(CGFloat(target))
         }
 
-        private func cancelFades() {
-            timers.values.forEach { $0.invalidate() }; timers.removeAll()
-            cancelBackdropFade()
-        }
         private func refused(_ reason: String) { restoreNow(reason: reason); failed?() }
         private func number(_ object: NSObject, _ key: String) -> Double? { (object.value(forKey: key) as? NSNumber)?.doubleValue }
         private func rect(_ object: NSObject) -> CGRect? { Self.nativeFrame(object) }
@@ -1061,6 +1203,12 @@ extension MacWindow {
             return false
         }
 
+        // Reference outline for a windowless check before a live probe has supplied its normal size.
+        static func snapshotReferenceSize(screen: CGSize) -> CGSize {
+            let frame = CGRect(origin: .zero, size: screen)
+            return saneFrame(window: nil, screens: Screens(mainFrame: frame, visibleFrame: frame, frames: [frame])).size
+        }
+
         private static func saneFrame(window: UIWindow?, screens: Screens) -> CGRect {
             // The untouched scaled-Catalyst launch measured by welcome6 is a 1376x998 scene,
             // about 1059x768 native points. Never infer this default from a possibly poisoned frame.
@@ -1150,7 +1298,7 @@ extension MacWindow {
                   let windowClass = NSClassFromString("NSWindow") else { return nil }
             // Unordered windows may be used ONLY for an alpha hold. Geometry capture/heal still
             // requires the ordered, sized native window and the probe's stability checks.
-            let panelClass = NSClassFromString("NSPanel")
+            let panelClass: AnyClass? = NSClassFromString("NSPanel")
             let visible = windows.filter { candidate in
                 if let panelClass, candidate.isKind(of: panelClass) { return false }
                 guard candidate.isKind(of: windowClass), candidate.value(forKey: "parentWindow") == nil,

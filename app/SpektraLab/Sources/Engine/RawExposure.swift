@@ -28,15 +28,91 @@ enum RawExposure {
     /// It also says whether the file's black is repaired (`LensResolution.rawBlack`, `RawBlack`): a found file's pedestal
     /// is added to Core Image's linear output, before anything reads the pixels.
     ///
-    /// Settings' RAW decoder (`RawDecoderChoice.current`, 2.4.2) chooses whose pixels: LibRaw's, in its helper
-    /// (`LibRawDecode`), where it is chosen and reads the file; Core Image's otherwise — every release's before 2.4.2.
+    /// Try the selected decoder first. A cancellation never starts the alternate decoder.
     static func prepare(_ url: URL, settings: DecodeSettings, longEdge: Int?, lens: LensResolution? = nil) -> Prepared? {
-        if RawDecoderChoice.current == .libraw,
-           let prepared = LibRawDecode.prepare(url, settings: settings, longEdge: longEdge, lens: lens) {
-            return prepared
+        let choice = RawDecoderChoice.current
+        guard !LibRawDecode.isCancelled else { return nil }
+        if choice == .libraw, let raw = LibRawDecode.prepare(url, settings: settings, longEdge: longEdge, lens: lens) {
+            // Learn the System route now, off the main thread (Core Image's frame is already cached by the decode), so a
+            // later switch to System stamps this file right without building a filter on the main thread.
+            if !Thread.isMainThread, let stamp = LibRawDecode.FileStamp(url),
+               routes.withLock({ $0.byPath[url.standardizedFileURL.path]?.stamp }) != stamp { learn(url) }
+            return raw
         }
-        // FilmLab: LibRaw's decode gave way to a cancel (`LibRawDecode.cancellable`): not Core Image's in its place.
-        if LibRawDecode.isCancelled { return nil }
+        guard !LibRawDecode.isCancelled else { return nil }
+        if let apple = apple(url, settings: settings, longEdge: longEdge, lens: lens) {
+            if choice == .system { record(url, apple: true) }
+            return apple
+        }
+        guard choice == .system, !LibRawDecode.isCancelled else { return nil }
+        let raw = LibRawDecode.prepare(url, settings: settings, longEdge: longEdge, lens: lens)
+        if raw != nil { record(url, apple: false) }
+        return raw
+    }
+
+    /// Whether Core Image can develop a file does not depend on its settings: one answer per file (path + stamp),
+    /// and the last answer per file name for a frame whose original is away (its stamp must not lose the word).
+    private struct Route {
+        var stamp: LibRawDecode.FileStamp
+        var apple: Bool
+    }
+    private static let routes = Locked<(byPath: [String: Route], byName: [String: Bool], learning: Set<String>)>(([:], [:], []))
+    /// LibRaw's version, once read off the main thread (`LibRawDecode.version` starts the helper).
+    private static let knownVersion = Locked<String?>(nil)
+
+    /// What a decode of `url` with the System decoder chosen found: Core Image's picture, or LibRaw's in its place.
+    static func record(_ url: URL, apple: Bool) {
+        guard let stamp = LibRawDecode.FileStamp(url) else { return }
+        if !apple, !Thread.isMainThread { knownVersion.withLock { $0 = LibRawDecode.version ?? "unknown" } }
+        let path = url.standardizedFileURL.path, name = url.lastPathComponent.lowercased()
+        routes.withLock {
+            $0.byPath[path] = Route(stamp: stamp, apple: apple)
+            $0.byName[name] = apple
+        }
+    }
+
+    /// Ask Core Image once whether it can open `url` (its frame and baseline, no pixels), off the main thread.
+    static func learn(_ url: URL) {
+        guard !Thread.isMainThread else {
+            let path = url.standardizedFileURL.path
+            guard routes.withLock({ $0.learning.insert(path).inserted }) else { return }
+            DispatchQueue.global(qos: .utility).async {
+                learn(url)
+                _ = routes.withLock { $0.learning.remove(path) }
+            }
+            return
+        }
+        let apple = LibRawDecode.appleFrame(url)?.baseline != nil
+        record(url, apple: apple)
+    }
+
+    /// The stamp's word for a RAW developed with the System decoder chosen: "" where Core Image develops it, the LibRaw
+    /// recipe where LibRaw stands in. Never builds a Core Image filter on the main thread: a file not yet known is
+    /// taken as Core Image's until it is learned off-main (`learn`) or its first decode records the route (`prepare`).
+    /// `fileName`: the frame's, for an original that is away (`url` nil, or no file there).
+    static func fallbackWord(_ url: URL?, fileName: String? = nil, settings: DecodeSettings) -> String {
+        guard RawDecoderChoice.current == .system, url != nil || fileName != nil else { return "" }
+        let name = (url?.lastPathComponent ?? fileName ?? "").lowercased()
+        var apple: Bool?
+        if let url, let stamp = LibRawDecode.FileStamp(url) {
+            let path = url.standardizedFileURL.path
+            if let cached = routes.withLock({ $0.byPath[path] }), cached.stamp == stamp { apple = cached.apple }
+            else if Thread.isMainThread { learn(url) }
+            else { learn(url); apple = routes.withLock { $0.byPath[path]?.apple } }
+        } else {
+            apple = routes.withLock { $0.byName[name] }
+        }
+        guard apple == false else { return "" }
+        let version: String
+        if let known = knownVersion.withLock({ $0 }) { version = known }
+        else if !Thread.isMainThread { version = LibRawDecode.version ?? "unknown"; knownVersion.withLock { $0 = version } }
+        else { return "" }
+        return "|system-fallback" + RawDecoderChoice.libraw.keyWord + "|libraw-version=" + version
+            + "|treatment=" + settings.rawExposureTreatment.rawValue
+    }
+
+    private static func apple(_ url: URL, settings: DecodeSettings, longEdge: Int?, lens: LensResolution?,
+                              checkingExtent: Bool = false) -> Prepared? {
         guard let filter = CIRAWFilter(imageURL: url) else { return nil }
         let asShot = (Double(filter.neutralTemperature), Double(filter.neutralTint))
         let baseline = filter.baselineExposure
@@ -54,17 +130,19 @@ enum RawExposure {
         // The frame's lens correction as resolved (`LensResolver`): Core Image's where it really corrects (the flag set as
         // it always was, so those frames' pixels do not move); the app's step of the file's own or a database profile.
         let resolution = lens ?? LensResolver.current(url, decode: settings)
-        LensCorrection.prepare(filter, url: url, decode: settings, coreImageAlways: true, resolution: resolution)
+        LensCorrection.prepare(filter, url: url, decode: settings, coreImageAlways: true, resolution: resolution,
+                               recordApplied: !checkingExtent)
         whiteBalance(filter, settings: settings)
         facts.appliedExposureEV = Double(filter.exposure)
         facts.appliedShadowBias = Double(filter.shadowBias)
         guard var image = filter.outputImage else { return nil }
         let whole = image.extent.integral
+        guard !whole.isInfinite, !whole.isEmpty, whole.width.isFinite, whole.height.isFinite else { return nil }
         // A file whose deep shadows Core Image leaves below zero (`RawBlack`): its pedestal, and its shadows' colour faded to
         // neutral where the clamp destroyed it, in linear light, before the scale and everything after it. Nothing is done
         // to any other file, whose decode is what it was bit for bit.
         var how = ""
-        if resolution.rawBlack {
+        if !checkingExtent, resolution.rawBlack {
             let pedestal = RawBlack.pedestal(url, settings: settings)
             if !pedestal.isZero {
                 image = RawBlack.repair(pedestal, to: image)

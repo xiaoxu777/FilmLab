@@ -6,22 +6,29 @@ import CoreText
 
 @MainActor
 enum FilmLabGreeting {
-    static var name: String? {
-        let raw = FilmLabCheckArgs.greetingName
+    static let name: String? = {
+        let raw = (FilmLabCheckCopy.isOne ? FilmLabCheckArgs.greetingName : nil)
             ?? FilmLabKeptGreeting.value("FilmLabGreetingName")
         let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name?.isEmpty == false ? name : nil
-    }
+    }()
 
-    static var style: String {
-        let raw = FilmLabCheckArgs.greetingStyle
+    static let style: String = {
+        let raw = (FilmLabCheckCopy.isOne ? FilmLabCheckArgs.greetingStyle : nil)
             ?? FilmLabKeptGreeting.value("FilmLabGreetingStyle")
         return raw == "B" ? "B" : "A"
-    }
+    }()
 
+    private static let fontOverride = FilmLabCheckCopy.isOne ? FilmLabCheckArgs.greetingFont : nil
     static var reachedWelcome = false
     // Also used by a reopened tour, when there is no first-launch run. Register once, shape on demand.
-    static let chineseFontName = prepareChineseFont()
+    private static var registeredFont: String?
+    static var chineseFontName: String {
+        if let registeredFont { return registeredFont }
+        let name = prepareChineseFont(override: fontOverride)
+        registeredFont = name
+        return name
+    }
 
     static func welcomeGlyphs(_ title: String) -> [FilmLabGreetingRun.Glyph] {
         typealias Glyph = FilmLabGreetingRun.Glyph
@@ -51,9 +58,8 @@ enum FilmLabGreeting {
             && (WelcomeCheck.page == nil || WelcomeCheck.page == 0)
     }
 
-    private static func prepareChineseFont() -> String {
+    nonisolated private static func prepareChineseFont(override: String?) -> String {
         let fallback = "STSongti-SC-Light"
-        let bundle = Bundle.main
         let file = FilmLabKeptGreeting.value("FilmLabGreetingFontFile")
         var bundledName: String?
         if let file {
@@ -70,7 +76,7 @@ enum FilmLabGreeting {
                 fontLog("missing bundled font \(file); using Songti SC Light unless overridden")
             }
         }
-        let requested = (FilmLabCheckArgs.greetingFont ?? bundledName)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = (override ?? bundledName)?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let requested, !requested.isEmpty else { return fallback }
         // Font.custom silently substitutes a system face. UIFont lets us verify the PostScript name
         // after registration (also when Core Text reports an already-registered font on the owner's Mac).
@@ -81,17 +87,26 @@ enum FilmLabGreeting {
         return requested
     }
 
-    private static func fontLog(_ message: String) {
+    nonisolated private static func fontLog(_ message: String) {
         FileHandle.standardError.write(Data("FilmLabGreeting: \(message)\n".utf8))
     }
 
-    // One run per process, shared by the root cover and the welcome's drawing gate. A nil name does
-    // not even consult the first-launch state, much less construct a window bridge or install a monitor.
-    static let run: FilmLabGreetingRun? = {
-        guard let name else { return nil }
-        guard FilmLabOpening.launchRequested, shouldShow else { return nil }
-        return FilmLabGreetingRun(name: name, style: style, chineseFontName: chineseFontName)
-    }()
+    static var run: FilmLabGreetingRun?
+
+    // Capture language and Catalyst units on their owner. Font registration, Core Text shaping
+    // and shadow masks can take hundreds of milliseconds on the first use of the gift font.
+    static func prepareRun(name: String) async -> FilmLabGreetingRun {
+        let override = fontOverride
+        let existing = registeredFont
+        let fontName = await Task.detached(priority: .userInitiated) {
+            existing ?? prepareChineseFont(override: override)
+        }.value
+        registeredFont = fontName
+        let hello = FilmLabGreetingRun.helloGlyphs(name: name, style: style)
+        let welcome = welcomeGlyphs(L("Welcome to FilmLab"))
+        await FilmLabGreetingPathCache.warm([hello, welcome], chineseFontName: fontName)
+        return FilmLabGreetingRun(name: name, style: style, chineseFontName: fontName)
+    }
 }
 
 @MainActor @Observable
@@ -101,6 +116,7 @@ final class FilmLabGreetingRun {
     let chineseFontName: String
     let hello: [Glyph]
     let welcome: [Glyph]
+    let helloTitle: String
     let helloLine: FilmLabGreetingLine
     let welcomeLine: FilmLabGreetingLine
     let helloWrite: FilmLabGreetingPenSchedule
@@ -116,7 +132,7 @@ final class FilmLabGreetingRun {
     let welcomeWriteEnd = 5.9
     let moveStart = 6.5
     static let end = 7.6
-    private(set) var elapsed = 0.0
+    @ObservationIgnored private(set) var elapsed = 0.0
     private(set) var startedAt: Date?
     private(set) var stopped = false
     var calm = false
@@ -133,16 +149,8 @@ final class FilmLabGreetingRun {
         self.name = name
         self.style = style
         self.chineseFontName = chineseFontName
-        // Look up the format, then split at its argument: the comma stays in the prefix, even if the
-        // name contains punctuation or happens to be a word in the translation. No new catalog keys.
-        let template = L("Hello, %@").replacingOccurrences(of: "%1$@", with: "%@")
-        let parts = template.components(separatedBy: "%@")
-        let prefix = parts.first ?? ""
-        let suffix = parts.dropFirst().joined(separator: "%@")
-        var lead = prefix.map { Glyph(text: String($0), face: .songti) }
-        if style == "B", !lead.isEmpty { lead[lead.count - 1].gap = 6 }
-        hello = lead + name.map { Glyph(text: String($0), face: FilmLabGreeting.isCJK($0) ? .songti : style == "B" ? .nameB : .nameA) }
-            + suffix.map { Glyph(text: String($0), face: .songti) }
+        hello = Self.helloGlyphs(name: name, style: style)
+        helloTitle = hello.map(\.text).joined()
         welcomeTitle = L("Welcome to FilmLab")
         welcome = FilmLabGreeting.welcomeGlyphs(welcomeTitle)
         helloLine = FilmLabGreetingPathCache.line(hello, chineseFontName: chineseFontName)
@@ -157,10 +165,25 @@ final class FilmLabGreetingRun {
                                                  duration: welcomeWriteEnd - arrivalEnd)
     }
 
-    var finished: Bool { elapsed >= Self.end }
+    static func helloGlyphs(name: String, style: String) -> [Glyph] {
+        // Look up the format, then split at its argument: the comma stays in the prefix, even if the
+        // name contains punctuation or happens to be a word in the translation. No new catalog keys.
+        let template = L("Hello, %@").replacingOccurrences(of: "%1$@", with: "%@")
+        let parts = template.components(separatedBy: "%@")
+        let prefix = parts.first ?? ""
+        let suffix = parts.dropFirst().joined(separator: "%@")
+        var lead = prefix.map { Glyph(text: String($0), face: .songti) }
+        if style == "B", !lead.isEmpty { lead[lead.count - 1].gap = 6 }
+        return lead + name.map { Glyph(text: String($0), face: FilmLabGreeting.isCJK($0) ? .songti : style == "B" ? .nameB : .nameA) }
+            + suffix.map { Glyph(text: String($0), face: .songti) }
+    }
+
+    private(set) var finished = false
+    private(set) var handingOff = false
+    private static let freeze = FilmLabCheckCopy.isOne ? FilmLabCheckArgs.greetingFreeze : nil
     var paused: Bool { startedAt == nil || stopped }
     var ground: Double { Self.ease((elapsed - arrivalStart) / (arrivalEnd - arrivalStart)) }
-    var moving: Double {
+    func moving(at elapsed: Double) -> Double {
         let t = min(max((elapsed - moveStart) / (Self.end - moveStart), 0), 1)
         // Damped step response with a 1.8% overshoot; a smooth endpoint correction makes both
         // position and velocity exactly settled at t=1. No wall-clock spring state to break stills.
@@ -170,7 +193,7 @@ final class FilmLabGreetingRun {
         return response + residual * Self.ease(t) - velocity * t * t * (t - 1)
     }
     // The title swaps only at the settled endpoint; Reduce Motion fades it in where it belongs.
-    var revealing: Double { Self.ease((elapsed - moveStart) / (Self.end - moveStart)) }
+    private(set) var revealing = 0.0
 
     func start() {
         guard startedAt == nil, !finished else { return }
@@ -181,12 +204,19 @@ final class FilmLabGreetingRun {
     func seconds(at date: Date) -> Double {
         if stopped { return elapsed }
         guard let startedAt else { return 0 }
-        return min(max(0, date.timeIntervalSince(startedAt)), FilmLabCheckArgs.greetingFreeze ?? Self.end, Self.end)
+        return min(max(0, date.timeIntervalSince(startedAt)), Self.freeze ?? Self.end, Self.end)
     }
 
     func advance(_ seconds: Double) {
+        FilmLabOpeningProbe.current?.pen(self, time: seconds)
         elapsed = seconds
-        if elapsed >= min(FilmLabCheckArgs.greetingFreeze ?? Self.end, Self.end) { stopped = true }
+        if !handingOff && seconds >= moveStart { handingOff = true }
+        if !finished && seconds >= Self.end { finished = true }
+        if handingOff {
+            let fade = Self.ease((seconds - moveStart) / (Self.end - moveStart))
+            if fade != revealing { revealing = fade }
+        }
+        if elapsed >= min(Self.freeze ?? Self.end, Self.end) { stopped = true }
         if finished { FilmLabGreeting.reachedWelcome = true }
     }
 
@@ -202,7 +232,7 @@ final class FilmLabGreetingRun {
     }
 }
 
-/// The only per-frame work is a clamped fraction. Shape construction and stagger normalization happen once.
+/// Shape construction and stagger normalization happen once. Each pen tick reads the cached spans.
 struct FilmLabGreetingPenSchedule {
     struct Span {
         let start: Double
@@ -232,12 +262,15 @@ struct FilmLabGreetingPenSchedule {
 struct FilmLabGreetingLine {
     struct Glyph {
         let outline: Path
+        let bounds: CGRect
         let sourceIndex: Int
         let penWeight: Double
     }
     let glyphs: [Glyph]
     let size: CGSize
     let baseline: CGFloat
+    let shadow: CGImage?
+    let shadowBounds: CGRect
 }
 
 @MainActor
@@ -252,15 +285,33 @@ private enum FilmLabGreetingPathCache {
     static func line(_ source: [FilmLabGreetingRun.Glyph], chineseFontName: String) -> FilmLabGreetingLine {
         let key = Key(source: source, chineseFontName: chineseFontName, scale: MacMetric.scale)
         if let line = lines[key] { return line }
+        let line = shape(source, chineseFontName: chineseFontName, scale: key.scale)
+        lines[key] = line
+        return line
+    }
+
+    static func warm(_ sources: [[FilmLabGreetingRun.Glyph]], chineseFontName: String) async {
+        let scale = MacMetric.scale
+        for source in sources {
+            let key = Key(source: source, chineseFontName: chineseFontName, scale: scale)
+            guard lines[key] == nil else { continue }
+            lines[key] = await Task.detached(priority: .userInitiated) {
+                shape(source, chineseFontName: chineseFontName, scale: scale)
+            }.value
+        }
+    }
+
+    nonisolated private static func shape(_ source: [FilmLabGreetingRun.Glyph], chineseFontName: String,
+                                          scale: CGFloat) -> FilmLabGreetingLine {
         let attributed = NSMutableAttributedString(string: "")
         var fonts: [FilmLabGreetingRun.Glyph.Face: CTFont] = [:]
         for item in source {
-            let ct = fonts[item.face] ?? (font(item.face, chineseFontName: chineseFontName) as CTFont)
+            let ct = fonts[item.face] ?? (font(item.face, chineseFontName: chineseFontName, scale: scale) as CTFont)
             fonts[item.face] = ct
             var attributes: [NSAttributedString.Key: Any] = [NSAttributedString.Key(kCTFontAttributeName as String): ct]
             let tracking = item.face == .brand ? -1.2 : item.face == .songti && chineseFontName == "STSongti-SC-Light" ? 2.0 : 0
             if tracking + item.gap != 0 {
-                attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = (tracking + item.gap) / MacMetric.scale
+                attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = (tracking + item.gap) / scale
             }
             // Identical adjacent attributes shape as a full run: New York's kerning/ligatures and
             // handwriting joins are retained. No hand-computed per-character positioning.
@@ -300,21 +351,40 @@ private enum FilmLabGreetingPathCache {
         var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
         let advance = CGFloat(CTLineGetTypographicBounds(shaped, &ascent, &descent, &leading))
         if ink.isNull { ink = .zero }
-        let pad = 0.6 / MacMetric.scale
+        let pad = 0.6 / scale
         let left = min(0, ink.minX) - pad
         let top = max(ascent, ink.maxY) + pad
         let bottom = min(-descent - leading, ink.minY) - pad
         // One baseline for the entire attributed line; y-up font outlines become y-down SwiftUI paths.
         // Ink overhangs (italic swashes and descenders) remain inside the cached line's bounds.
         var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -left, ty: top)
-        let line = FilmLabGreetingLine(glyphs: raw.map {
-            FilmLabGreetingLine.Glyph(outline: Path($0.path.copy(using: &flip)!), sourceIndex: $0.index, penWeight: $0.weight)
-        }, size: CGSize(width: max(1, max(advance, ink.maxX) + pad - left), height: max(1, top - bottom)), baseline: top)
-        lines[key] = line
-        return line
+        let glyphs = raw.map {
+            let path = Path($0.path.copy(using: &flip)!)
+            return FilmLabGreetingLine.Glyph(outline: path, bounds: path.boundingRect, sourceIndex: $0.index, penWeight: $0.weight)
+        }
+        let size = CGSize(width: max(1, max(advance, ink.maxX) + pad - left), height: max(1, top - bottom))
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: -18 / scale, dy: -18 / scale)
+        // Only the pen varies. Bake the soft shadow once, at bounded resolution even for long names.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = min(2, 2048 / bounds.width, 512 / bounds.height)
+        let silhouette = CGMutablePath()
+        for glyph in glyphs { silhouette.addPath(glyph.outline.cgPath) }
+        let shadow = UIGraphicsImageRenderer(size: bounds.size, format: format).image { image in
+            let context = image.cgContext
+            context.translateBy(x: -bounds.minX, y: -bounds.minY)
+            context.setShadow(offset: CGSize(width: 0, height: 2 / scale), blur: 8 / scale,
+                              color: UIColor.black.withAlphaComponent(0.45).cgColor)
+            context.addPath(silhouette)
+            context.fillPath()
+            context.setShadow(offset: .zero, blur: 0, color: nil)
+            context.setBlendMode(.clear)
+            context.addPath(silhouette)
+            context.fillPath()
+        }
+        return FilmLabGreetingLine(glyphs: glyphs, size: size, baseline: top, shadow: shadow.cgImage, shadowBounds: bounds)
     }
 
-    private static func penWeight(_ character: String) -> Double {
+    nonisolated private static func penWeight(_ character: String) -> Double {
         if character.unicodeScalars.contains(where: { CharacterSet.punctuationCharacters.contains($0) }) { return 0.15 }
         let cjk = character.unicodeScalars.contains {
             (0x3040...0x30FF).contains($0.value) || (0x3400...0x9FFF).contains($0.value)
@@ -324,26 +394,26 @@ private enum FilmLabGreetingPathCache {
         return cjk ? 0.38 : 0.16
     }
 
-    private static func font(_ face: FilmLabGreetingRun.Glyph.Face, chineseFontName: String) -> UIFont {
+    nonisolated private static func font(_ face: FilmLabGreetingRun.Glyph.Face, chineseFontName: String, scale: CGFloat) -> UIFont {
         switch face {
         case .songti:
             // Preserve the owner's adjustment: handwriting 52 pt; Songti 44 pt.
             let points: CGFloat = chineseFontName == "STSongti-SC-Light" ? 44 : 52
-            return UIFont(name: chineseFontName, size: points / MacMetric.scale)
-                ?? UIFont(name: "STSongti-SC-Light", size: 44 / MacMetric.scale)
-                ?? .systemFont(ofSize: 44 / MacMetric.scale, weight: .light)
+            return UIFont(name: chineseFontName, size: points / scale)
+                ?? UIFont(name: "STSongti-SC-Light", size: 44 / scale)
+                ?? .systemFont(ofSize: 44 / scale, weight: .light)
         case .nameA:
-            let base = UIFont.systemFont(ofSize: 60 / MacMetric.scale, weight: .regular)
+            let base = UIFont.systemFont(ofSize: 60 / scale, weight: .regular)
             let serif = base.fontDescriptor.withDesign(.serif) ?? base.fontDescriptor
             let italic = serif.withSymbolicTraits(serif.symbolicTraits.union(.traitItalic)) ?? serif
-            return UIFont(descriptor: italic, size: 60 / MacMetric.scale)
+            return UIFont(descriptor: italic, size: 60 / scale)
         case .nameB:
-            return UIFont(name: "SnellRoundhand", size: 68 / MacMetric.scale)
-                ?? .systemFont(ofSize: 68 / MacMetric.scale)
+            return UIFont(name: "SnellRoundhand", size: 68 / scale)
+                ?? .systemFont(ofSize: 68 / scale)
         case .brand:
-            let base = UIFont.systemFont(ofSize: 46 / MacMetric.scale, weight: .semibold)
+            let base = UIFont.systemFont(ofSize: 46 / scale, weight: .semibold)
             return UIFont(descriptor: base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor,
-                          size: 46 / MacMetric.scale)
+                          size: 46 / scale)
         }
     }
 }
@@ -371,34 +441,48 @@ struct FilmLabGreetingWelcome: View {
     let titleFrame: CGRect?
     @Environment(\.interfaceFactor) private var factor
 
+    static func fit(_ line: FilmLabGreetingLine, real: CGSize, normal: CGSize?, ceiling: CGFloat = 1, snapshot: Bool = false) -> CGFloat {
+        let natural = CGSize(width: line.size.width * MacMetric.scale, height: line.size.height * MacMetric.scale)
+        return min(ceiling, FilmLabOpeningLayout.metrics(real: real, natural: natural, normal: normal,
+                                                   screenOverride: snapshot ? real : nil, report: snapshot).scale)
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: run.paused)) { clock in
-            GeometryReader { geometry in
-                let centre = CGPoint(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                let sourceScale = min(1, max(1, geometry.size.width - MacMetric.pt(48)) / run.welcomeLine.size.width)
-                let source = CGRect(origin: CGPoint(x: centre.x - run.welcomeLine.size.width * sourceScale / 2,
-                                                   y: centre.y - run.welcomeLine.size.height * sourceScale / 2),
-                                    size: CGSize(width: run.welcomeLine.size.width * sourceScale,
-                                                 height: run.welcomeLine.size.height * sourceScale))
-                let target = titleFrame.map {
-                    CGRect(x: $0.minX / factor, y: $0.minY / factor, width: $0.width / factor, height: $0.height / factor)
-                } ?? source
-                // The anchor is the drawing's fitted bounds, not the page's full-width title slot.
-                // Both trees have the same interfaceScaled factor; divide only the measured window
-                // coordinates. No rounding or independent height fit can shift the endpoint's ink.
-                let move = run.calm || titleFrame == nil ? 0 : run.moving
-                let targetScale = target.width / run.welcomeLine.size.width
-                let movingScale = sourceScale + (targetScale - sourceScale) * move
+        GeometryReader { geometry in
+            let centre = CGPoint(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            let real = CGSize(width: geometry.size.width * MacMetric.scale, height: geometry.size.height * MacMetric.scale)
+            let normal = FilmLabOpening.shared.normalSize
+            let ceiling = FilmLabOpeningLayout.scaleCeiling(screenWidth: FilmLabOpeningLayout.fakeScreen?.width ?? real.width)
+            let lift = ceiling / 1.15      // 1 on laptops; the owner's larger size on a big screen
+            let helloScale = Self.fit(run.helloLine, real: real, normal: normal, ceiling: lift)
+            let maximum = Self.fit(run.welcomeLine, real: real, normal: normal, ceiling: ceiling)
+            let sourceScale = min(lift, maximum)
+            let source = CGRect(origin: CGPoint(x: centre.x - run.welcomeLine.size.width * sourceScale / 2,
+                                               y: centre.y - run.welcomeLine.size.height * sourceScale / 2),
+                                size: CGSize(width: run.welcomeLine.size.width * sourceScale,
+                                             height: run.welcomeLine.size.height * sourceScale))
+            let target = titleFrame.map {
+                CGRect(x: $0.minX / factor, y: $0.minY / factor, width: $0.width / factor, height: $0.height / factor)
+            } ?? source
+            // The anchor is the drawing's fitted bounds, not the page's full-width title slot.
+            // Both trees have the same interfaceScaled factor; divide only the measured window
+            // coordinates. No rounding or independent height fit can shift the endpoint's ink.
+            let targetScale = min(maximum, target.width / run.welcomeLine.size.width)
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: run.paused)) { clock in
+                let elapsed = run.seconds(at: clock.date)
+                let move = run.calm || titleFrame == nil ? 0 : run.moving(at: elapsed)
+                let movingScale = sourceScale + (targetScale - sourceScale) * min(1, max(0, move))
                 let position = CGPoint(x: source.midX + (target.midX - source.midX) * move,
                                        y: source.midY + (target.midY - source.midY) * move)
                 ZStack {
-                    if run.elapsed < FilmLabGreetingRun.eraseEnd {
-                        writtenLine(run.helloLine, writing: run.helloWrite, since: 0,
-                                    erasing: run.helloErase, eraseSince: FilmLabGreetingRun.eraseStart)
+                    if elapsed < FilmLabGreetingRun.eraseEnd {
+                        writtenLine(run.helloLine, elapsed: elapsed, writing: run.helloWrite, since: 0,
+                                    erasing: run.helloErase, eraseSince: FilmLabGreetingRun.eraseStart,
+                                    scale: helloScale)
                             .position(centre)
                     }
-                    if run.elapsed >= run.arrivalEnd {
-                        writtenLine(run.welcomeLine, writing: run.welcomeWrite, since: run.arrivalEnd, scale: movingScale)
+                    if elapsed >= run.arrivalEnd {
+                        writtenLine(run.welcomeLine, elapsed: elapsed, writing: run.welcomeWrite, since: run.arrivalEnd, scale: movingScale)
                             .opacity(run.calm || titleFrame == nil ? 1 - run.revealing : 1)
                             .position(position)
                     }
@@ -407,21 +491,29 @@ struct FilmLabGreetingWelcome: View {
                 .contentShape(Rectangle())
                 .onTapGesture { run.skip() }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(run.elapsed < run.arrivalEnd ? L("Hello, \(run.name)") : run.welcomeTitle)
+                .accessibilityLabel(elapsed < run.arrivalEnd ? run.helloTitle : run.welcomeTitle)
+                .onChange(of: clock.date, initial: true) { _, date in run.advance(run.seconds(at: date)) }
             }
-            .onChange(of: clock.date, initial: true) { _, date in run.advance(run.seconds(at: date)) }
+            .onChange(of: real, initial: true) { _, _ in
+                guard FilmLabOpeningLayout.reportRequested else { return }
+                for (name, line, scale) in [("hello", run.helloLine, helloScale), ("welcome", run.welcomeLine, sourceScale)] {
+                    let size = CGSize(width: line.size.width * MacMetric.scale * scale,
+                                      height: line.size.height * MacMetric.scale * scale)
+                    FilmLabOpening.shared.log("layout-report greeting=\(name) surface=\(real) screen=\(FilmLabOpeningLayout.fakeScreen ?? real) normal=\(String(describing: normal)) ink=\(size) AppKit pt; scale=\(scale)")
+                }
+            }
         }
         .accessibilityIdentifier("filmlab.greeting")
     }
 
-    private func writtenLine(_ line: FilmLabGreetingLine, writing: FilmLabGreetingPenSchedule, since start: Double,
+    private func writtenLine(_ line: FilmLabGreetingLine, elapsed: Double, writing: FilmLabGreetingPenSchedule, since start: Double,
                              erasing: FilmLabGreetingPenSchedule? = nil, eraseSince: Double = .infinity,
                              scale: CGFloat = 1) -> some View {
-        let erasingNow = run.elapsed >= eraseSince
-        let erased = FilmLabGreetingRun.ease((run.elapsed - eraseSince) / (FilmLabGreetingRun.eraseEnd - FilmLabGreetingRun.eraseStart))
-        let appeared = FilmLabGreetingRun.ease((run.elapsed - start) / 0.3)
-        return FilmLabGreetingDrawing(line: line, scale: scale, writing: writing, writingTime: run.elapsed - start,
-                                      erasing: erasingNow ? erasing : nil, erasingTime: run.elapsed - eraseSince,
+        let erasingNow = elapsed >= eraseSince
+        let erased = FilmLabGreetingRun.ease((elapsed - eraseSince) / (FilmLabGreetingRun.eraseEnd - FilmLabGreetingRun.eraseStart))
+        let appeared = FilmLabGreetingRun.ease((elapsed - start) / 0.3)
+        return FilmLabGreetingDrawing(line: line, scale: scale, writing: writing, writingTime: elapsed - start,
+                                      erasing: erasingNow ? erasing : nil, erasingTime: elapsed - eraseSince,
                                       calm: run.calm,
                                       halo: (run.calm ? 1 : appeared * (1 - erased)) * (1 - run.revealing))
             .opacity(run.calm ? appeared * (1 - erased) : 1)
@@ -440,31 +532,46 @@ struct FilmLabGreetingDrawing: View {
     var halo = 0.0
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(line.glyphs.indices, id: \.self) { index in
-                let write = calm ? 1 : writing?.progress(index, at: writingTime) ?? 1
-                let erase = calm ? 0 : erasing?.progress(index, at: erasingTime) ?? 0
-                if write > 0 && erase < 1 {
-                    let glyph = GreetingGlyphOutline(outline: line.glyphs[index].outline)
-                    let fill = calm ? 1 : FilmLabGreetingRun.ease(Double((write - 0.6) / 0.4))
-                    glyph.fill(Color(hex: 0xECEAE4))
-                        .opacity(fill * (1 - FilmLabGreetingRun.ease(Double(erase))))
-                    if erasing != nil {
-                        glyph.trim(from: erase, to: 1)
-                            .stroke(Color(hex: 0xECEAE4), style: Self.pen)
-                    } else {
-                        glyph.trim(from: 0, to: write)
-                            .stroke(Color(hex: 0xECEAE4), style: Self.pen)
+        Canvas { context, _ in
+            let bounds = line.shadowBounds
+            context.translateBy(x: -bounds.minX, y: -bounds.minY)
+            let ink = GraphicsContext.Shading.color(Color(hex: 0xECEAE4))
+            if let shadow = line.shadow {
+                var shadowContext = context
+                if !calm && (writing != nil || erasing != nil) {
+                    // Reveal only the part reached by the pen. All glyphs share one cached blur.
+                    var mask = Path()
+                    for (i, glyph) in line.glyphs.enumerated() {
+                        let write = writing?.progress(i, at: writingTime) ?? 1
+                        let erase = erasing?.progress(i, at: erasingTime) ?? 0
+                        guard write > erase else { continue }
+                        var band = glyph.bounds.insetBy(dx: bounds.minX, dy: bounds.minY)
+                        let width = band.width
+                        band.origin.x += width * erase
+                        band.size.width = width * (write - erase)
+                        mask.addRect(band)
                     }
+                    shadowContext.clip(to: mask)
                 }
+                shadowContext.draw(Image(decorative: shadow, scale: 1), in: bounds)
+            }
+            for (i, glyph) in line.glyphs.enumerated() {
+                let write = calm ? 1 : writing?.progress(i, at: writingTime) ?? 1
+                let erase = calm ? 0 : erasing?.progress(i, at: erasingTime) ?? 0
+                guard write > 0, erase < 1 else { continue }
+                var fill = context
+                fill.opacity = FilmLabGreetingRun.ease(Double((write - 0.6) / 0.4)) * (1 - FilmLabGreetingRun.ease(Double(erase)))
+                fill.fill(glyph.outline, with: ink)
+                let stroke = write == 1 && erase == 0 ? glyph.outline : glyph.outline.trimmedPath(from: erase, to: write)
+                context.stroke(stroke, with: ink, style: Self.pen)
             }
         }
+        .frame(width: line.shadowBounds.width, height: line.shadowBounds.height)
         .frame(width: line.size.width, height: line.size.height)
-        .shadow(color: .black.opacity(0.45), radius: MacMetric.pt(8), y: MacMetric.pt(2))
         .background {
-            EllipticalGradient(colors: [.black.opacity(0.4), .clear])
+            // A fixed soft mask can stretch with any line. Only its opacity is animated.
+            Image(decorative: Self.haloMask, scale: 1).resizable()
                 .frame(width: line.size.width * 2, height: line.size.height * 3)
-                .blur(radius: MacMetric.pt(12))
                 .opacity(halo)
         }
         .scaleEffect(scale, anchor: .topLeading)
@@ -472,6 +579,19 @@ struct FilmLabGreetingDrawing: View {
         // A whole-line fade (Reduce Motion) must not show the pen stroke through the fill.
         .compositingGroup()
     }
+
+    private static let haloMask: CGImage = {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 192, height: 192), format: format).image { image in
+            let colors = [UIColor.black.withAlphaComponent(0.4).cgColor, UIColor.clear.cgColor] as CFArray
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors,
+                                            locations: [0, 1]) else { return }
+            let center = CGPoint(x: 96, y: 96)
+            image.cgContext.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
+                                               endCenter: center, endRadius: 96, options: [])
+        }.cgImage!
+    }()
 
     private static var pen: StrokeStyle {
         StrokeStyle(lineWidth: 1.2 / MacMetric.scale, lineCap: .round, lineJoin: .round)
@@ -494,9 +614,4 @@ struct FilmLabGreetingTitle: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
     }
-}
-
-private struct GreetingGlyphOutline: Shape {
-    let outline: Path
-    func path(in rect: CGRect) -> Path { outline }
 }

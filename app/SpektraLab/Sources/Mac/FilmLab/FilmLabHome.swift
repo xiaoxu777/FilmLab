@@ -494,7 +494,7 @@ struct FilmLabHomeView: View {
             VStack(alignment: .leading, spacing: MacMetric.pt(1)) {
                 Text(Brand.name).font(MacMetric.font(19, .bold)).foregroundStyle(Theme.text)
                 Text(FilmLabGreeting.name.map { L("Hello, \($0).") }
-                     ?? (hasProjects ? L("Welcome back.") : L("Hasselblad files in, film out.")))
+                     ?? (hasProjects ? L("Welcome back.") : L("Raw files in, film out.")))
                     .font(MacMetric.font(12)).foregroundStyle(Theme.dim).lineLimit(1)
             }
             Spacer(minLength: MacMetric.pt(16))
@@ -518,7 +518,7 @@ struct FilmLabHomeView: View {
             Image(systemName: "sdcard").font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.accent)
             Text(L("Start a new roll")).font(MacMetric.font(16, .semibold)).foregroundStyle(Theme.text)
             Text(L("Drop a card or folder")).font(MacMetric.font(13)).foregroundStyle(Theme.secondaryText)
-            Text(verbatim: "3FR · DNG · JPEG").font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
+            Text(verbatim: "RAW · DNG · JPEG").font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
             rollActions(store)
         }
         .multilineTextAlignment(.center)

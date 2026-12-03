@@ -2116,9 +2116,13 @@ enum MacHeaders {
     nonisolated static func readIfReadable(_ url: URL) -> LibraryDescription? {
         var d = LibraryDescription(image: "")
         var readable = false
+        var needsRawSize = false
+        var imageType: String?
         autoreleasepool {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  CGImageSourceGetType(source) != nil, CGImageSourceGetCount(source) > 0,
+                  let identifier = CGImageSourceGetType(source) as String? else { return }
+            imageType = identifier
+            guard CGImageSourceGetCount(source) > 0,
                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return }
             readable = true
             let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
@@ -2141,14 +2145,31 @@ enum MacHeaders {
             d.aperture = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
             d.shutter = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
             d.focalLength = (exif[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
-            let type = (CGImageSourceGetType(source) as String?).flatMap { UTType($0) } ?? UTType(filenameExtension: url.pathExtension)
-            if type?.conforms(to: .rawImage) != true,
-               var w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+            if RawFormats.recognizes(url, imageType: identifier) {
+                needsRawSize = UTType(identifier)?.conforms(to: .rawImage) != true
+                    || (props[kCGImagePropertyPixelWidth] as? Int ?? 0) < 1
+                    || (props[kCGImagePropertyPixelHeight] as? Int ?? 0) < 1
+            } else if var w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
                var h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
                 if let o = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue, (5...8).contains(o) { swap(&w, &h) }
                 d.width = w
                 d.height = h
             }
+        }
+        if needsRawSize || (!readable && RawFormats.recognizes(url, imageType: imageType)) {
+            guard let p = ImportService.probe(url), p.isRAW else { return nil }
+            d.width = p.size.width
+            d.height = p.size.height
+            if let header = p.fallbackHeader {
+                d.cameraMake = d.cameraMake ?? header.make
+                d.cameraModel = d.cameraModel ?? header.model
+                d.lens = d.lens ?? header.lens
+                d.iso = d.iso ?? header.iso
+                d.shutter = d.shutter ?? header.shutter
+                d.aperture = d.aperture ?? header.aperture
+                d.focalLength = d.focalLength ?? header.focalLength
+            }
+            return d
         }
         return readable ? d : nil
     }

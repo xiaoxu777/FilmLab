@@ -10,7 +10,14 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var router = model.router
-        stack(router)
+        // Mount the normal scene in its initial transaction, before the native window orders.
+        let opening = FilmLabOpening.shared
+        let held = opening.active ? opening.heldShellSize : nil
+        Color.clear.overlay {
+            stack(router)
+                .followsWindow(model.window)
+                .frame(width: held?.width, height: held?.height)
+        }
         #if DEBUG
         // The window's windows (2026-10-20): every push and pop, for `log show … "[navtrace]"`.
         .onChange(of: router.path) { old, new in NSLog("[navtrace] path %@ -> %@", String(describing: old), String(describing: new)) }
@@ -31,10 +38,10 @@ struct RootView: View {
         // or Light, where every page, cover and sheet asked for dark (an reference device's is always dark).
         .appColorScheme()
         .tint(Theme.accent)
-        .followsWindow(model.window)                                      // window: the window's shape picks the layout (WindowLayout.swift)
         // `--tour <dir>`: walk every presentation in this real window (Tour.swift).
         .onAppear { Tour.startIfAsked(model: model) }
         .onAppear { MacPerfProbe.startIfAsked(model: model) }
+        .onAppear { FilmLabOpeningProbe.current?.model = model }
         .onAppear { MacWindow.applyMinimumSize() }                       // the Mac: no narrow window (Sources/Mac/MacWindow.swift)
         .onAppear { MacWindow.hideTitle() }                              // …and no "SpektraLab" over it
         .onChange(of: interfaceScale) { _, _ in MacWindow.applyMinimumSize() }   // …for the page's scale (InterfaceScale.swift)
@@ -87,7 +94,13 @@ extension RootView {
     /// the reference device push every page, as they did.
     @ViewBuilder func stack(_ router: AppRouter) -> some View {
         NavigationStack(path: MacShellPath.binding(router)) {
+            // NavigationStack hosts its content in UIKit. Pin the actual content proposal
+            // inside it so changing the native titlebar cannot resize the covered Library.
+            let opening = FilmLabOpening.shared
+            let held = opening.active ? opening.heldShellSize : nil
             MainWindowLayout()
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { opening.noteShellSize($0) }
+                .frame(width: held?.width, height: held?.height)
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: Route.self) { route in
                     RouteContent(route: route).toolbar(.hidden, for: .navigationBar)
