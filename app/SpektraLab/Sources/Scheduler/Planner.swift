@@ -51,6 +51,19 @@ enum Planner {
         return modes
     }
 
+    /// May this job run while the app is not in front? On a phone no GPU work runs in the background (RFC-036 §6.7).
+    /// A Mac's window is "background" whenever it is minimised or fully covered by other windows, and its GPU works
+    /// there as well as in front: an export, a develop or a thumbnail goes on (2026-12-09, speed10: a batch of 20 waited
+    /// 137 s with the engine idle while the check window was covered). Only the stock cards, which nobody can see
+    /// then, wait for the window to come back.
+    static func runsBehindOtherWindows(_ job: RenderJob) -> Bool {
+        #if targetEnvironment(macCatalyst)
+        return job.kind != .stockPreview
+        #else
+        return false
+        #endif
+    }
+
     /// The policy table's verdict, before memory is even asked about: may this
     /// job start now? `captures` is what a photo in flight does to a develop
     /// below the full tier (`CaptureRule`); a full-size job holds for a photo
@@ -61,7 +74,7 @@ enum Planner {
     /// session to stop, whatever its size and whatever the capture rule.
     static func gate(_ job: RenderJob, frontend: FrontendState, policy: DevicePolicy,
                      captures: CaptureRule = .holds, besideCamera: Bool = true) -> WaitReason? {
-        if frontend.scene != .active { return .background }
+        if frontend.scene != .active, !runsBehindOtherWindows(job) { return .background }
         guard frontend.cameraLive else { return nil }
         if !besideCamera, job.kind != .thumbnail { return .camera }
         if frontend.capturesInFlight > 0, job.kind != .thumbnail, job.tier == .full || captures != .shares {

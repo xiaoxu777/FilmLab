@@ -96,6 +96,115 @@ enum FilmLabExportRecipe {
     }
 }
 
+/// One choice for all export purposes and presets. A check override lives only in this process.
+@MainActor
+@Observable
+final class FilmLabFrameBorderSettings {
+    typealias Border = ExportRecipe.FrameBorder
+    static let shared = FilmLabFrameBorderSettings()
+    static let offersBlack = true
+    private static let key = "filmlab.export.frameBorder"
+    private let checking: Bool
+    var choice: Border {
+        didSet {
+            if !checking, let data = try? JSONEncoder().encode(choice) {
+                UserDefaults.standard.set(data, forKey: Self.key)
+            }
+        }
+    }
+
+    private init() {
+        if FilmLabCheckCopy.isOne, let percent = FilmLabCheckArgs.value("--filmlab-export-frame").flatMap(Int.init),
+           (1...25).contains(percent) {
+            checking = true
+            choice = Border(percent: percent, colour: FilmLabCheckArgs.value("--filmlab-export-frame-colour") == "black" ? .black : .white)
+        } else {
+            checking = false
+            choice = UserDefaults.standard.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(Border.self, from: $0) }
+                ?? Border(enabled: false)
+        }
+    }
+
+    var current: Border {
+        var result = choice
+        result.percent = result.percent.clamped(to: 1...25)
+        if !Self.offersBlack { result.colour = .white }
+        return result
+    }
+
+    func capture(_ recipe: ExportRecipe) -> ExportRecipe {
+        var result = recipe
+        result.frame = recipe.frame ?? current
+        return result
+    }
+}
+
+struct FilmLabFrameBorderSection: View {
+    private enum Width: Int, CaseIterable {
+        case thin = 3, medium = 6, wide = 10, custom = 0
+        var title: String {
+            switch self {
+            case .thin: L("Thin")
+            case .medium: L("Medium")
+            case .wide: L("Wide")
+            case .custom: L("Custom")
+            }
+        }
+    }
+    @AppStorage("filmlab.export.fold.frame") private var folded = true
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var custom = false
+    private var settings: FilmLabFrameBorderSettings { .shared }
+
+    var body: some View {
+        @Bindable var settings = settings
+        let frame = settings.current
+        let pro = !FeatureFlags.simpleWindow
+        let width = pro && custom ? Width.custom : (Width(rawValue: frame.percent) ?? .custom)
+        let colour = frame.colour == .black ? L("Black") : L("White")
+        let summary = frame.enabled ? "\(frame.percent)%" + Fmt.dot + colour : L("Off")
+        VStack(alignment: .leading, spacing: 0) {
+            FilmLabSectionHeader(title: L("Border All Around"), folded: folded, id: "export.frame",
+                                 value: folded ? summary : (frame.enabled ? "\(frame.percent)%" : nil),
+                                 toggleFold: { folded.toggle() }) {
+                Toggle(L("Border All Around"), isOn: Binding(get: { frame.enabled }, set: { on in
+                    settings.choice.enabled = on
+                    if on { folded = false }
+                }))
+                    .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    .accessibilityIdentifier("filmlab.export.frame")
+            }
+            FilmLabFold(open: !folded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("Same width on all four sides. Nothing is cropped."))
+                        .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                    if frame.enabled {
+                        SegmentedSwitch(options: pro ? Width.allCases : [.thin, .medium, .wide],
+                                        selection: Binding(get: { width }, set: { picked in
+                                            custom = picked == .custom
+                                            if !custom { settings.choice.percent = picked.rawValue }
+                                        }), title: \.title, height: 36, track: Theme.card)
+                        if pro, width == .custom {
+                            Stepper(value: Binding(get: { frame.percent }, set: { custom = true; settings.choice.percent = $0 }),
+                                    in: 1...25) { Text("\(frame.percent)%").monospacedDigit() }
+                        }
+                        // The owner, 2026-12-09: "两种模式都能选黑白". As large as the widths.
+                        if FilmLabFrameBorderSettings.offersBlack {
+                            SegmentedSwitch(options: ExportRecipe.FrameBorder.Colour.allCases, selection: $settings.choice.colour,
+                                            title: { $0 == .black ? L("Black") : L("White") }, height: 36, track: Theme.card)
+                        }
+                    }
+                }
+                .font(Theme.Font.ui(13, .medium))
+                .padding(.horizontal, 16).padding(.bottom, 16)
+            }
+        }
+        .filmLabFoldAnimation(value: folded)
+        .animation(reduce || FilmLabExportPreviewMotion.calmCheck ? FilmLabExportPreviewMotion.crossfade : FilmLabExportPreviewMotion.near,
+                   value: frame.enabled)
+    }
+}
+
 /// Read source profiles off the UI thread, only for plans that can paste the original at Full.
 private struct WithExportProfile<Content: View>: View {
     let recipe: ExportRecipe
@@ -267,6 +376,7 @@ struct ExportModeSection: View {
                 }
                 FilmLabExportCreditSection()
             }
+            FilmLabFrameBorderSection()
             FilmLabSectionHeader(title: L("Save to"), folded: saveFolded, id: "export.save",
                                  value: r.destination == .files ? ui.folder.map { MacExportFolder.place($0) } : r.destination.shownTitle) {
                 saveFolded.toggle()
@@ -382,16 +492,16 @@ struct FilmLabExportFooter: View {
                                   : FilmLabExportRecipe.binding(settings, recipes).wrappedValue
     }
 
-    /// 普通版: the purpose whose place would crop a picture of this export, where either border was chosen for it.
-    private var bordered: FilmLabExportPurpose? {
-        guard FeatureFlags.simpleWindow, FilmLabExportPurposeUI.shared.border != .none else { return nil }
-        let p = FilmLabExportPurposeUI.shared.purpose
-        return FilmLabExportPurposeUI.cropped(frameIDs, by: p, model: model) != nil ? p : nil
-    }
-
     /// The summary's first line: "TIFF 16-bit · ProPhoto · Full", or in 普通版 "JPEG · 约 2.4 MB".
     private func headline(_ r: ExportRecipe, colour: String) -> String {
-        guard FeatureFlags.simpleWindow else { return FilmLabExportRecipe.specs(r, colour: colour) }
+        guard FeatureFlags.simpleWindow else {
+            let recipe = FilmLabFrameBorderSettings.shared.capture(r)
+            if recipe.frame?.enabled == true {
+                let size = FilmLabExportSizeEstimate.summary(recipe, frameIDs: frameIDs, model: model)
+                return [size, colour, FilmLabExportRecipe.sizeTitle(r.size)].filter { !$0.isEmpty }.joined(separator: Fmt.dot)
+            }
+            return FilmLabExportRecipe.specs(r, colour: colour)
+        }
         let specs = FilmLabExportPurposeUI.shared.purpose.specs(frameIDs: frameIDs, model: model)
         return colour.isEmpty ? specs : specs + Fmt.dot + colour
     }
@@ -458,14 +568,11 @@ struct FilmLabExportFooter: View {
         // A check's export leaves the kept recipe as it is (it is the same one unless the check chose another); so does
         // 普通版's, whose recipe is its purpose's and not the kept one.
         if FilmLabCheckArgs.value("--filmlab-export-folder") == nil, !FeatureFlags.simpleWindow { settings.recipe = recipe }
-        let border = bordered
+        let purposeUI = FilmLabExportPurposeUI.shared
+        let platformPad = FeatureFlags.simpleWindow ? purposeUI.purpose.platformPad(purposeUI.border) : nil
         FilmLabExportShow.shared.reset()
-        if !run.start(frameIDs, offline: sourcePlan.offlineCount, recipe: recipe, folder: folder, exporter: exporter) {
+        if !run.start(frameIDs, offline: sourcePlan.offlineCount, recipe: recipe, folder: folder, exporter: exporter, platformPad: platformPad) {
             ui.refused = L("The export could not begin. Try again in a moment.")
-        } else if let border, let fits = border.fits {
-            // Each picture the place would crop is laid on its chosen sheet as it is saved.
-            FilmLabExportPurposeBorder.follow(run, fits: fits, quality: recipe.quality,
-                                             border: FilmLabExportPurposeUI.shared.border, size: recipe.size)
         }
     }
 }

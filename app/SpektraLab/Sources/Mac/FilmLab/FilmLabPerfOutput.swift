@@ -26,10 +26,7 @@ enum FilmLabCheckOutput {
         guard let directory = resolvedDirectory(parent) else {
             return refuse("the output's parent directory must already exist")
         }
-        let home = getpwuid(getuid()).flatMap { String(validatingCString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
-        let scratch = ["/private/tmp", NSTemporaryDirectory(), home + "/Library/Application Support/Claude/side-session-notes"]
-        let roots = scratch.compactMap(resolvedDirectory) + [container].compactMap { $0 }
-        guard roots.contains(where: { contains(directory, in: $0) }) else {
+        guard scratchDirectory(directory) != nil else {
             return refuse("the output's parent directory is outside check scratch")
         }
 
@@ -39,6 +36,14 @@ enum FilmLabCheckOutput {
         let fd = Darwin.open(directory + "/" + name, flags, 0o644)
         guard fd >= 0 else { return refuse("could not create output: \(String(cString: strerror(errno)))") }
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    static func scratchDirectory(_ path: String) -> String? {
+        guard FilmLabCheckCopy.isOne, path.hasPrefix("/"), let directory = resolvedDirectory(path) else { return nil }
+        let home = getpwuid(getuid()).flatMap { String(validatingCString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+        let scratch = ["/private/tmp", NSTemporaryDirectory(), home + "/Library/Application Support/Claude/side-session-notes"]
+        let roots = scratch.compactMap(resolvedDirectory) + [container].compactMap { $0 }
+        return roots.contains(where: { contains(directory, in: $0) }) ? directory : nil
     }
 
     static func resolvedPath(_ path: String) -> String? {
@@ -55,6 +60,11 @@ enum FilmLabCheckOutput {
         return resolved
     }
 
+    /// Compare a stored path against a directory already resolved by realpath.
+    static func matchesDirectory(_ path: String, canonical: String) -> Bool {
+        resolvedDirectory(path)?.utf8.elementsEqual(canonical.utf8) == true
+    }
+
     static func contains(_ path: String, in root: String) -> Bool {
         root != "/" && (path.utf8.elementsEqual(root.utf8) || path.utf8.starts(with: (root + "/").utf8))
     }
@@ -62,5 +72,45 @@ enum FilmLabCheckOutput {
     private static func refuse(_ message: String) -> FileHandle? {
         FileHandle.standardError.write(Data("check-output: \(message)\n".utf8))
         return nil
+    }
+}
+
+// The writer already logs phase durations. Read only this export interval, after placement.
+// The log does not identify the file, so a batch keeps the phase dictionaries unassigned.
+struct FilmLabPerfWriterPhases: Sendable {
+    private let store: LogStore?
+    private let offsets: [URL: UInt64]
+
+    init() {
+        store = Log.store
+        if let store {
+            store.flush()
+            offsets = Dictionary(uniqueKeysWithValues: LogStore.sessions(in: store.folder).map {
+                let size = (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return ($0, UInt64(size))
+            })
+        } else { offsets = [:] }
+    }
+
+    func read() async -> [[String: Double]] {
+        guard let store else { return [] }
+        return await Task.detached(priority: .utility) { [offsets] in
+            store.flush()
+            var phases: [[String: Double]] = []
+            for url in LogStore.sessions(in: store.folder).reversed() {
+                guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? handle.close() }
+                do {
+                    try handle.seek(toOffset: offsets[url] ?? 0)
+                    let data = try handle.readToEnd() ?? Data()
+                    for line in data.split(separator: 10) {
+                        guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                              row["msg"] as? String == "file encoded", let value = row["phases"] as? [String: Double] else { continue }
+                        phases.append(value)
+                    }
+                } catch { continue }
+            }
+            return phases
+        }.value
     }
 }

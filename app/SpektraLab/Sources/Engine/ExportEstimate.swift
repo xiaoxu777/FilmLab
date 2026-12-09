@@ -19,6 +19,21 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum ExportEstimate {
+    /// Compression of the photo and the solid paper is estimated separately.
+    static func areas(output: PixelSize, layout: ExportFrameLayout?) -> (picture: Int, paper: Int) {
+        let total = output.width * output.height
+        guard let layout else { return (total, 0) }
+        let rect = layout.pictureOutput
+        let picture = min(total, max(1, Int((rect.width * rect.height).rounded())))
+        return (picture, total - picture)
+    }
+
+    /// The writer uses LZW for TIFF. Uncompressed RGB TIFF would use three full channels.
+    static func paperBytes(pixels: Int, format: ExportRecipe.Format, tiffCompressed: Bool = true) -> Int64 {
+        let bytesPerPixel = format == .tiff && !tiffCompressed ? Double(3 * format.bitDepth / 8) : 0.02
+        return Int64((Double(pixels) * bytesPerPixel).rounded())
+    }
+
     /// The sample's long edge: large enough that grain is still grain, small enough to encode in a moment
     /// (a 2,048 px HEIF encodes in about 0.1 s on an M-series Mac).
     static let sampleEdge = 2048
@@ -49,7 +64,7 @@ enum ExportEstimate {
 
     /// About how many bytes `format` at `quality` makes of `pixels` pixels of the picture at `source`.
     /// Nil where the picture cannot be read or encoded.
-    static func bytes(source: URL, format: ExportRecipe.Format, quality: Int, pixels: Int) async -> Int64? {
+    static func bytes(source: URL, format: ExportRecipe.Format, quality: Int, pixels: Int, paperPixels: Int = 0) async -> Int64? {
         guard pixels > 0 else { return nil }
         let key = Cache.Key(path: source.path, format: format, quality: format.takesQuality ? quality : 0)
         let sample: Cache.Sample
@@ -65,7 +80,7 @@ enum ExportEstimate {
         let flat = format == .tiff ? tiffBytes(eightBitPerPixel: sample.bytesPerPixel, pixels: p) : sample.bytesPerPixel * p
         let body = flat * detail(format, quality: quality, filePixels: p, samplePixels: Double(sample.pixels))
         // The file's own: its header, its colour profile, the camera's metadata.
-        return Int64(body) + overhead
+        return Int64(body) + overhead + paperBytes(pixels: paperPixels, format: format)
     }
 
     /// A file's bytes beside its picture's: header, ICC profile, EXIF (measured 20–60 KB on the check's exports).

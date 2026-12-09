@@ -128,18 +128,18 @@ final class MacExportRun {
     /// under way already, no folder for Files, or the service refused it (`ExportService.start`).
     @discardableResult
     func start(_ frames: [LibraryFrame.ID], leftOut: [LeftOut] = [], offline: Int = 0, recipe: ExportRecipe, folder: URL?,
-               exporter: ExportService) -> Bool {
+               exporter: ExportService, platformPad: ExportPlatformPad? = nil) -> Bool {
         guard !isRunning, !exporter.isExporting, !frames.isEmpty else { return false }
         if recipe.destination == .files, folder == nil { return false }
         let plan = FilmLabSourceExportPlan(requested: frames)
         plan.log()
         guard !plan.connectedIDs.isEmpty else { return false }
-        exporter.start(plan.connectedIDs, recipe: recipe)
+        exporter.start(plan.connectedIDs, recipe: recipe, platformPad: platformPad)
         // A refused batch leaves nothing under way: the service says so in its log, the page by its button.
         guard exporter.isExporting, let batch = exporter.batch else { return false }
         self.exporter = exporter
         offlineSkipped = offline + plan.offlineCount
-        self.recipe = recipe
+        self.recipe = batch.recipe
         self.folder = recipe.destination == .files ? folder : nil
         shareFiles = []
         stopping = false

@@ -236,6 +236,7 @@ final class RenderQueue {
         let started: Date
         /// The host as the plan read it, for the job's record.
         let reading: MemoryReading
+        var passedDecode = false
         var reason: CancelReason?
     }
 
@@ -314,6 +315,13 @@ final class RenderQueue {
     /// The job whose decode the engine is making ahead (`decodeAhead`).
     @ObservationIgnored private var aheadJobs: Set<UUID> = []
 
+    private struct ExportOffer {
+        let next: RenderJob
+        let current: RenderJob
+        let output: PixelSize
+    }
+    @ObservationIgnored private var exportOffer: ExportOffer?
+
     /// The session has delivered a photo lately: the next one grows the
     /// camera's memory by much less than its first did (`BudgetTuning`).
     private var cameraWarm: Bool {
@@ -324,6 +332,10 @@ final class RenderQueue {
     /// `defaults` keeps the cost model's corrections across launches; nil keeps
     /// nothing (tests, the snapshot harness).
     init(engine: any DevelopEngine, policy: DevicePolicy = .current, defaults: UserDefaults? = .standard) {
+        #if targetEnvironment(macCatalyst)
+        // AppServices constructs the queue before the window can start restoring its library.
+        FilmLabPerfTour.checkStartupRegistry()
+        #endif
         self.engine = engine
         self.defaults = defaults
         costModel = defaults.map { CostModel.load(from: $0, policy: policy) } ?? CostModel(policy: policy)
@@ -409,17 +421,24 @@ final class RenderQueue {
     }
 
     func cancel(_ id: UUID) {
+        let offered = exportOffer?.next
+        if exportOffer?.current.id == id || offered?.id == id { dropExportOffer() }
+        if engine.exportDecodeReservation?.id == id { engine.dropAhead(id) }
         if let job = pending[id] {
             finish(job, .cancelled)
             pump()
         } else if running?.job.id == id {
             running?.reason = .user
             engine.cancel(id)
+        } else if let offered, offered.id == id, outcomes[id] == nil {
+            // The service can still hold this flight behind a writer. A later submit sees its terminal outcome.
+            finish(offered, .cancelled)
         }
     }
 
     /// Every job for a frame: it was deleted, or its page closed.
     func cancelAll(frameID: UUID, where matches: (RenderJob) -> Bool = { _ in true }) {
+        if let next = exportOffer?.next, next.frameID == frameID, matches(next) { cancel(next.id) }
         for job in queued(for: frameID) where matches(job) { cancel(job.id) }
         if let r = running, r.job.frameID == frameID, matches(r.job) { cancel(r.job.id) }
     }
@@ -440,7 +459,15 @@ final class RenderQueue {
     /// the number on a real host is the first thing to look at.
     func budgetNow() -> (budget: MemoryBudget, reading: MemoryReading) {
         let reading = readMemory()
-        return (MemoryBudget.compute(reading, frontend: frontend, tuning: tuning, cameraWarm: cameraWarm), reading)
+        var budget = MemoryBudget.compute(reading, frontend: frontend, tuning: tuning, cameraWarm: cameraWarm)
+        // fits() already includes a live flight's whole price. A cancelled helper can outlast
+        // that flight, so keep charging it here until its operation releases the slot.
+        if let slot = engine.exportDecodeReservation, slot.stopping {
+            budget.appBytes = budget.appBytes.subtractingOrZero(slot.bytes)
+            budget.phoneBytes = budget.phoneBytes.subtractingOrZero(slot.bytes)
+            budget.bytes = min(budget.appBytes, budget.phoneBytes)
+        }
+        return (budget, reading)
     }
 
     // MARK: - signals
@@ -469,6 +496,7 @@ final class RenderQueue {
     }
 
     private func frontendChanged() {
+        if frontend.cameraLive, exportOffer != nil || engine.exportDecodeReservation != nil { dropAhead() }
         // A job that the frontend's new state forbids gives way: an export when
         // the camera goes live, anything when the app leaves the foreground,
         // and under a photo in flight whatever the capture rule says.
@@ -558,11 +586,18 @@ final class RenderQueue {
         let inFront = reclaimsForAsked && frontend.scene == .active
         // Priority, then age.
         let ordered = queue.sorted { precedes($0, $1) }
+        // The predecessor's writer may still be draining. Before letting unrelated work use its
+        // successor's memory (even a forced start), interrupt that helper and let it unwind.
+        if let slot = engine.exportDecodeReservation, slot.stopping || ordered.first?.id != slot.id {
+            if exportOffer?.next.id == slot.id { dropExportOffer() } else { engine.dropAhead(slot.id) }
+            replanSoon(); return
+        }
         var soonest: Double?
         // A strip's card is the last of all: it waits for every other job, running or waiting.
         // Not the library's own develops of other frames, nor thumbnails: those come after the page's cards.
         let othersQueued = queue.contains { $0.kind != .stockPreview && $0.kind != .importDevelop && $0.kind != .thumbnail }
         for job in ordered {
+            if let slot = engine.exportDecodeReservation, slot.id != job.id { break }
             if job.kind == .canvasReprint, let hold = cadenceHold(for: job.frameID) {
                 soonest = min(soonest ?? hold, hold)
                 continue
@@ -583,6 +618,10 @@ final class RenderQueue {
                                     besideCamera: developsBesideCamera)
             lastPlan = plan
             if case .wait(let why) = plan.mode {
+                if why == .memory, engine.exportDecodeReservation?.id == job.id {
+                    engine.dropAhead(job.id)
+                    replanSoon(); return
+                }
                 if waits[job.id]?.last != why { waits[job.id, default: []].append(why) }
                 update(job.id) { $0.state = .waiting(why); $0.mode = plan.mode }
                 if why == .memory, canRecoverMemory(for: job), waitingForMemorySince[job.id] == nil { waitingForMemorySince[job.id] = Date() }
@@ -693,6 +732,7 @@ final class RenderQueue {
     private func start(_ job: RenderJob, _ plan: RenderPlan, _ reading: MemoryReading) {
         idleTrim?.cancel(); idleTrim = nil
         pending[job.id] = nil
+        if exportOffer?.next.id == job.id { exportOffer = nil } // open takes the slot, including its timing.
         aheadJobs.remove(job.id) // Its engine slot stays alive until open consumes it.
         trimmedForWait = false
         reclaimed = 0
@@ -736,8 +776,54 @@ final class RenderQueue {
 
     /// Pressure/background/foreground interaction cancels only speculative work, never queued intent.
     private func dropAhead() {
+        dropExportOffer()
+        // Once the successor owns the lane its decode is foreground work, even in a covered Mac window.
+        if let slot = engine.exportDecodeReservation, slot.id != running?.job.id { engine.dropAhead(slot.id) }
+        dropQueuedAhead()
+    }
+
+    private func dropQueuedAhead() {
         let ids = aheadJobs; aheadJobs.removeAll()
         for id in ids { engine.dropAhead(id) }
+    }
+
+    private func dropExportOffer() {
+        if let offer = exportOffer { engine.dropAhead(offer.next.id) }
+        exportOffer = nil
+    }
+
+    /// prepareExport has registered both requests, but the predecessor's submit is a Task and
+    /// may still be on its way. Keep the offer through that turn and through the encoder wait.
+    func offerExportDecode(_ next: RenderJob, after current: RenderJob, currentOutput: PixelSize) {
+        guard running?.job.id != next.id, outcomes[next.id] == nil,
+              decodesAhead, costModel.policy.limits.speculativeDecodeSlots > 0,
+              frontend.scene == .active, !frontend.cameraLive else { return }
+        // A new offer can precede its predecessor's submit too. Leave that predecessor's slot for open.
+        if let old = exportOffer, old.next.id != next.id, old.next.id != current.id { dropExportOffer() }
+        exportOffer = ExportOffer(next: next, current: current, output: currentOutput)
+        admitExportDecode()
+    }
+
+    private func admitExportDecode() {
+        guard let offer = exportOffer, engine.exportDecodeReservation == nil, aheadJobs.isEmpty,
+              pending.values.allSatisfy({ $0.id == offer.next.id }),
+              decodesAhead, frontend.scene == .active, !frontend.cameraLive else { return }
+        let current: RenderJob
+        if let running {
+            guard running.job.id == offer.current.id, running.passedDecode, running.reason == nil, !forced.contains(running.job.id) else { return }
+            current = running.job
+        } else {
+            guard case .finished? = outcomes[offer.current.id] else { return }
+            current = offer.current // The render returned while prepare was suspended; its writer still owns the output.
+        }
+        guard let bytes = CostModel.exportDecodeBytes(offer.next), let currentDecode = CostModel.exportDecodeBytes(current)
+        else { return }
+        var price = costModel.estimate(current, mode: .whole)
+        let output = UInt64(max(offer.output.width * offer.output.height, current.canvas.width * current.canvas.height)) * 24 + (64 << 20)
+        price.peakBytes = max(price.peakBytes, running?.plan.estimate.peakBytes ?? 0, currentDecode) + output + bytes
+        price.phoneBytes = max(price.phoneBytes, running?.plan.estimate.phoneBytes ?? 0, currentDecode) + output + bytes
+        guard budgetNow().budget.fits(price), running?.plan.budget.fits(price) != false else { return }
+        _ = engine.startExportDecode(offer.next, after: current.id, bytes: bytes)
     }
 
     private func decodeAhead(beside running: RenderJob, _ plan: RenderPlan) {
@@ -751,7 +837,12 @@ final class RenderQueue {
             job.kind == .importDevelop && waits[job.id]?.last == .memory &&
                 waitingForMemorySince[job.id].map { Date().timeIntervalSince($0) >= (forceAnywayAfter ?? 5) } == true
         }) { dropAhead(); return }
-        guard let first = ordered.first else { dropAhead(); return }
+        if exportOffer?.current.id == running.id {
+            admitExportDecode()
+            return
+        }
+        if engine.exportDecodeReservation != nil { return }
+        guard let first = ordered.first else { return dropQueuedAhead() }
         let library = first.kind == .importDevelop && first.tier == .preview
         let limit = library ? limits.libraryFollowUps : limits.otherFollowUps
         let live = budgetNow().budget
@@ -763,6 +854,7 @@ final class RenderQueue {
             guard next.decodesOriginal, next.composition == nil, next.printLayers == 0,
                   [.importDevelop, .export, .fullView, .shot].contains(next.kind),
                   !library || (next.kind == .importDevelop && next.tier == .preview) else { break }
+            if next.kind == .export, self.running?.passedDecode != true { break }
             let price = costModel.estimate(next, mode: .whole)
             guard app + price.peakBytes <= appLimit, phone + price.phoneBytes <= phoneLimit else { break }
             app += price.peakBytes; phone += price.phoneBytes; selected.append(next)
@@ -837,6 +929,13 @@ final class RenderQueue {
     private func progressed(_ id: UUID, _ p: RenderProgress) {
         guard running?.job.id == id else { return }
         update(id) { $0.state = .running(p) }
+        // SpkEngine publishes film (or save for a cache hit) after open's decode pool has drained.
+        if p.stage != .decode, let current = running, !current.passedDecode {
+            running?.passedDecode = true
+            if exportOffer?.current.id == id || queue.contains(where: { $0.kind == .export }) {
+                decodeAhead(beside: current.job, current.plan)
+            }
+        }
     }
 
     private func ended(_ job: RenderJob, _ plan: RenderPlan, _ started: Date, _ reading: MemoryReading,
@@ -859,6 +958,7 @@ final class RenderQueue {
             record(job, plan, reading, outcome: "done", measured: r)
             if wasForced { log.notice("\(job.kind.rawValue, privacy: .public), started past the phone's headroom, finished") }
             finish(job, .finished(r))
+            if exportOffer?.current.id == job.id { admitExportDecode() }
         case .failure(let error):
             if let e = error as? EngineError, e == .cancelled {
                 switch reason {

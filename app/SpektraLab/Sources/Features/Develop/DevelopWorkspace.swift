@@ -39,6 +39,9 @@ struct DevelopWorkspace: View {
     /// The column's mode as its body last saw it (`FilmLabModeSeen`).
     @State var modeSeen = FilmLabModeSeen()
     @State var adjustState = AdjustState()
+    #if targetEnvironment(macCatalyst)
+    @State var queuedBarFrame: LibraryFrame.ID?
+    #endif
     /// The column's (`PadDevelopPage.swift`): the window's shape, the page's filmstrip and column, and the
     /// keys' focus.
     @Environment(WindowShape.self) var window: WindowShape?
@@ -125,6 +128,10 @@ struct DevelopWorkspace: View {
         .onChange(of: frame.id) { _, _ in nextFrame() }
     }
 
+    static func openingShowsFilmEdge(surface: DevelopSurface, step: DevelopStep) -> Bool {
+        (MacDevelopWanted.surface ?? surface) == .develop && (MacDevelopWanted.step ?? step) == .format
+    }
+
     /// The page's state for the frame it opens on: the step, the tool, the open tile, the darkroom page, the surface
     /// the last frame's page carried (`DevelopOpening`), or a snapshot's drawing asked.
     static func prepareOpening(_ session: OpenFrameSession, opening: DevelopOpening) {
@@ -141,7 +148,7 @@ struct DevelopWorkspace: View {
         session.show(next.surface)
         if session.pageNavigation != next { session.pageNavigation = next }
         if !edgeEverywhere {
-            let edge = next.surface == .develop && next.step == .format
+            let edge = openingShowsFilmEdge(surface: opening.surface, step: opening.step)
             OpenFrameSession.edgeWanted = edge
             if session.showsFilmEdge != edge { session.showsFilmEdge = edge }
         }

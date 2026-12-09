@@ -514,6 +514,8 @@ struct MacGridCell: View {
     let selected: Bool
     /// The cell the keys move from, among several chosen.
     var focused = false
+    var frameBorder: ExportRecipe.FrameBorder? = nil
+    var exportFrameID: LibraryFrame.ID? = nil
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
 
@@ -547,14 +549,18 @@ struct MacGridCell: View {
     @ViewBuilder private func picture(in box: CGSize) -> some View {
         if FilmLabSourceStatus.shared.isOffline(image.url), let frame = library.frame(image.develop?.frameID) {
             FilmLabOfflinePicture(frame: frame)
-        } else if let id = image.develop?.frameID, let kept = library.frame(id) {
+        } else if let id = (frameBorder?.enabled == true ? exportFrameID : nil) ?? image.develop?.frameID,
+                  let kept = library.frame(id) {
                 let frame = MacShownFrame.of(kept, model: model)
                 let a = MacShownFrame.aspect(frame)
                 let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
                                                      : CGSize(width: box.width, height: box.width / a)
+                let paper = FilmLabFramePreviewFit(border: frameBorder, aspect: a, box: box, bare: fit)
                 FrameView(frame: frame, pointSize: max(fit.width, fit.height), contentMode: .fit)
-                    .frame(width: fit.width, height: fit.height)
+                    .frame(width: paper.picture.width, height: paper.picture.height)
                     .overlay { MacDevelopVeil(frame: frame, ring: MacMetric.pt(18)) }
+                    .padding(paper.inset)
+                    .background(paper.colour)
         } else {
             MacFileThumb(url: image.url, box: box)
         }

@@ -487,7 +487,7 @@ struct FilmLabExportPurposePreview: View {
                          y: Self.barHeight + 12 + (FilmLabPhoneMetrics.bezel + slot.rect.minY) * scale,
                          width: slot.rect.width * scale, height: slot.rect.height * scale)
         return FilmLabExportPreviewFlight(pixels: pixels, area: area,
-                                          start: FilmLabExportPreviewMotion.viewerRect(in: area, aspect: shot.aspect),
+                                          start: FilmLabExportPreviewMotion.viewerRect(in: area, aspect: shot.aspect, rounded: !shot.hasFrameBorder),
                                           end: end, shot: shot, radius: slot.radius * scale,
                                           bottomRadius: slot.bottomRadius * scale, screenScale: scale)
     }
@@ -872,7 +872,8 @@ private final class FilmLabExportPreviewLaunchCheck {
 struct FilmLabPurposeShot {
     let session: OpenFrameSession?
     let frame: LibraryFrame
-    /// The picture's shape, width over height.
+    private let frameBorder: ExportRecipe.FrameBorder
+    /// The shape of the picture with its all-around border, before platform bars.
     let aspect: CGFloat
     /// The available sheet's shape. Keep it even without a border, so all three Reduce Motion states stay drawn.
     let sheet: CGFloat?
@@ -880,6 +881,20 @@ struct FilmLabPurposeShot {
     var pixels: FilmLabExportPreviewPixels? = nil
     var previewPoints: CGFloat = FilmLabPhoneMetrics.screenWidth
     var reducesMotion = false
+
+    @MainActor init(session: OpenFrameSession?, frame: LibraryFrame, aspect: CGFloat, sheet: CGFloat?, border: FilmLabExportBorder = .white) {
+        self.session = session
+        self.frame = frame
+        self.border = border
+        frameBorder = FilmLabFrameBorderSettings.shared.current
+        let framed = CGFloat(frameBorder.aspect(around: Double(aspect)))
+        self.aspect = framed
+        // Equal borders move the ratio toward square. A former platform crop can now fit.
+        self.sheet = sheet.flatMap { bound in
+            let cropped = aspect > bound ? framed > bound * 1.01 : framed < bound / 1.01
+            return cropped ? bound : nil
+        }
+    }
 
     /// Only memory already held by the viewer/post. A cold cache uses the ordinary cross-fade instead.
     @MainActor func cachedPixels(model: AppServices) -> FilmLabExportPreviewPixels? {
@@ -903,49 +918,75 @@ struct FilmLabPurposeShot {
     /// What is uploaded: the sheet, or the picture.
     var fileAspect: CGFloat { border == .none ? aspect : (sheet ?? aspect) }
     var sheetColour: Color { border.colour }
+    var hasFrameBorder: Bool { frameBorder.enabled }
+    var frameColour: Color { frameBorder.colour == .black ? .black : .white }
+
+    func innerPicture(in framed: CGSize) -> CGSize {
+        let inset = frameBorder.previewInset(in: framed)
+        return CGSize(width: framed.width - 2 * inset, height: framed.height - 2 * inset)
+    }
+
+    func renditionSizes(_ width: CGFloat, _ height: CGFloat, border: FilmLabExportBorder)
+        -> (file: CGSize, framed: CGSize, picture: CGSize) {
+        let fa = border == .none ? aspect : (sheet ?? aspect)
+        let file = width / max(height, 1) > fa ? CGSize(width: width, height: width / fa) : CGSize(width: height * fa, height: height)
+        let framed = file.width / max(file.height, 1) > aspect ? CGSize(width: file.height * aspect, height: file.height)
+                                                                : CGSize(width: file.width, height: file.width / aspect)
+        return (file, framed, innerPicture(in: framed))
+    }
 
     /// The file filling a `width` × `height` window, what does not fit cut away.
     @MainActor
     @ViewBuilder func filling(_ width: CGFloat, _ height: CGFloat) -> some View {
         if reducesMotion {
             ZStack {
-                // Stable images under all three opaque sheet states: no task is restarted for a border fade.
-                ForEach(FilmLabExportBorder.allCases, id: \.self) { option in
-                    rendition(width, height, border: option)
-                        // Blend the photo over its paper normally before adding the complete fade states.
-                        // Inheriting plusLighter inside a rendition adds its white paper to the photo: all white.
-                        .blendMode(.normal)
-                        .compositingGroup()
-                        .transaction { $0.animation = nil }
-                        .opacity(option == border ? 1 : 0)
-                        .blendMode(.plusLighter)
-                }
+                borderFade(width, height)
+                    .id(frameBorder)
+                    .transition(.opacity)
             }
-            // Complementary weights add to an opaque photo, rather than exposing the feed at mid-fade.
-            .compositingGroup()
-            .animation(FilmLabExportPreviewMotion.crossfade, value: border)
+            .animation(FilmLabExportPreviewMotion.crossfade, value: frameBorder)
         } else {
             rendition(width, height, border: border)
                 .animation(FilmLabExportPreviewMotion.near, value: border)
+                .animation(FilmLabExportPreviewMotion.near, value: frameBorder)
         }
+    }
+
+    @MainActor private func borderFade(_ width: CGFloat, _ height: CGFloat) -> some View {
+        ZStack {
+            // Stable images under all three opaque sheet states: no task is restarted for a border fade.
+            ForEach(FilmLabExportBorder.allCases, id: \.self) { option in
+                rendition(width, height, border: option)
+                    // Blend the photo over its paper normally before adding the complete fade states.
+                    // Inheriting plusLighter inside a rendition adds its white paper to the photo: all white.
+                    .blendMode(.normal)
+                    .compositingGroup()
+                    .transaction { $0.animation = nil }
+                    .opacity(option == border ? 1 : 0)
+                    .blendMode(.plusLighter)
+            }
+        }
+        // Complementary weights add to an opaque photo, rather than exposing the feed at mid-fade.
+        .compositingGroup()
+        .animation(FilmLabExportPreviewMotion.crossfade, value: border)
     }
 
     @MainActor
     private func rendition(_ width: CGFloat, _ height: CGFloat, border: FilmLabExportBorder) -> some View {
-        let fa = border == .none ? aspect : (sheet ?? aspect)
-        let file = width / max(height, 1) > fa ? CGSize(width: width, height: width / fa) : CGSize(width: height * fa, height: height)
-        let picture = file.width / max(file.height, 1) > aspect ? CGSize(width: file.height * aspect, height: file.height)
-                                                                : CGSize(width: file.width, height: file.width / aspect)
+        let (file, framed, picture) = renditionSizes(width, height, border: border)
         return ZStack {
             (border == .none ? Color(white: 0.08) : border.colour)
                 .frame(width: file.width, height: file.height)
+            frameColour
+                .frame(width: framed.width, height: framed.height)
+                .opacity(frameBorder.enabled ? 1 : 0)
             Group {
                 if let pixels { pixels }
                 else if let session { FilmLabPurposeLook(session: session, frame: frame, pointSize: max(previewPoints, max(width, height))) }
                 else { DevelopedFrameView(frame: frame, pointSize: max(previewPoints, max(width, height))) }
             }
             .frame(width: picture.width, height: picture.height)
-            .scaleEffect(1 + 2 / max(min(picture.width, picture.height), 1))
+            .scaleEffect(frameBorder.enabled ? 1 : 1 + 2 / max(min(picture.width, picture.height), 1))
         }
         .frame(width: width, height: height)
         .clipped()
@@ -1176,7 +1217,14 @@ struct FilmLabPurposeFeed: View {
     }
     private var width: CGFloat { FilmLabPhoneMetrics.screenWidth }
     private var height: CGFloat { FilmLabPhoneMetrics.screenHeight }
-    private var feedHeight: CGFloat { height - FilmLabPhoneMetrics.statusHeight - FilmLabPhoneMetrics.titleHeight }
+    private var isNotePage: Bool { kind == .xiaohongshu && (second || openedPost) }
+    /// A page with nothing under it: a 小红书 note, an Instagram profile (its grid is the end of the page).
+    private var endsHere: Bool { isNotePage || (kind == .instagram && second && !openedPost) }
+    private static let noteBottomHeight: CGFloat = 50
+    private var feedHeight: CGFloat {
+        height - FilmLabPhoneMetrics.statusHeight - FilmLabPhoneMetrics.titleHeight
+            - (isNotePage ? Self.noteBottomHeight : 0)
+    }
     // Wall-time input debounce, not a motion duration: a completed drag must never become a click.
     private static let dragTapGuard: TimeInterval = 0.18
     private var tapAllowed: Bool { Date().timeIntervalSince(lastDragAt) > Self.dragTapGuard }
@@ -1206,10 +1254,16 @@ struct FilmLabPurposeFeed: View {
                 } else {
                     Color.clear.frame(width: width, height: FilmLabPhoneMetrics.statusHeight)
                 }
-                Text(name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ink)
-                    .frame(maxWidth: .infinity).frame(height: FilmLabPhoneMetrics.titleHeight)
-                    .background(paper)
-                    .overlay(alignment: .bottom) { hairline.frame(height: 1) }
+                Group {
+                    if isNotePage {
+                        noteHeader
+                    } else {
+                        Text(name).font(.system(size: 17, weight: .semibold)).foregroundStyle(ink)
+                    }
+                }
+                .frame(maxWidth: .infinity).frame(height: FilmLabPhoneMetrics.titleHeight)
+                .background(paper)
+                .overlay(alignment: .bottom) { hairline.frame(height: 1) }
             }
             .contentShape(Rectangle())
             .onTapGesture { if canTapFeed { onEmptyTap() } }
@@ -1217,11 +1271,13 @@ struct FilmLabPurposeFeed: View {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
                         feedPosts.fixedSize(horizontal: false, vertical: true)
-                        placeholderPosts.fixedSize(horizontal: false, vertical: true)
+                        if !endsHere {
+                            placeholderPosts.fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                         .frame(width: width, alignment: .top)
-                        .frame(minHeight: height * 1.8, alignment: .top)
-                        .padding(.bottom, 60)
+                        .frame(minHeight: endsHere ? feedHeight : height * 1.8, alignment: .top)
+                        .padding(.bottom, endsHere ? 0 : 60)
                         .background(feedPaper)
                         // Keep the fallback tap inside the native scroll view. Photo taps have child priority.
                         .contentShape(Rectangle())
@@ -1257,6 +1313,9 @@ struct FilmLabPurposeFeed: View {
                 }
             }
             .frame(width: width, height: feedHeight)
+            if isNotePage {
+                noteBottomBar
+            }
         }
         .frame(width: width, height: height, alignment: .top)
         .background(feedPaper)
@@ -1925,38 +1984,84 @@ struct FilmLabPurposeFeed: View {
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
+    private var noteHeader: some View {
+        HStack(spacing: 8) {
+            symbol("chevron.left", 14)
+            face(28)
+            words(64)
+            Spacer()
+            Capsule().fill(Color(red: 0.98, green: 0.23, blue: 0.29)).frame(width: 52, height: 24)
+            symbol("arrowshape.turn.up.right", 16)
+        }
+        .padding(.horizontal, 14)
+    }
+
     private var noteOpen: some View {
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    symbol("chevron.left", 14)
-                    face(26)
-                    words(64)
-                    Spacer()
-                    Capsule().strokeBorder(bar, lineWidth: 1.5).frame(width: 48, height: 22)
-                    symbol("square.and.arrow.up", 14)
-                }
-                .padding(.horizontal, 10).frame(height: 44)
                 carousel(width, aspect: FilmLabExportPostLayouts.xiaohongshu(aspect: shot.fileAspect))
                 VStack(alignment: .leading, spacing: 9) {
-                    words(width * 0.6, 11)
+                    Capsule().fill(ink.opacity(dark ? 0.4 : 0.24)).frame(width: width * 0.6, height: 11)
                     words(width * 0.82)
                     words(width * 0.74)
                     words(width * 0.4)
+                    HStack(spacing: 8) {
+                        ForEach([52, 64, 46], id: \.self) { tagWidth in
+                            Capsule().fill(Color(red: 0.24, green: 0.42, blue: 0.70).opacity(0.35))
+                                .frame(width: CGFloat(tagWidth), height: 7)
+                        }
+                    }
+                    words(62, 6)
                 }
-                .padding(.horizontal, 14).padding(.top, 4)
+                .padding(.horizontal, 14).padding(.vertical, 12)
             }
             .anchorPreference(key: FilmLabExportPreviewFocusKey.self, value: .bounds) { $0 }
-            Spacer(minLength: 0)
-            HStack(spacing: 14) {
-                Capsule().fill(faint).frame(height: 28)
-                symbol("heart", 16)
-                symbol("star", 16)
-                symbol("bubble.right", 16)
+            hairline.frame(height: 1)
+            VStack(alignment: .leading, spacing: 13) {
+                words(76)
+                HStack(spacing: 9) {
+                    face(22)
+                    Capsule().fill(faint).frame(height: 26)
+                }
+                ForEach(0..<3, id: \.self) { index in
+                    HStack(alignment: .top, spacing: 8) {
+                        face(26)
+                        VStack(alignment: .leading, spacing: 6) {
+                            words(54, 6)
+                            words(width * (index == 1 ? 0.37 : 0.54))
+                            if index == 0 { words(width * 0.32) }
+                        }
+                        Spacer()
+                        symbol("heart", 13)
+                    }
+                }
             }
-            .padding(.horizontal, 12).frame(height: 46)
-            .overlay(alignment: .top) { hairline.frame(height: 1) }
+            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 16)
         }
+    }
+
+    private var noteBottomBar: some View {
+        HStack(spacing: 14) {
+            Capsule().fill(faint).frame(height: 28)
+                .overlay(alignment: .leading) {
+                    HStack(spacing: 6) {
+                        symbol("pencil", 12)
+                        words(52, 6)
+                    }
+                    .padding(.leading, 10)
+                }
+            ForEach(["heart", "star", "bubble.right"], id: \.self) { action in
+                HStack(spacing: 4) {
+                    symbol(action, 16)
+                    words(14, 5)
+                }
+            }
+        }
+        .padding(.horizontal, 14).frame(width: width, height: Self.noteBottomHeight)
+        .background(paper)
+        .overlay(alignment: .top) { hairline.frame(height: 1) }
+        .contentShape(Rectangle())
+        .onTapGesture { if canTapFeed { onEmptyTap() } }
     }
 }
 

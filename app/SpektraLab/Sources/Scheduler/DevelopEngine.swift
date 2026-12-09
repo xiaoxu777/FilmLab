@@ -177,6 +177,9 @@ protocol DevelopEngine: AnyObject, Sendable {
     func decodeAhead(_ job: RenderJob)
     /// A budgeted window; engines without parallel decode retain their existing single-job hook.
     func decodeAhead(_ jobs: [RenderJob])
+    /// A deferred export owns its reservation through consumption or the cancelled helper's exit.
+    var exportDecodeReservation: (id: UUID, bytes: UInt64, stopping: Bool)? { get }
+    func startExportDecode(_ job: RenderJob, after predecessor: UUID, bytes: UInt64) -> Bool
     /// The decode made ahead for `jobID` is not wanted (the job went, or another runs first): stopped, or let go.
     func dropAhead(_ jobID: UUID)
 }
@@ -186,5 +189,7 @@ extension DevelopEngine {
     @discardableResult func reclaim(keeping frameID: UUID?) async -> UInt64 { await trim() }
     func decodeAhead(_ job: RenderJob) {}
     func decodeAhead(_ jobs: [RenderJob]) { for job in jobs { decodeAhead(job) } }
+    var exportDecodeReservation: (id: UUID, bytes: UInt64, stopping: Bool)? { nil }
+    func startExportDecode(_ job: RenderJob, after predecessor: UUID, bytes: UInt64) -> Bool { false }
     func dropAhead(_ jobID: UUID) {}
 }

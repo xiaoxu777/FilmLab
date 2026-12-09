@@ -202,15 +202,24 @@ struct DevelopCanvas: View {
     private var canvas: some View {
         GeometryReader { geo in
             let area = geo.size
-            let fit = fitSize(in: area)
-            let points = max(fit.width, fit.height) * min(decodeZoom, decodeCap(fit: fit))
+            let bareFit = fitSize(in: area)
+            let points = max(bareFit.width, bareFit.height) * min(decodeZoom, decodeCap(fit: bareFit))
             let holding = chromeMoving || awaitingFoldPixels
             let demand = chromeRequest.proposal((area, points), holding: holding, valid: area.width > 0 && area.height > 0)
             let requestArea = demand.area, pointSize = demand.points
             // Keep the already fitted drawing and transform at handoff. Only its pixel demand changes.
             let drawingArea = settledFold.flatMap { $0.viewport == requestArea ? $0.drawing : nil } ?? requestArea
-            let requestFit = drawingArea == area ? fit : fitSize(in: drawingArea)
+            let requestFit = drawingArea == area ? bareFit : fitSize(in: drawingArea)
             let requestSize = CGSize(width: requestFit.width * zoom, height: requestFit.height * zoom)
+            // Zoom and detail use the inner picture. Preview decode demand uses the bare fit above.
+            let exporting = finishingComposition && FilmLabFinish.shared.page == .export
+            let border = exporting ? FilmLabFrameBorderSettings.shared.current : nil
+            let calm = exporting && (reduceEdgeMotion || FilmLabExportPreviewMotion.calmCheck)
+            let sheet = border.flatMap { border in
+                border.enabled ? fitSize(in: area, aspect: CGFloat(border.aspect(around: Double(max(aspect, 0.0001))))) : nil
+            } ?? bareFit
+            let inset = border?.previewInset(in: sheet) ?? 0
+            let fit = CGSize(width: sheet.width - 2 * inset, height: sheet.height - 2 * inset)
             let hundred = hundredZoom(fit: fit)
             let size = CGSize(width: fit.width * zoom, height: fit.height * zoom)
             let preparation = awaitingFoldPixels && !chromeMoving
@@ -237,6 +246,23 @@ struct DevelopCanvas: View {
                     .scaleEffect(x: size.width / max(1, requestSize.width), y: size.height / max(1, requestSize.height))
                     .frame(width: size.width, height: size.height)
                     .background {
+                        ZStack {
+                            if let border, !calm || border.enabled {
+                                Rectangle()
+                                    .fill(border.colour == .black ? Color.black : Color.white)
+                                    .frame(width: sheet.width * zoom, height: sheet.height * zoom)
+                                    .opacity(border.enabled ? 1 : 0)
+                                    .id(calm ? border : nil)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .transaction(value: border) {
+                            if calm { $0.animation = FilmLabExportPreviewMotion.crossfade }
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                    .background {
                         if (FilmLabSwitchStress.enabled || FilmLabChromeFoldProbe.enabled), allowsOriginalHold {
                             let made = developed ?? frame.shownDevelop
                             FilmLabStressMark(.picture, frame: frame.id,
@@ -247,6 +273,12 @@ struct DevelopCanvas: View {
                     .overlay {
                         if edgeNeeded || !flightOwnsPicture {
                             edgeMorph(area: area).frame(width: area.width, height: area.height)
+                                .scaleEffect(x: inset > 0 ? size.width / max(1, bareFit.width) : 1,
+                                             y: inset > 0 ? size.height / max(1, bareFit.height) : 1)
+                                .mask {
+                                    Rectangle().frame(width: inset > 0 ? size.width : area.width,
+                                                      height: inset > 0 ? size.height : area.height)
+                                }
                         }
                         if developed == nil, frame.shownDevelop == nil,
                            FilmLabSourceStatus.shared.isOffline(frame.picture.fileURL) {
@@ -405,6 +437,9 @@ struct DevelopCanvas: View {
                     .offset(x: x0, y: min(shown.maxY, area.height) - 2)
                     .allowsHitTesting(false)
             }
+            .transaction(value: border) {
+                if exporting && !calm { $0.animation = FilmLabExportPreviewMotion.near }
+            }
             // The area changed under the picture (the panel folded), or its
             // shape did (Original, a crop, a film edge on or off): what was
             // fitted stays fitted, what was zoomed stays inside.
@@ -426,7 +461,7 @@ struct DevelopCanvas: View {
             }
             .onChange(of: area) { _, now in
                 guard !chromeMoving else { return }
-                let f = fitSize(in: now)
+                let f = inset > 0 ? fit : fitSize(in: now)
                 withAnimation(.easeOut(duration: 0.2)) { offset = clamped(offset, zoom: zoom, fit: f, area: now) }
             }
             #if DEBUG
@@ -468,7 +503,7 @@ struct DevelopCanvas: View {
             // Past the preview's pixels: the render at full size, the part on screen of it.
             .task(id: DetailKey(zoom: zoom, offset: offset, area: requestArea, adjustments: edit.adjustments, layers: edit.layers, marks: detailMarks,
                                 ready: fullView?.state == .ready, moving: holding || pinchBase != nil || dragBase != nil,
-                                showsOriginal: displaysOriginal)) {
+                                showsOriginal: displaysOriginal, border: inset > 0 ? border : nil)) {
                 guard !holding, let fullView, pinchBase == nil, dragBase == nil else { return }
                 guard !displaysOriginal, zoom > max(previewOverFit(fit: fit), 1) * 1.02 else { fullView.unwant(); return }
                 try? await Task.sleep(nanoseconds: 120_000_000)
@@ -690,6 +725,7 @@ struct DevelopCanvas: View {
         var ready: Bool
         var moving: Bool
         var showsOriginal: Bool
+        var border: ExportRecipe.FrameBorder?
     }
 
     /// The label over the picture while the zoom waits on the full render.
@@ -759,11 +795,15 @@ struct DevelopCanvas: View {
                                                showsOriginal: !allowsOriginalHold && showsOriginal && !showsSplit, developed: developed))
     }
 
-    private func fitSize(in whole: CGSize) -> CGSize {
+    private func fitSize(in whole: CGSize, aspect sheetAspect: CGFloat? = nil) -> CGSize {
         // Mac (the owner, 2026-10-27): an even small inset round the picture at the fit — the library
         // viewer's 12 Mac points (its `pt(12)` on a Mac-point page), in this page's scene points.
         let inset = (12 * 10 / 9 / InterfaceScale.padTarget).rounded()
         let area = CGSize(width: max(whole.width - inset * 2, 1), height: max(whole.height - inset * 2, 1))
+        if let sheetAspect {
+            let width = min(area.width, area.height * sheetAspect)
+            return CGSize(width: width, height: width / sheetAspect)
+        }
         let a = max(aspect, 0.0001)
         return area.width / max(area.height, 1) > a
             ? CGSize(width: (area.height * a).rounded(), height: area.height)

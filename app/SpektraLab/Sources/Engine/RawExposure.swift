@@ -28,9 +28,13 @@ enum RawExposure {
     /// It also says whether the file's black is repaired (`LensResolution.rawBlack`, `RawBlack`): a found file's pedestal
     /// is added to Core Image's linear output, before anything reads the pixels.
     ///
-    /// Try the selected decoder first. A cancellation never starts the alternate decoder.
-    static func prepare(_ url: URL, settings: DecodeSettings, longEdge: Int?, lens: LensResolution? = nil) -> Prepared? {
-        let choice = RawDecoderChoice.current
+    /// An export keeps the decoder captured with its request, through a retry. Every open tries the selected decoder
+    /// first and then the other, as 2.8.0 did — except a speculative export decode (`noFallback`, speed10): it is the
+    /// selected decoder's or nothing, and the job then decodes in the foreground as it would have. A cancellation
+    /// never starts the alternate decoder.
+    static func prepare(_ url: URL, settings: DecodeSettings, longEdge: Int?, lens: LensResolution? = nil,
+                        exportDecoder: RawDecoderChoice? = nil, noFallback: Bool = false) -> Prepared? {
+        let choice = exportDecoder ?? RawDecoderChoice.current
         guard !LibRawDecode.isCancelled else { return nil }
         if choice == .libraw, let raw = LibRawDecode.prepare(url, settings: settings, longEdge: longEdge, lens: lens) {
             // Learn the System route now, off the main thread (Core Image's frame is already cached by the decode), so a
@@ -39,12 +43,12 @@ enum RawExposure {
                routes.withLock({ $0.byPath[url.standardizedFileURL.path]?.stamp }) != stamp { learn(url) }
             return raw
         }
-        guard !LibRawDecode.isCancelled else { return nil }
+        guard !noFallback, !LibRawDecode.isCancelled else { return nil }
         if let apple = apple(url, settings: settings, longEdge: longEdge, lens: lens) {
             if choice == .system { record(url, apple: true) }
             return apple
         }
-        guard choice == .system, !LibRawDecode.isCancelled else { return nil }
+        guard !noFallback, choice == .system, !LibRawDecode.isCancelled else { return nil }
         let raw = LibRawDecode.prepare(url, settings: settings, longEdge: longEdge, lens: lens)
         if raw != nil { record(url, apple: false) }
         return raw

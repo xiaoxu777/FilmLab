@@ -133,7 +133,8 @@ protocol FrameSource: AnyObject {
     /// canvas job whose word is not its open session's is opened again.
     func sourceKey(_ job: RenderJob) -> String
     func canDecodeAhead(_ job: RenderJob) -> Bool
-    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame
+    func exportDecodeStamp(_ id: UUID, priced: Bool, beside predecessor: UUID?) -> String?
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, helperOnly: Bool, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame
     /// The prints of this job's negative that are made after its own and cut
     /// into it: for each, that print's rows in wire names. Only the
     /// enlarger's live rows (`FilmParams.liveMutable`) — they leave the
@@ -182,7 +183,8 @@ extension FrameSource {
     /// One source a frame, for a host whose decode never changes.
     func sourceKey(_ job: RenderJob) -> String { "" }
     func canDecodeAhead(_ job: RenderJob) -> Bool { true }
-    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
+    func exportDecodeStamp(_ id: UUID, priced: Bool, beside predecessor: UUID?) -> String? { nil }
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, helperOnly: Bool, cancelled: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
         try decode(job, device: device)
     }
     /// One print a job, for a host with no pair to print.
@@ -234,9 +236,21 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
         let stopped = Locked(false)
         var result: Result<DecodedFrame, Error>?
         var seconds = 0.0
-        init(job: UUID) { self.job = job; done.enter() }
+        let stamp: String?
+        let bytes: UInt64
+        init(job: UUID, stamp: String? = nil, bytes: UInt64 = 0) {
+            self.job = job; self.stamp = stamp; self.bytes = bytes; done.enter()
+        }
     }
     private var ahead: [UUID: Ahead] = [:] // result/seconds protected by lock, then published through done
+    // The operation retains its slot while a dropped helper unwinds. Once consumed, the render
+    // owns the frame under its own reservation. Neither case needs a timer to return the bytes.
+    private weak var exportSlot: Ahead?
+    private var proxyDecoding = false
+    var exportDecodeReservation: (id: UUID, bytes: UInt64, stopping: Bool)? {
+        lock.lock(); defer { lock.unlock() }
+        return exportSlot.map { ($0.job, $0.bytes, $0.stopped.withLock { $0 }) }
+    }
     private let decodeSlots = DispatchSemaphore(value: DevicePolicy.current.limits.engineDecodePermits)
     private let aheadQueue: OperationQueue = {
         let q = OperationQueue(); q.name = "com.spektralab.engine.decode-ahead"
@@ -339,6 +353,12 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
                 let result = Result {
                     // A decode holding a permit can already be waiting for this ticket.
                     try withDecodePermit(until: .now()) {
+                        // A cancelled neighbour can still be unwinding when an export is offered.
+                        try lock.withLock {
+                            guard exportSlot == nil else { throw ProxyPrefetchSkip.decodeBusy }
+                            proxyDecoding = true
+                        }
+                        defer { lock.withLock { proxyDecoding = false } }
                         ticket.started()
                         return try autoreleasepool {
                             try FrameDecoder(device: device).prefetchProxy(ask, cancelled: { ticket.isCancelled })
@@ -353,39 +373,66 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
     #endif
 
     func decodeAhead(_ jobs: [RenderJob]) {
-        let limit = DevicePolicy.current.limits.speculativeDecodeSlots
-        guard limit > 0 else { return }
         for job in jobs where source.canDecodeAhead(job) {
-            lock.lock()
-            guard ahead[job.id] == nil, ahead.count < limit, !cancelled.contains(job.id) else { lock.unlock(); continue }
-            let slot = Ahead(job: job.id); ahead[job.id] = slot
-            lock.unlock()
-            aheadQueue.addOperation { [self, slot] in
-                let began = Self.now()
-                let result: Result<DecodedFrame, Error> = autoreleasepool {
-                    Result {
-                        guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
-                        return try withDecodePermit {
-                            guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
-                            try throwIfCancelled(job.id)
-                            return try source.decodeAhead(job, device: device, cancelled: { slot.stopped.withLock { $0 } })
-                        }
-                    }
-                }
-                lock.lock(); slot.result = result; slot.seconds = Self.since(began); lock.unlock()
-                slot.done.leave()
-            }
+            if job.kind == .export {
+                guard let stamp = source.exportDecodeStamp(job.id, priced: false, beside: nil) else { continue }
+                _ = startAhead(job, stamp: stamp)
+            } else { _ = startAhead(job) }
         }
     }
 
-    func dropAhead(_ jobID: UUID) {
-        lock.lock(); let slot = ahead.removeValue(forKey: jobID); lock.unlock()
-        // A dropped prefetch is still a valid queued intent. Its local token interrupts LibRaw
-        // without poisoning a later foreground decode of the same job with a global cancellation.
-        slot?.stopped.withLock { $0 = true }
+    func startExportDecode(_ job: RenderJob, after predecessor: UUID, bytes: UInt64) -> Bool {
+        guard source.exportDecodeStamp(predecessor, priced: true, beside: nil) != nil,
+              let stamp = source.exportDecodeStamp(job.id, priced: true, beside: predecessor) else { return false }
+        return startAhead(job, stamp: stamp, bytes: bytes)
     }
 
-    private func takeAhead(_ jobID: UUID) -> (frame: DecodedFrame, seconds: Double, wait: Double)? {
+    private func startAhead(_ job: RenderJob, stamp: String? = nil, bytes: UInt64 = 0) -> Bool {
+        lock.lock()
+        guard exportSlot == nil, ahead[job.id] == nil, ahead.count < DevicePolicy.current.limits.speculativeDecodeSlots,
+              !cancelled.contains(job.id), bytes == 0 || (!proxyDecoding && ahead.isEmpty && aheadQueue.operationCount == 0)
+        else { lock.unlock(); return false }
+        let slot = Ahead(job: job.id, stamp: stamp, bytes: bytes)
+        ahead[job.id] = slot
+        if bytes > 0 { exportSlot = slot }
+        lock.unlock()
+        aheadQueue.addOperation { [self, slot] in
+            let began = Self.now()
+            var result: Result<DecodedFrame, Error>? = autoreleasepool {
+                Result {
+                    guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
+                    return try withDecodePermit {
+                        guard !slot.stopped.withLock({ $0 }) else { throw EngineError.cancelled }
+                        try throwIfCancelled(job.id)
+                        if let stamp = slot.stamp, source.exportDecodeStamp(job.id, priced: slot.bytes > 0, beside: nil) != stamp {
+                            throw EngineError.resource("the offered source changed")
+                        }
+                        return try source.decodeAhead(job, device: device, helperOnly: slot.bytes > 0, cancelled: { slot.stopped.withLock { $0 } })
+                    }
+                }
+            }
+            lock.lock()
+            if slot.stopped.withLock({ $0 }) {
+                if ahead[job.id] === slot { ahead[job.id] = nil }
+            } else { slot.result = result }
+            result = nil // A stopped decode gives its buffer back before a waiting foreground retry wakes.
+            slot.seconds = Self.since(began)
+            slot.done.leave()
+            lock.unlock()
+        }
+        return true
+    }
+
+    func dropAhead(_ jobID: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        guard let slot = ahead[jobID] else { return }
+        slot.stopped.withLock { $0 = true }
+        // A foreground open arriving during cancellation must join the same helper before retrying.
+        // An unconsumed stopped slot retires itself when its decode pool has drained.
+        if slot.result != nil { slot.result = nil; ahead[jobID] = nil }
+    }
+
+    private func takeAhead(_ jobID: UUID) throws -> (frame: DecodedFrame, seconds: Double, wait: Double)? {
         lock.lock(); let slot = ahead[jobID]; lock.unlock()
         guard let slot else { return nil }
         let began = Self.now(); slot.done.wait(); let waited = Self.since(began)
@@ -393,7 +440,9 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
         if ahead[jobID] === slot { ahead[jobID] = nil }
         let result = slot.result, seconds = slot.seconds
         lock.unlock()
-        if !slot.stopped.withLock({ $0 }), case .success(let frame)? = result { return (frame, seconds, waited) }
+        try throwIfCancelled(jobID) // Batch stop or removal while waiting for this decode.
+        if !slot.stopped.withLock({ $0 }), case .success(let frame)? = result,
+           slot.stamp == nil || source.exportDecodeStamp(jobID, priced: slot.bytes > 0, beside: nil) == slot.stamp { return (frame, seconds, waited) }
         return nil
     }
 
@@ -733,7 +782,7 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
         // The open session only while its source is still this job's: another
         // white balance of a RAW, or another cut of the picture for a film
         // edge, is other pixels, and the frame is opened again for them.
-        let sourceKey = source.sourceKey(job)
+        let sourceKey = oneShot ? "" : source.sourceKey(job)
         if !oneShot, var e = editing, e.frame == job.frameID, e.source == sourceKey {
             session = e.session
             let now = source.params(job)
@@ -947,7 +996,7 @@ final class SpkEngine: DevelopEngine, EdgeOnlyJobPricing, @unchecked Sendable {
         // borrows it for the call and keeps its own 3-channel source.
         try autoreleasepool {
             let t = Self.now()
-            let ahead = takeAhead(job.id)
+            let ahead = try takeAhead(job.id)
             let frame = try ahead?.frame ?? decodeNow(job)
             aheadSeconds = ahead?.seconds; aheadWait = ahead?.wait
             decodeSeconds = Self.since(t)

@@ -86,9 +86,11 @@ enum FinishedCut {
 
     /// A drawing of the picture's own depth and space: its own pixel layout
     /// where Core Graphics draws into that, else the nearest it does.
-    private static func context(like image: CGImage, width: Int, height: Int) -> CGContext? {
+    /// `keepsDepth` (the export border's paste): any depth Core Graphics draws into is kept, a float picture's too.
+    /// Without it, as every cut has always been: 16 stays 16, anything else is drawn at 8.
+    static func context(like image: CGImage, width: Int, height: Int, keepsDepth: Bool = false) -> CGContext? {
         let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3)!
-        let bits = image.bitsPerComponent == 16 ? 16 : 8
+        let bits = keepsDepth ? image.bitsPerComponent : (image.bitsPerComponent == 16 ? 16 : 8)
         let layouts: [UInt32] = [
             image.bitmapInfo.rawValue,
             bits == 16 ? CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue

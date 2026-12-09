@@ -73,6 +73,7 @@ final class ExportService {
         let credit = FilmLabExportCredit.saved()
         var recipe: ExportRecipe
         var items: [Item]
+        var platformPad: ExportPlatformPad? = nil
         var index = 0
         /// Where this batch's files are written. Nil for a batch that writes
         /// none (the snapshot harness's, the simulation's).
@@ -96,6 +97,8 @@ final class ExportService {
     /// What one frame's export is made of.
     struct Prepared {
         var plan: ExportPlan
+        var borderLayout: ExportFrameLayout?
+        var output: PixelSize { borderLayout?.output ?? plan.output }
         /// The recipe's size, or the preview copy's where that is all there is.
         var size: ExportRecipe.Size
         /// The file to decode; nil where there is none to read.
@@ -110,7 +113,8 @@ final class ExportService {
     @ObservationIgnored private var jobs: [UUID: LibraryFrame.ID] = [:]
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
-    @ObservationIgnored private var planned: (frame: LibraryFrame, size: ExportRecipe.Size, cap: Double, cropIsFrame: Bool, edgeBody: Int?, made: Prepared)?
+    @ObservationIgnored private var planned: (frame: LibraryFrame, size: ExportRecipe.Size, cap: Double, cropIsFrame: Bool,
+                                               edgeBody: Int?, border: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?, made: Prepared)?
     /// Settings' *Crop re-maps the frame* (`AppSettings.cropRemapsFrame`), set by the app's model: the
     /// film's size the plan follows the cut from is the one the develop page was sent
     /// (`FrameEdit.wireFilmFormatMM`), so an export is at the page's pitch.
@@ -197,7 +201,8 @@ final class ExportService {
 
     /// What `recipe` makes of `frame` on this device, worked out before
     /// anything is decoded.
-    func prepared(_ frame: LibraryFrame, _ recipe: ExportRecipe, ceiling: Double? = nil) -> Prepared {
+    func prepared(_ frame: LibraryFrame, _ recipe: ExportRecipe, ceiling: Double? = nil,
+                  platformPad: ExportPlatformPad? = nil) -> Prepared {
         let fromPreview = exportsPreview(frame)
         let size = fromPreview ? ExportRecipe.Size.preview : recipe.size
         // This device's ceiling: a long or short edge is held to it.
@@ -205,6 +210,7 @@ final class ExportService {
         let cropIsFrame = self.cropIsFrame()
         let edgeFilm = frame.usesEdgeOnly(frame.edit) ? film(frame) : nil
         if let planned, planned.frame == frame, planned.size == size, planned.cap == cap,
+           planned.border == recipe.frame, planned.platformPad == platformPad,
            planned.cropIsFrame == cropIsFrame, planned.edgeBody == edgeFilm?.ask.edgeRequest?.cameraSeed { return planned.made }
         let filmFormatMM = frame.isPair ? frame.edit.params.filmFormatMM
             : frame.edit.wireFilmFormatMM(photo: frame.originalSize, cropIsFrame: cropIsFrame)
@@ -225,23 +231,24 @@ final class ExportService {
         // A double exposure is made of photographs as a pair is, and asks the router too — never its guide's file.
         let source = frame.isComposite ? darkroom?.exportSource(frame)
             : frame.isDemo ? nil : (fromPreview ? nil : frame.developSource) ?? frame.picture.fileURL
-        let plan: ExportPlan
-        if frame.usesEdgeOnly(frame.edit), ask.film?.edgeRequest == nil {
-            plan = ExportPlan.edgeOnly(ask, layout: { _ in nil })
-        } else {
-            plan = ExportPlan.make(ask, canvas: canvas)
+        let framed = ExportPlan.framed(size: size, frame: recipe.frame, platformPad: platformPad) { renderSize in
+            ask.size = renderSize
+            if frame.usesEdgeOnly(frame.edit), ask.film?.edgeRequest == nil {
+                return ExportPlan.edgeOnly(ask, layout: { _ in nil })
+            }
+            return ExportPlan.make(ask, canvas: canvas)
         }
-        let made = Prepared(plan: plan, size: size,
+        let made = Prepared(plan: framed.render, borderLayout: framed.layout, size: size,
                             source: source.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil },
                             isRAW: fromPreview ? false : frame.developsFromRAW, fromPreview: fromPreview)
-        planned = (frame, size, cap, cropIsFrame, edgeFilm?.ask.edgeRequest?.cameraSeed, made)
+        planned = (frame, size, cap, cropIsFrame, edgeFilm?.ask.edgeRequest?.cameraSeed, recipe.frame, platformPad, made)
         return made
     }
 
     /// The size a recipe makes from a frame on this device: the file's
     /// pixels. A frame in its film exports the film: the border is part of
     /// the file.
-    func outputSize(_ frame: LibraryFrame, _ recipe: ExportRecipe) -> PixelSize { prepared(frame, recipe).plan.output }
+    func outputSize(_ frame: LibraryFrame, _ recipe: ExportRecipe) -> PixelSize { prepared(frame, recipe).output }
 
     /// This device's cap, not the recipe, sets the file's size.
     func isCapped(_ frame: LibraryFrame, _ recipe: ExportRecipe) -> Bool { prepared(frame, recipe).plan.isCapped }
@@ -255,8 +262,9 @@ final class ExportService {
 
     // MARK: running
 
-    func start(_ frameIDs: [LibraryFrame.ID], recipe: ExportRecipe) {
+    func start(_ frameIDs: [LibraryFrame.ID], recipe: ExportRecipe, platformPad: ExportPlatformPad? = nil) {
         guard !frameIDs.isEmpty else { return }
+        let recipe = FilmLabFrameBorderSettings.shared.capture(recipe)
         stop()
         discardFiles()
         var taken = Set<String>()
@@ -264,17 +272,17 @@ final class ExportService {
         let today = Date()
         let items: [Item] = frameIDs.compactMap { id in
             guard let f = library.frame(id) else { return nil }
-            let made = prepared(f, recipe)
+            let made = prepared(f, recipe, platformPad: platformPad)
             // An original that cannot be read exports at the preview size, named as such.
             var r = recipe
             r.size = made.size
             let name = r.fileName(StockCatalog.shared.namingContext(originalName: f.stem, params: f.edit.params, date: today,
                                                                     variant: variantNumber(id)))
-            return Item(id: id, fileName: Self.free(name, among: &taken), size: made.plan.output, picture: f.picture,
-                        cappedFrom: made.plan.isCapped ? f.originalSize : nil, limit: limit(f, r))
+            return Item(id: id, fileName: Self.free(name, among: &taken), size: made.output, picture: f.picture,
+                        cappedFrom: made.plan.isCapped ? f.originalSize : nil, limit: made.plan.isCapped ? .device : nil)
         }
         guard !items.isEmpty else { return }
-        batch = Batch(recipe: recipe, items: items,
+        batch = Batch(recipe: recipe, items: items, platformPad: platformPad,
                       folder: wroteFiles ? Self.folder.appendingPathComponent(UUID().uuidString, isDirectory: true) : nil)
         worker = Task { [weak self] in await self?.run() }
     }
@@ -376,11 +384,39 @@ final class ExportService {
                     if let candidate { darkroom?.forget(candidate.job.id) }; return
                 }
                 guard var candidate else { continue }
+                let job = candidate.job, index = candidate.index
+                // Removal keeps a linked original readable. Check the row and catalog, including
+                // the actor turn that actually submits a flight held behind the preceding writer.
+                func stillInBatch() -> Bool {
+                    guard generation == token, let batch, batch.items.indices.contains(index),
+                          batch.items[index].id == job.frameID, library.frame(job.frameID) != nil else { return false }
+                    switch batch.items[index].state {
+                    case .waiting, .running: return true
+                    default: return false
+                    }
+                }
+                guard stillInBatch() else {
+                    scheduler.cancel(job.id)
+                    jobs[job.id] = nil
+                    darkroom?.forget(job.id)
+                    set(index, .notSaved("Nothing to develop it from"))
+                    continue
+                }
                 jobs[candidate.job.id] = candidate.frame.id
-                if !flights.isEmpty, !fits(candidate, beside: flights) { deferred = candidate; break }
-                let job = candidate.job
+                if !flights.isEmpty, !fits(candidate, beside: flights) {
+                    deferred = candidate
+                    if flights.count == 1, let current = flights.first, recipe.size == .full,
+                       allowsPipeline(candidate.frame), candidate.made.isRAW, current.made.isRAW {
+                        scheduler.offerExportDecode(candidate.job, after: current.job, currentOutput: current.made.plan.output)
+                    }
+                    break
+                }
                 candidate.outcome = Task { [weak self, scheduler] in
                     guard let self, !Task.isCancelled, self.generation == token else { return .cancelled }
+                    guard stillInBatch() else {
+                        scheduler.cancel(job.id)
+                        return .failed("Nothing to develop it from")
+                    }
                     scheduler.submit(job)
                     return await scheduler.outcome(of: job.id)
                 }
@@ -440,7 +476,8 @@ final class ExportService {
         guard !Task.isCancelled else { return nil }
         // Planned afresh: what the sheet planned may be of a file that was not here then.
         planned = nil
-        let made = prepared(frame, recipe)
+        let platformPad = batch?.platformPad
+        let made = prepared(frame, recipe, platformPad: platformPad)
         if frame.usesEdgeOnly(frame.edit), recipe.size == .full, made.fromPreview {
             set(i, .notSaved("Photo original disconnected"))
             return nil
@@ -491,6 +528,7 @@ final class ExportService {
                                     adjustments: frame.edit.editPassActs ? frame.edit.adjustments : nil,
                                     layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
                                     printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,
+                                    frame: recipe.frame, platformPad: platformPad, borderLayout: made.borderLayout, sizeLimit: recipe.size,
                                     hdrLayout: recipe.hdrLayoutInEffect)
             if allowsPipeline(frame), !made.fromPreview {
                 var reserve = scheduler.costModel.estimate(job, mode: .whole)

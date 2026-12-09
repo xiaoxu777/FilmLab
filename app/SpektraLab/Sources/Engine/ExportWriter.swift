@@ -86,6 +86,10 @@ struct ExportOrder: Equatable, Sendable {
     /// A slide's Enable HDR (`HDRGain`): its map is the ratio of a second rendition of the
     /// frame at this headroom over its own; the session's curve when that rendition cannot be made. Nil: none.
     var slideHeadroom: Double? = nil
+    var frame: ExportRecipe.FrameBorder? = nil
+    var platformPad: ExportPlatformPad? = nil
+    var borderLayout: ExportFrameLayout? = nil
+    var sizeLimit: ExportRecipe.Size = .full
     /// How the file carries its map (RFC-046): the recipe's `hdrLayoutInEffect`. Nothing without a map.
     var hdrLayout: ExportRecipe.HDRLayout = .iso
 }
@@ -423,6 +427,108 @@ enum ExportWriter {
 }
 
 #if canImport(UIKit)
+/// The base and its gain map use the same sheet and fit. At full size the picture lands on integer pixels.
+private struct ExportFrameSheet {
+    let layout: ExportFrameLayout
+    let frameLevel: CGFloat
+    let barLevel: CGFloat
+
+    init(layout: ExportFrameLayout, order: ExportOrder) {
+        self.layout = layout
+        frameLevel = order.frame?.colour == .black ? 0 : 1
+        let hasBars = layout.frame.minX > 0 || layout.frame.minY > 0
+        barLevel = hasBars ? (order.platformPad?.colour == .black ? 0 : 1) : frameLevel
+    }
+
+    func image(_ image: CGImage) throws -> CGImage {
+        try compose(image, frame: frameLevel, bars: barLevel)
+    }
+
+    private func compose(_ image: CGImage, frame: CGFloat, bars: CGFloat) throws -> CGImage {
+        func context(_ size: PixelSize) throws -> CGContext {
+            guard let ctx = FinishedCut.context(like: image, width: size.width, height: size.height, keepsDepth: true) else {
+                throw ExportWriter.Failure.write("no room for the export border")
+            }
+            ctx.setBlendMode(.copy)
+            return ctx
+        }
+
+        func fill(_ rect: CGRect, with level: CGFloat, in ctx: CGContext) throws {
+            guard let space = ctx.colorSpace,
+                  let ink = CGColor(colorSpace: space, components: Array(repeating: level, count: space.numberOfComponents) + [1]) else {
+                throw ExportWriter.Failure.write("invalid border colour")
+            }
+            ctx.setFillColor(ink)
+            ctx.fill(rect)
+        }
+
+        let picture = layout.picture
+        let sheet = CGRect(x: 0, y: 0, width: layout.sheet.width, height: layout.sheet.height)
+        let wholePicture = picture.width == CGFloat(image.width) && picture.height == CGFloat(image.height)
+        let ctx: CGContext
+        if wholePicture {
+            ctx = try context(layout.sheet)
+            try fill(sheet, with: bars, in: ctx)
+            if frame != bars { try fill(layout.frame, with: frame, in: ctx) }
+
+            // Preserve the picture's exact samples. A cropped provider can keep its parent's stride
+            // and have no padding after the last row. Top and bottom insets are equal.
+            let pixelBytes = image.bitsPerPixel / 8
+            let row = image.width * pixelBytes
+            if ctx.bitmapInfo == image.bitmapInfo, ctx.bitsPerPixel == image.bitsPerPixel,
+               image.bitsPerPixel % 8 == 0, image.decode == nil, let target = ctx.data,
+               let source = image.dataProvider?.data,
+               CFDataGetLength(source) >= (image.height - 1) * image.bytesPerRow + row,
+               let sourceBytes = CFDataGetBytePtr(source) {
+                let origin = target + Int(picture.minY) * ctx.bytesPerRow + Int(picture.minX) * pixelBytes
+                for y in 0..<image.height {
+                    memcpy(origin + y * ctx.bytesPerRow, sourceBytes + y * image.bytesPerRow, row)
+                }
+            } else {
+                ctx.interpolationQuality = .none
+                ctx.draw(image, in: picture)
+            }
+            if layout.output != layout.sheet {
+                guard let padded = ctx.makeImage() else { throw ExportWriter.Failure.write("could not make the export border") }
+                let fitted = try context(layout.output)
+                try fill(CGRect(x: 0, y: 0, width: layout.output.width, height: layout.output.height), with: bars, in: fitted)
+                fitted.interpolationQuality = .high
+                fitted.draw(padded, in: sheet.applying(layout.fitTransform))
+                guard let result = fitted.makeImage() else { throw ExportWriter.Failure.write("could not fit the bordered picture") }
+                return result
+            }
+        } else {
+            // A device-limited edge-only render can arrive smaller. Place it directly in the
+            // same final rectangle instead of enlarging it to the planning size and shrinking it again.
+            ctx = try context(layout.output)
+            try fill(CGRect(x: 0, y: 0, width: layout.output.width, height: layout.output.height), with: bars, in: ctx)
+            if frame != bars { try fill(layout.frame.applying(layout.fitTransform), with: frame, in: ctx) }
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: layout.pictureOutput)
+        }
+        guard let result = ctx.makeImage() else { throw ExportWriter.Failure.write("could not make the export border") }
+        return result
+    }
+
+    func gainMap(_ attachment: HDRGainMap.Attachment, matching image: CGImage) throws -> HDRGainMap.Attachment {
+        let map = attachment.map
+        // Export gain maps are full-resolution, with one code for each base pixel.
+        guard map.subsample == 1, map.width == image.width, map.height == image.height,
+              map.codes.count == map.width * map.height,
+              let provider = CGDataProvider(data: map.codes as CFData),
+              let gray = CGImage(width: map.width, height: map.height, bitsPerComponent: 8, bitsPerPixel: 8,
+                                 bytesPerRow: map.width, space: CGColorSpaceCreateDeviceGray(),
+                                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: provider,
+                                 decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw ExportWriter.Failure.write("gain map does not match the delivered picture")
+        }
+        let neutral = CGFloat(HDRGainMap.code(0, headroom: attachment.headroom)) / 255
+        let padded = try compose(gray, frame: neutral, bars: neutral)
+        guard let codes = HDRGain.map(of: padded) else { throw ExportWriter.Failure.write("could not read the bordered gain map") }
+        return .init(map: codes, headroom: attachment.headroom)
+    }
+}
+
 protocol ImageEncodingWork: AnyObject, Sendable {
     var reservedBytes: UInt64 { get }
     func perform()
@@ -434,6 +540,7 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
     private var image: CGImage?
     private let order: ExportOrder
     private let map: HDRGainMap.Attachment?
+    private let borderSheet: ExportFrameSheet?
     let reservedBytes: UInt64
     private let lock = NSLock()
     private let done = DispatchGroup()
@@ -444,7 +551,16 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
     private var retryable = false
     init(image: CGImage, order: ExportOrder, map: HDRGainMap.Attachment?) {
         self.image = image; self.order = order; self.map = map
-        reservedBytes = UInt64(image.bytesPerRow * image.height) * 3 + UInt64(map?.map.codes.count ?? 0) * 2 + (64 << 20)
+        let sourceBytes = UInt64(image.bytesPerRow * image.height)
+        var bytes = sourceBytes * 3 + UInt64(map?.map.codes.count ?? 0) * 2 + (64 << 20)
+        borderSheet = order.borderLayout.map { ExportFrameSheet(layout: $0, order: order) }
+        if let layout = order.borderLayout {
+            let fullPicture = layout.picture.width == CGFloat(image.width) && layout.picture.height == CGFloat(image.height)
+            let size = fullPicture ? layout.sheet : layout.output
+            let pixels = UInt64(size.width * size.height)
+            bytes += pixels * UInt64(image.bitsPerPixel / 8) * 3 + (map == nil ? 0 : 2 * pixels)
+        }
+        reservedBytes = bytes
         done.enter()
     }
     func cancel() {
@@ -488,16 +604,22 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
             lock.lock(); let stopped = cancelled; lock.unlock()
             guard !stopped, let image else { return .failed("Stopped") }
             do {
+                var base = image
+                var attachment = map
+                if let borderSheet {
+                    base = try borderSheet.image(image)
+                    if let map { attachment = try borderSheet.gainMap(map, matching: image) }
+                }
                 let written: ExportWriter.Written
                 do {
-                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
-                                                     metadataFrom: order.metadataFrom, gainMap: map, layout: order.hdrLayout, credit: order.credit)
-                } catch where map != nil {
-                    written = try ExportWriter.write(image, format: order.format, quality: order.quality, to: order.url,
+                    written = try ExportWriter.write(base, format: order.format, quality: order.quality, to: order.url,
+                                                     metadataFrom: order.metadataFrom, gainMap: attachment, layout: order.hdrLayout, credit: order.credit)
+                } catch where attachment != nil && borderSheet == nil {
+                    written = try ExportWriter.write(base, format: order.format, quality: order.quality, to: order.url,
                                                      metadataFrom: order.metadataFrom, credit: order.credit)
                 }
                 #if DEBUG
-                if let map, written.hdr != nil { HDRGainMap.exportWitness?(written.url, map) }
+                if let attachment, written.hdr != nil { HDRGainMap.exportWitness?(written.url, attachment) }
                 #endif
                 Log.note(.export, "file encoded", ["write_s": written.seconds, "phases": written.phases, "hdr": written.hdr ?? "none"])
                 Logger(subsystem: "com.spektralab.mac", category: "export").info("encoded \(self.order.url.lastPathComponent, privacy: .public) in \(written.seconds) s")

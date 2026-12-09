@@ -71,15 +71,25 @@ enum LibRawDecode {
     }
 
     struct FileStamp: Equatable {
-        let bytes: Int, modified: Date
+        let device: dev_t, inode: ino_t, bytes: off_t
+        let modifiedSeconds, modifiedNanos, changedSeconds, changedNanos: Int
+        var word: String { "\(device):\(inode):\(bytes):\(modifiedSeconds):\(modifiedNanos):\(changedSeconds):\(changedNanos)" }
         init?(_ file: URL) {
-            // A fresh URL avoids Foundation's per-instance resource-value cache.
-            let fresh = URL(fileURLWithPath: file.path)
-            guard let stat = try? fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  let bytes = stat.fileSize, let modified = stat.contentModificationDate else { return nil }
-            self.bytes = bytes
-            self.modified = modified
+            // Follow a linked original. One stat sees the identity and both nanosecond clocks together.
+            var s = stat()
+            guard stat(file.path, &s) == 0 else { return nil }
+            device = s.st_dev; inode = s.st_ino; bytes = s.st_size
+            modifiedSeconds = s.st_mtimespec.tv_sec; modifiedNanos = s.st_mtimespec.tv_nsec
+            changedSeconds = s.st_ctimespec.tv_sec; changedNanos = s.st_ctimespec.tv_nsec
         }
+    }
+
+    static func hasTemporarySpace(for size: PixelSize) -> Bool {
+        guard size.width > 0, size.height > 0,
+              let free = try? FileManager.default.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+              free > 256 << 20 else { return false }
+        // Keep 256 MiB free beside the actual helper output. Division also bounds malformed dimensions.
+        return size.width <= (free - (256 << 20)) / 16 / size.height
     }
 
     private static let headers = Locked<[String: (stamp: FileStamp, header: Header?)]>([:])

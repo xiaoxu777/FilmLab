@@ -144,6 +144,7 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
         /// What the picture is made from (`DevelopStamp`).
         var stamp: String
         var purpose: Purpose
+        var exportDecoder: RawDecoderChoice? = nil
         var keepAdmission: ExportEncodingAdmission? = nil
         /// App-side scan captured with this request, never looked up from a photo that may have
         /// changed while its job waited. Nil means no scan finish (cards and edge-less renders).
@@ -210,6 +211,8 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
         /// Whether the engine draws the film round the frame: the canvas is
         /// then the film, and a pair's frames are where its gates are.
         var wearsFilm: Bool { wire["overscan_active"] == .bool(true) }
+
+        var canDecodeAhead: Bool { base == nil && piece == nil && strip == nil && digital == nil }
 
         /// What the frame's pixels are made of, as a word: the file, how it is
         /// decoded and how the host cuts it. The decode's settings change a
@@ -307,9 +310,10 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
 
     // MARK: the requests (any thread)
 
-    func register(_ jobID: UUID, _ request: Request) {
+    @MainActor func register(_ jobID: UUID, _ request: Request) {
         lock.lock()
         var prepared = request
+        if case .export = request.purpose { prepared.exportDecoder = RawDecoderChoice.current }
         prepared.sourceGeneration = request.strip?.generation ?? feeds[request.frameID]?.source.generation
         requests[jobID] = prepared
         if case .keep = prepared.purpose { latestKeep[prepared.frameID] = jobID }
@@ -487,20 +491,39 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
     }
 
     func decode(_ job: RenderJob, device: MTLDevice) throws -> DecodedFrame {
-        try decodeAhead(job, device: device, cancelled: { false })
+        try decodeFrame(job, device: device, speculative: false, helperOnly: false, cancelled: { false })
     }
 
-    func decodeAhead(_ job: RenderJob, device: MTLDevice, cancelled asked: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
+    func decodeAhead(_ job: RenderJob, device: MTLDevice, helperOnly: Bool, cancelled asked: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
+        try decodeFrame(job, device: device, speculative: true, helperOnly: helperOnly, cancelled: asked)
+    }
+
+    private func decodeFrame(_ job: RenderJob, device: MTLDevice, speculative: Bool, helperOnly: Bool,
+                             cancelled asked: @escaping @Sendable () -> Bool) throws -> DecodedFrame {
         // Each ahead slot cancels its own helper without marking a still-queued job cancelled.
         let cancelledJob = cancelled(job)
         let stop: @Sendable () -> Bool = { asked() || cancelledJob() }
         guard let r = request(job.id) else { throw EngineError.failed("no frame was handed over for this job") }
+        if speculative, r.isRAW, r.exportDecoder == .libraw {
+            // The helper writes float RGBA on the temp volume, even for a linked original on another disk.
+            let size = LibRawDecode.cancellable(stop) { LibRawDecode.header(r.source)?.size }
+            guard !stop() else { throw EngineError.cancelled }
+            guard let size, LibRawDecode.hasTemporarySpace(for: size) else {
+                throw EngineError.resource("not enough temporary space for the offered RAW decode")
+            }
+        }
+        if helperOnly {
+            // A linked original can be replaced between preparing the export and starting its helper.
+            guard let size = LibRawDecode.appleSize(r.source), let priced = job.original,
+                  max(size.width, size.height) == priced.longEdge, min(size.width, size.height) == priced.shortEdge
+            else { throw EngineError.resource("the RAW no longer matches the offered decode") }
+        }
         if let edge = r.edgeOnly {
             guard let photo = r.digital else { throw EngineError.failed("Missing digital photo geometry") }
             return try edge.exposure(source: r.source, photo: photo, decode: r.decode, device: device, cancelled: stop)
         }
         // Decode-ahead may overlap this call; each invocation owns its mutable CIContext/cache.
-        let decoder = FrameDecoder(device: device)
+        let decoder = FrameDecoder(device: device, exportDecoder: r.exportDecoder, noFallback: speculative && r.exportDecoder != nil)
         #if targetEnvironment(macCatalyst)
         if job.kind.isCanvas { try ProxyPrefetchTicket.wait(for: r.proxy?.url, foreground: true, frame: job.frameID, cancelled: stop) }
         #endif
@@ -771,9 +794,29 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
         return h
     }
 
+    func exportDecodeStamp(_ id: UUID, priced: Bool, beside predecessor: UUID?) -> String? {
+        guard let r = request(id), case .export(let order) = r.purpose, let decoder = r.exportDecoder,
+              let stamp = LibRawDecode.FileStamp(r.source) else { return nil }
+        if priced {
+            guard order.sizeLimit == .full,
+                  order.frame?.enabled != true, !order.gainMap, order.slideHeadroom == nil,
+                  r.isRAW, r.source.pathExtension.lowercased() == "3fr", r.longEdge == nil, r.proxy == nil,
+                  r.canDecodeAhead, r.watermarks.isEmpty, r.edgeOnly == nil,
+                  decoder == .libraw, LibRawDecode.isAvailable else { return nil }
+        }
+        if let predecessor {
+            if let kept = r.fullRender, FileManager.default.fileExists(atPath: kept.url.path) { return nil }
+            // Only this flight's writer was priced. Another retained export or preview gets the lane first.
+            lock.lock(); defer { lock.unlock() }
+            guard !encoding.contains(where: { $0.key != predecessor && ($0.value.result == nil || $0.value.needsSerialRetry) }),
+                  !previewWrites.values.contains(where: { $0.result == nil }) else { return nil }
+        }
+        // The job ID owns an immutable source, edit, cut and decoder. Only the file can change.
+        return "\(decoder.rawValue)|\(r.source.path)|\(stamp.word)"
+    }
+
     func canDecodeAhead(_ job: RenderJob) -> Bool {
-        guard let r = request(job.id) else { return false }
-        return r.base == nil && r.piece == nil && r.strip == nil && r.digital == nil
+        request(job.id)?.canDecodeAhead == true
     }
 
     func sourceKey(_ job: RenderJob) -> String {

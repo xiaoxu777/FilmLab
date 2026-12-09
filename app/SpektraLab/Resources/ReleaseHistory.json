@@ -1,5 +1,40 @@
 [
   {
+    "version": "2.8.1",
+    "build": "7",
+    "date": "2026-12-09",
+    "notes": {
+      "zh-Hans": [
+        "新增「四周加边」：导出时给照片四边加一样宽的白边或黑边",
+        "原来的「加白边」改名为「补白成比例」，「加黑边」改名为「补黑成比例」",
+        "批量导出更快；FilmLab 在后台时导出不会停",
+        "换下一张照片更快",
+        "修复：小红书笔记预览下面多出别的帖子"
+      ],
+      "zh-Hant": [
+        "新增「四周加邊」：匯出時為照片四邊加上同寬的白邊或黑邊",
+        "原本的「加白邊」改名為「補白成比例」，「加黑邊」改名為「補黑成比例」",
+        "批次匯出更快；FilmLab 在背景時匯出不會停",
+        "換下一張照片更快",
+        "修正：小紅書筆記預覽下方多出其他貼文"
+      ],
+      "en": [
+        "New Border All Around: add a white or black border of the same width on all four sides when exporting.",
+        "Add a White Border is now Pad to Ratio with White, and Add a Black Border is now Pad to Ratio with Black.",
+        "Batch export is faster, and exports keep going while FilmLab is in the background.",
+        "Moving to the next photo is faster.",
+        "Fixed: the Xiaohongshu note preview showed other posts below the note."
+      ],
+      "ja": [
+        "「四辺にフチ」を追加：書き出し時に、写真の四辺に同じ幅の白または黒のフチを付けます。",
+        "これまでの白フチ・黒フチは「白で比率に合わせる」「黒で比率に合わせる」に名前が変わりました。",
+        "一括書き出しが速くなりました。FilmLab がバックグラウンドでも書き出しは止まりません。",
+        "次の写真への切り替えが速くなりました。",
+        "修正：小紅書のノートプレビューで、下に別の投稿が表示されていた問題"
+      ]
+    }
+  },
+  {
     "version": "2.8.0",
     "build": "6",
     "date": "2026-12-03",

@@ -18,18 +18,19 @@
 //  control beside it would be a second way to say the same thing.
 //
 //  **Every size develops again from the original.** An export is never an
-//  upscaled preview: the size named here is the size the engine renders, and
-//  when the original cannot be read (its disk is unplugged) the only size on
+//  upscaled preview. A bordered export applies the size to the finished sheet.
+//  When the original cannot be read (its disk is unplugged) the only size on
 //  offer is the preview copy's, named as that (F4), with the file's name saying
 //  so. A reduced render is never labelled full (AGENTS.md).
 
+import CoreGraphics
 import Foundation
 
 struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
     /// The keys as they are written: renaming a property must not move its key.
     enum CodingKeys: String, CodingKey {
         case id = "id", title = "title", format = "format", size = "size", colour = "colour", quality = "quality",
-            destination = "destination", naming = "naming"
+            destination = "destination", naming = "naming", frame = "frame"
     }
     enum Format: String, Codable, CaseIterable, Sendable {
         case jpeg = "JPEG", heif = "HEIF", png = "PNG", tiff = "TIFF"
@@ -137,6 +138,36 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// Width in whole percent of the finished picture's short edge. An explicit off value
+    /// lets a batch keep its choice even if the controls change while later frames are rendering.
+    struct FrameBorder: Codable, Hashable, Sendable {
+        enum Colour: String, Codable, CaseIterable, Sendable { case white, black }
+        var enabled = true
+        var percent = 6
+        var colour: Colour = .white
+        var fraction: Double { enabled ? Double(percent.clamped(to: 1...25)) / 100 : 0 }
+
+        func inset(for picture: PixelSize) -> Int {
+            enabled ? Int((Double(picture.shortEdge) * Double(percent.clamped(to: 1...25)) / 100).rounded()) : 0
+        }
+
+        func sheet(for picture: PixelSize) -> PixelSize {
+            let margin = 2 * inset(for: picture)
+            return PixelSize(width: picture.width + margin, height: picture.height + margin)
+        }
+
+        func aspect(around pictureAspect: Double) -> Double {
+            let margin = 2 * fraction * min(pictureAspect, 1)
+            return (pictureAspect + margin) / (1 + margin)
+        }
+
+        func previewInset(in sheet: CGSize) -> CGFloat {
+            let fraction = CGFloat(self.fraction)
+            return min(sheet.width, sheet.height) * fraction / (1 + 2 * fraction)
+        }
+    }
+
+    var frame: FrameBorder? = nil
     var id = UUID()
     /// The name it was saved under. Nil is a recipe named for what it makes.
     var title: String? = nil
@@ -177,7 +208,7 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
     /// Whether two recipes make the same file in the same place, whatever
     /// they are called.
     func sameSettings(as other: ExportRecipe) -> Bool {
-        format == other.format && size == other.size && colour == other.colour
+        format == other.format && size == other.size && colour == other.colour && frame == other.frame
             && (!format.takesQuality || quality == other.quality) && destination == other.destination
             && naming.chosen == other.naming.chosen && naming.separator == other.naming.separator
     }
@@ -300,6 +331,72 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
     /// The file's name for a frame, as the recipe's naming makes it: "_DSC0061_Portra_400_Portra_Endura.jpg".
     /// The preview size's mark goes after the parts.
     func fileName(_ context: Naming.Context) -> String { fileName(stem: naming.stem(context)) }
+}
+
+/// A platform's allowed aspect ratios and the colour of the paper outside the frame.
+struct ExportPlatformPad: Equatable, Sendable {
+    let fits: ClosedRange<Double>
+    let colour: ExportRecipe.FrameBorder.Colour
+}
+
+/// Integer placement on the full sheet, followed by one centred fit for both the base and gain map.
+struct ExportFrameLayout: Equatable, Sendable {
+    let sheet: PixelSize
+    let frame: CGRect
+    let picture: CGRect
+    let output: PixelSize
+
+    static func platformSheet(for picture: PixelSize, fits: ClosedRange<Double>) -> PixelSize? {
+        let w = picture.width, h = picture.height
+        guard w > 0, h > 0 else { return nil }
+        let a = picture.aspect
+        func margin(_ need: Int) -> Int { ((need + 1) / 2 + 15) / 16 * 16 }
+        if a > fits.upperBound * 1.01 {
+            return PixelSize(width: w, height: h + 2 * margin(Int((Double(w) / fits.upperBound).rounded(.up)) - h))
+        }
+        if a < fits.lowerBound / 1.01 {
+            return PixelSize(width: w + 2 * margin(Int((Double(h) * fits.lowerBound).rounded(.up)) - w), height: h)
+        }
+        return nil
+    }
+
+    static func make(picture: PixelSize, frame border: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?,
+                     limit: ExportRecipe.Size) -> Self? {
+        guard picture.width > 0, picture.height > 0 else { return nil }
+        let framed = border?.sheet(for: picture) ?? picture
+        let sheet = platformPad.flatMap { platformSheet(for: framed, fits: $0.fits) } ?? framed
+        guard sheet != picture else { return nil }
+        let x = (sheet.width - framed.width) / 2, y = (sheet.height - framed.height) / 2
+        let inset = (framed.width - picture.width) / 2
+        var out = sheet
+        switch limit {
+        case .full, .preview: break
+        case .longEdge(let edge): out = sheet.scaled(toLongEdge: edge)
+        case .shortEdge(let edge): out = sheet.scaled(toShortEdge: edge)
+        case .megapixels(let mp):
+            if mp.isFinite, mp > 0, sheet.megapixels > mp {
+                out = sheet.scaled(toMegapixels: mp)
+                // Rounding both axes can put the sheet a partial row over budget.
+                if out.width >= out.height {
+                    out.width = min(out.width, Int(mp * 1_000_000 / Double(max(1, out.height))))
+                } else {
+                    out.height = min(out.height, Int(mp * 1_000_000 / Double(max(1, out.width))))
+                }
+            }
+        }
+        return Self(sheet: sheet, frame: CGRect(x: x, y: y, width: framed.width, height: framed.height),
+                    picture: CGRect(x: x + inset, y: y + inset, width: picture.width, height: picture.height),
+                    output: PixelSize(width: max(1, out.width), height: max(1, out.height)))
+    }
+
+    var fitTransform: CGAffineTransform {
+        let scale = min(CGFloat(output.width) / CGFloat(sheet.width), CGFloat(output.height) / CGFloat(sheet.height))
+        return CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                 tx: (CGFloat(output.width) - CGFloat(sheet.width) * scale) / 2,
+                                 ty: (CGFloat(output.height) - CGFloat(sheet.height) * scale) / 2)
+    }
+
+    var pictureOutput: CGRect { picture.applying(fitTransform) }
 }
 
 // MARK: - naming
@@ -469,6 +566,7 @@ extension ExportRecipe {
         colour = (try? c.decode(Colour.self, forKey: .colour)) ?? colour
         quality = ((try? c.decode(Int.self, forKey: .quality)) ?? quality).clamped(to: 1...100)
         destination = (try? c.decode(Destination.self, forKey: .destination)) ?? destination
+        frame = try? c.decodeIfPresent(FrameBorder.self, forKey: .frame)
         naming = (try? c.decode(Naming.self, forKey: .naming)) ?? naming
     }
 
@@ -477,6 +575,7 @@ extension ExportRecipe {
     /// recipes written back the same), and a build before it reads one that has it, leaving the key.
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(frame, forKey: .frame)
         try c.encode(id, forKey: .id)
         try c.encodeIfPresent(title, forKey: .title)
         try c.encode(format, forKey: .format)

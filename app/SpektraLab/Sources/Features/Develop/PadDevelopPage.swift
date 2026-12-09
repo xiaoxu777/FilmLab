@@ -273,16 +273,50 @@ extension DevelopWorkspace {
         if navigation.panelFolded { session.pageNavigation.panelFolded = false }
     }
 
+    #if targetEnvironment(macCatalyst)
+    private var opensBeforeSelection: Bool { filmLabMode == .develop && model.darkroom.makesPictures }
+    #endif
+
+    private func switchFromBar(to id: LibraryFrame.ID) {
+        #if targetEnvironment(macCatalyst)
+        // A warm strip click calls the bar synchronously from developWatch's selection onChange.
+        // Move the whole switch out of that update, so submission still precedes pad.select.
+        // A frame with a kept canvas asks nothing early (`switchFrame`), so it needs no hop: the hop cost a revisit ~35 ms.
+        if opensBeforeSelection {
+            guard pad != nil, id != frame.id, let target = model.library.frame(id) else { return }
+            let edge = DevelopWorkspace.openingShowsFilmEdge(surface: navigation.surface, step: navigation.step)
+            let shown = OpenFrameSession.shownEdit(model.openSession(id)?.edit ?? target.edit, showsFilmEdge: edge)
+            if OpenFrameSession.cachedCanvas(for: target, edit: shown, darkroom: model.darkroom) != nil {
+                switchFrame(to: id, opensEarly: false)
+                return
+            }
+            queuedBarFrame = id
+            let selection = MacLibraryBrowser.shared.selection, path = router.path
+            DispatchQueue.main.async {
+                guard queuedBarFrame == id, MacShellBar.shared.develop?.owner == ObjectIdentifier(session),
+                      filmLabMode == .develop, router.path == path, MacShellPath.develop(path) != nil,
+                      MacLibraryBrowser.shared.selection == selection else { return }
+                switchFrame(to: id, opensEarly: true)
+            }
+            return
+        }
+        #endif
+        switchFrame(to: id)
+    }
+
     /// Another frame from the browser, the arrow keys or a variant made: this page's state goes with it.
     ///
     /// The page is kept and handed the next frame (2.4.0 A2b, `DevelopPane.switchSession`), unless something on it is
     /// held (`pageHolds`): then it is made again, as it was for every change of frame before. A number being typed
     /// is taken first, on this frame, as a click outside it takes it; 编辑历史 is this frame's and closes.
-    func switchFrame(to id: LibraryFrame.ID) {
+    func switchFrame(to id: LibraryFrame.ID, opensEarly: Bool? = nil) {
         #if DEBUG && SPK_ENGINE
         TransitionMarks.mark("switch")
         #endif
         guard let pad, id != frame.id else { return }
+        #if targetEnvironment(macCatalyst)
+        if queuedBarFrame != nil { queuedBarFrame = nil }
+        #endif
         MacKeyFocus.commitEditing?.finish()
         if case .history(frame.id)? = router.sheets.last { router.dismissSheet() }
         var remake = pageHolds
@@ -302,6 +336,16 @@ extension DevelopWorkspace {
         carried.decodeTool = navigation.decodeTool
         carried.effectsPage = effectsPage
         carried.panelFolded = navigation.panelFolded
+        #if targetEnvironment(macCatalyst)
+        if opensBeforeSelection, pad.current != id {
+            let (strip, next) = carried.enter(id, model: model)
+            next.pendingOpeningStrip = strip
+            carried.switchHold = DevelopSwitchHold(next)
+            // A frame back from its last visit already shows its kept canvas (`enter`); asking its develop before the page
+            // has drawn that hid it until the develop landed (speed10: revisit 217 → 304 ms). The pane asks it, as before.
+            if opensEarly ?? (next.developed == nil) { next.open() }
+        }
+        #endif
         // The Mac's strip is the window's browser (`MainWindowLayout`), not the filmstrip this page was
         // opened with: a picture clicked there is walked by these rows, whatever the carry was.
         // The next frame is drawn as it is, not animated to: the 图层 panel's height (`layersHeight`'s animation) and
@@ -427,7 +471,7 @@ extension DevelopWorkspace {
                     router.present(.export(exportIDs))
                 }
             },
-            open: { switchFrame(to: $0) })
+            open: { switchFromBar(to: $0) })
     }
 
     /// The page goes: its half of the bar with it — unless the next page has published already.

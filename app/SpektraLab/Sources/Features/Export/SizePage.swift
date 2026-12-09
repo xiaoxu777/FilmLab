@@ -35,6 +35,7 @@ struct ExportSizePage: View {
     let backTitle: String
     /// In a sheet: the sheet's grabber over the header, and `back` instead of a navigation pop.
     var inSheet = false
+    var frameBorder: ExportRecipe.FrameBorder? = nil
     var back: (() -> Void)? = nil
 
     @Environment(ExportService.self) private var exporter
@@ -259,8 +260,9 @@ struct ExportSizePage: View {
         let full = frames.prefix(24).map { f -> PixelSize in
             var r = ExportRecipe()
             r.size = .full
+            r.frame = frameBorder
             return exporter.outputSize(f, r)
-        } + frames.dropFirst(24).map(\.originalSize)
+        } + frames.dropFirst(24).map { frameBorder?.sheet(for: $0.originalSize) ?? $0.originalSize }
         return (full.map(\.longEdge).max() ?? 0, full.map(\.shortEdge).max() ?? 0)
     }
 
@@ -292,6 +294,7 @@ struct ExportSizePage: View {
         }
         var recipe = ExportRecipe()
         recipe.size = value
+        recipe.frame = frameBorder
         let original = frame.edit.filmEdge.effective ? L(", the original in its film") : L(", the original")
         let out = exporter.outputSize(frame, recipe)
         var words = out.text + Fmt.dot + Fmt.megapixels(out.megapixels)

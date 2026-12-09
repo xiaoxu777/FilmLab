@@ -296,6 +296,11 @@ final class OpenFrameSession {
     /// The pages working through this session: the develop page, and the Film
     /// Edge flow when it is presented over it. The last to leave closes it.
     @ObservationIgnored private var holders = 0
+    #if targetEnvironment(macCatalyst)
+    /// An early switch registers the strip before its canvas decode. The pane takes the strip,
+    /// or the last holder unregisters it if that selection never reaches a pane.
+    @ObservationIgnored var pendingOpeningStrip: StockStrip?
+    #endif
     /// The frame's original stays in Photos and is being brought here: the
     /// page's picture is asked for when it has come (`bring`).
     private var bringing: Task<Void, Never>?
@@ -558,6 +563,8 @@ final class OpenFrameSession {
         holders -= 1
         guard holders == 0 else { return }
         #if targetEnvironment(macCatalyst)
+        pendingOpeningStrip?.leave()
+        pendingOpeningStrip = nil
         ThumbnailStore.shared.unpin(frameID)
         #endif
         visit?.settling?.cancel()

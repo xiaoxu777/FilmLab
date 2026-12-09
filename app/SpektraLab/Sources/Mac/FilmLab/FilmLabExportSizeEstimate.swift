@@ -54,18 +54,17 @@ enum FilmLabExportSizeEstimate {
     /// rather than presenting a partial total. Each frame gets its own crop, rotation, cap and optional border sheet.
     @MainActor
     static func summary(_ recipe: ExportRecipe, frameIDs: [LibraryFrame.ID], model: AppServices,
-                        borderFits: ClosedRange<Double>?) -> String {
+                        platformPad: ExportPlatformPad? = nil) -> String {
         guard !frameIDs.isEmpty else { return recipe.format.title }
+        let recipe = FilmLabFrameBorderSettings.shared.capture(recipe)
         var total = 0
         for id in frameIDs {
-            guard let frame = model.library.frame(id), var size = outputSize(frame, recipe: recipe, model: model) else {
+            guard let frame = model.library.frame(id),
+                  let areas = outputAreas(frame, recipe: recipe, platformPad: platformPad, model: model) else {
                 return recipe.format.title
             }
-            if let borderFits, let layout = FilmLabExportPurposeBorder.layout(width: size.width, height: size.height,
-                                                                            fits: borderFits, size: recipe.size) {
-                size = layout.sheet
-            }
-            total += estimatedBytes(outputPixels: size.width * size.height, format: recipe.format, quality: recipe.quality)
+            total += estimatedBytes(outputPixels: areas.picture, format: recipe.format, quality: recipe.quality)
+                + Int(ExportEstimate.paperBytes(pixels: areas.paper, format: recipe.format))
         }
         let size = sizeText(total)
         let estimate = frameIDs.count > 1 ? L("\(frameIDs.count) photos, about \(size)") : L("about \(size)")
@@ -76,7 +75,8 @@ enum FilmLabExportSizeEstimate {
     /// ExportService.outputSize here: preparing its source URL also probes the disk. No decode or source URL is
     /// needed to plan pixels. Film layout and the purpose's sheet are the same arithmetic the export uses.
     @MainActor
-    private static func outputSize(_ frame: LibraryFrame, recipe: ExportRecipe, model: AppServices) -> PixelSize? {
+    private static func outputAreas(_ frame: LibraryFrame, recipe: ExportRecipe, platformPad: ExportPlatformPad?,
+                                    model: AppServices) -> (picture: Int, paper: Int)? {
         let fromPreview = !frame.original.isAvailable
         let source = fromPreview ? frame.previewSize : frame.originalSize
         guard source.width > 0, source.height > 0 else { return nil }
@@ -89,6 +89,14 @@ enum FilmLabExportSizeEstimate {
         if !frame.isPair { ask.printCrop = edit.printCrop }
         let film = model.exportFilm(frame)
         ask.film = film?.ask
-        return ExportPlan.make(ask, canvas: { film?.canvas($0) }).output
+        let framed = ExportPlan.framed(size: ask.size, frame: recipe.frame, platformPad: platformPad) { renderSize in
+            ask.size = renderSize
+            if frame.usesEdgeOnly(frame.edit), ask.film?.edgeRequest == nil {
+                return ExportPlan.edgeOnly(ask, layout: { _ in nil })
+            }
+            return ExportPlan.make(ask, canvas: { film?.canvas($0) })
+        }
+        guard !framed.render.unavailable else { return nil }
+        return ExportEstimate.areas(output: framed.layout?.output ?? framed.render.output, layout: framed.layout)
     }
 }

@@ -229,6 +229,18 @@ struct ExportPlan: Equatable, Sendable {
         return plan
     }
 
+    /// A bordered file applies its recipe limit to the sheet. Develop at the device's full tier
+    /// when available. Edge-only film can need a smaller render to fit the device.
+    static func framed(size: ExportRecipe.Size, frame: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?,
+                       make: (ExportRecipe.Size) -> Self) -> (render: Self, layout: ExportFrameLayout?) {
+        guard frame?.enabled == true || platformPad != nil else { return (make(size), nil) }
+        let full = make(size == .preview ? .preview : .full)
+        guard let layout = ExportFrameLayout.make(picture: full.output, frame: frame, platformPad: platformPad, limit: size) else {
+            return (size == .full || size == .preview ? full : make(size), nil)
+        }
+        return (full.unavailable && size != .full && size != .preview ? make(size) : full, layout)
+    }
+
     /// Full keeps every digital pixel. For a named size, search over the actual integer layout:
     /// the edge, its safe inset and the final print crop each round independently.
     static func edgeOnly(_ ask: Ask, layout: (PixelSize) -> Edge?) -> ExportPlan {

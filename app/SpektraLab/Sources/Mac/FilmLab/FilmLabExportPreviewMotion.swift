@@ -51,13 +51,16 @@ enum FilmLabExportPreviewMotion {
 
     // DevelopCanvas.fitSize(in:), including its Mac-point inset and rounding. This overlay is in that canvas's
     // own scene points, before the shell's interface scale. Export opens at fit; no viewport is created here.
-    static func viewerRect(in whole: CGSize, aspect: CGFloat) -> CGRect {
+    static func viewerRect(in whole: CGSize, aspect: CGFloat, rounded: Bool) -> CGRect {
         let inset = (12 * 10 / 9 / InterfaceScale.padTarget).rounded()
         let area = CGSize(width: max(whole.width - inset * 2, 1), height: max(whole.height - inset * 2, 1))
         let a = max(aspect, 0.0001)
-        let size = area.width / max(area.height, 1) > a
-            ? CGSize(width: (area.height * a).rounded(), height: area.height)
-            : CGSize(width: area.width, height: (area.width / a).rounded())
+        let width = min(area.width, area.height * a)
+        let size = rounded
+            ? (area.width / max(area.height, 1) > a
+                ? CGSize(width: width.rounded(), height: area.height)
+                : CGSize(width: width, height: (width / a).rounded()))
+            : CGSize(width: width, height: width / a)
         return CGRect(x: (whole.width - size.width) / 2, y: (whole.height - size.height) / 2,
                       width: size.width, height: size.height)
     }
@@ -163,22 +166,25 @@ struct FilmLabExportPreviewFlight {
     let area: CGSize
     let start: CGRect
     let end: CGRect
-    let endPictureScale: CGFloat
+    let startPicture: CGSize
+    let endPicture: CGSize
+    let endFrame: CGSize
     let endPixelBleed: CGFloat
     let sheetColour: Color
+    let frameColour: Color?
     let radius: CGFloat
     let bottomRadius: CGFloat
 
     init(pixels: FilmLabExportPreviewPixels, area: CGSize, start: CGRect, end: CGRect,
          shot: FilmLabPurposeShot, radius: CGFloat, bottomRadius: CGFloat, screenScale: CGFloat) {
         self.pixels = pixels; self.area = area; self.start = start; self.end = end
-        let file = end.width / max(end.height, 1) > shot.fileAspect
-            ? CGSize(width: end.width, height: end.width / shot.fileAspect)
-            : CGSize(width: end.height * shot.fileAspect, height: end.height)
-        let pictureWidth = min(file.width, file.height * shot.aspect)
-        endPictureScale = pictureWidth / max(start.width, 1)
+        let rendition = shot.renditionSizes(end.width, end.height, border: shot.border)
+        startPicture = shot.innerPicture(in: start.size)
+        endPicture = rendition.picture
+        endFrame = rendition.framed
+        frameColour = shot.hasFrameBorder ? shot.frameColour : nil
         // Match the slot's two logical points of bleed at the endpoint; keep the canvas endpoint exact.
-        endPixelBleed = 2 * screenScale / max(min(pictureWidth, pictureWidth / shot.aspect), 1)
+        endPixelBleed = shot.hasFrameBorder ? 0 : 2 * screenScale / max(min(endPicture.width, endPicture.height), 1)
         sheetColour = shot.border == .none ? Color(white: 0.08) : shot.sheetColour
         self.radius = radius; self.bottomRadius = bottomRadius
     }
@@ -207,13 +213,19 @@ struct FilmLabExportPreviewMovingPhoto: View, Animatable {
             let y = f.start.midY + (end.midY - f.start.midY) * progress - f.area.height / 2
             let sx = f.start.width / max(end.width, 1)
             let sy = f.start.height / max(end.height, 1)
+            let pictureWidth = f.startPicture.width + (f.endPicture.width * magnification - f.startPicture.width) * progress
+            let pictureHeight = f.startPicture.height + (f.endPicture.height * magnification - f.startPicture.height) * progress
             ZStack {
                 f.sheetColour
+                if let colour = f.frameColour {
+                    colour.frame(width: f.start.width + (f.endFrame.width * magnification - f.start.width) * progress,
+                                 height: f.start.height + (f.endFrame.height * magnification - f.start.height) * progress)
+                        .offset(x: x, y: y)
+                }
                 f.pixels
-                    .frame(width: f.start.width, height: f.start.height)
+                    .frame(width: pictureWidth, height: pictureHeight)
                     // The resting slot's bleed arrives continuously, with no scale twitch at the handoff.
                     .scaleEffect(1 + f.endPixelBleed * progress)
-                    .scaleEffect(1 + (f.endPictureScale * magnification - 1) * progress)
                     .offset(x: x, y: y)
             }
             .frame(width: f.area.width, height: f.area.height)

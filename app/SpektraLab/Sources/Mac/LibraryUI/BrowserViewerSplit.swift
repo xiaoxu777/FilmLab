@@ -21,6 +21,8 @@ struct BrowserViewerSplit: View {
     /// The line under the picture (`MacInfoStrip`). Off where the page says it its own way (图库's preview,
     /// `FilmLabLibraryPreview`).
     var infoStrip = true
+    var frameBorder: ExportRecipe.FrameBorder? = nil
+    var exportFrameID: LibraryFrame.ID? = nil
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
 
@@ -58,14 +60,18 @@ struct BrowserViewerSplit: View {
     }
 
     @ViewBuilder private func picture(_ image: MacImage, in box: CGSize) -> some View {
-        if let id = image.develop?.frameID, let kept = library.frame(id) {
+        if let id = (frameBorder?.enabled == true ? exportFrameID : nil) ?? image.develop?.frameID,
+           let kept = library.frame(id) {
             let frame = MacShownFrame.of(kept, model: model)
             let a = MacShownFrame.aspect(frame)
             let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
                                                  : CGSize(width: box.width, height: box.width / a)
+            let paper = FilmLabFramePreviewFit(border: frameBorder, aspect: a, box: box, bare: fit)
             FrameView(frame: frame, pointSize: max(fit.width, fit.height), contentMode: .fit)
-                .frame(width: fit.width, height: fit.height)
+                .frame(width: paper.picture.width, height: paper.picture.height)
                 .overlay { MacDevelopVeil(frame: frame, ring: MacMetric.pt(30), words: true) }
+                .padding(paper.inset)
+                .background(paper.colour)
         } else {
             MacFileThumb(url: image.url, box: box)
         }
@@ -86,6 +92,26 @@ struct BrowserViewerSplit: View {
         if MacPreviewStaleness.outOfDate(kept, model: model) { return (L("Preview out of date"), false) }
         let s = DevelopStatus.of(nil, frame: kept, hasDevelop: kept.shownDevelop != nil)
         return (s.text, s.busy)
+    }
+}
+
+/// Fit the whole sheet inside the viewer or cell, with the same short-edge inset as the export.
+struct FilmLabFramePreviewFit {
+    let picture: CGSize
+    let inset: CGFloat
+    let colour: Color
+
+    init(border: ExportRecipe.FrameBorder?, aspect: CGFloat, box: CGSize, bare: CGSize) {
+        guard let border, border.enabled else {
+            picture = bare; inset = 0; colour = .clear
+            return
+        }
+        let ratio = CGFloat(border.aspect(around: Double(aspect)))
+        let width = min(box.width, box.height * ratio)
+        let sheet = CGSize(width: width, height: width / ratio)
+        inset = border.previewInset(in: sheet)
+        picture = CGSize(width: sheet.width - inset * 2, height: sheet.height - inset * 2)
+        colour = border.colour == .black ? .black : .white
     }
 }
 

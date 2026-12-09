@@ -160,6 +160,22 @@ struct CostModel: Sendable {
     /// The bench's canvas: 2,560 × 1,920.
     private static let canvasPixels = 2560.0 * 1920.0
 
+    /// Full-size X1D II 3FR only. LibRawDecode measured the helper at 2.27 GB; allow 2,400 MiB.
+    /// Its float tempfile becomes the mapped CI source after the helper exits (the same pages).
+    /// Beside those pages, reserve the larger of the helper and the parent's shared RGBA + CI
+    /// scratch (a whole RGBA plane), with 256 MiB for the context and fixed overhead in either phase.
+    static func exportDecodeBytes(_ job: RenderJob) -> UInt64? {
+        guard job.kind == .export, job.tier == .full, job.decodesOriginal,
+              job.composition == nil, job.printLayers == 0, job.watermarkBytes == 0,
+              !job.hdrRendition, !job.gainMap, job.edgeOnlyBytes == 0,
+              let size = job.original, size.longEdge == 8272, size.shortEdge == 6200 else { return nil }
+        let mapped: UInt64 = 8278 * 6208 * 16
+        let opened = job.pricedOpen
+        guard opened.width > 0, opened.height > 0, opened.longEdge <= 16384 else { return nil }
+        let shared = UInt64(opened.width * opened.height) * 16
+        return (256 << 20) + mapped + max(2400 << 20, shared + mapped)
+    }
+
     /// The cost before any correction.
     func seed(_ job: RenderJob, mode: RenderMode) -> CostEstimate {
         let pixels = Double(job.canvas.width) * Double(job.canvas.height)

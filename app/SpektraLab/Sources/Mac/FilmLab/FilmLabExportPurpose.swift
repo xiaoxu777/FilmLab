@@ -105,7 +105,12 @@ struct FilmLabExportPurpose: Identifiable, Equatable {
     /// "JPEG · 约 2.4 MB": the card and pinned foot share the button's export selection and estimate.
     @MainActor func specs(frameIDs: [LibraryFrame.ID], model: AppServices) -> String {
         FilmLabExportSizeEstimate.summary(recipe, frameIDs: frameIDs, model: model,
-                                        borderFits: FilmLabExportPurposeUI.shared.border != .none ? fits : nil)
+                                         platformPad: platformPad(FilmLabExportPurposeUI.shared.border))
+    }
+
+    func platformPad(_ border: FilmLabExportBorder) -> ExportPlatformPad? {
+        guard border != .none, let fits else { return nil }
+        return ExportPlatformPad(fits: fits, colour: border == .black ? .black : .white)
     }
 
     /// Which way a picture of shape `aspect` is outside what the place shows: nil where it is shown whole.
@@ -126,8 +131,8 @@ enum FilmLabExportBorder: String, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .none: L("Export As It Is")
-        case .white: L("Add a White Border")
-        case .black: L("Add a Black Border")
+        case .white: L("Pad to Ratio with White")
+        case .black: L("Pad to Ratio with Black")
         }
     }
 
@@ -304,7 +309,8 @@ final class FilmLabExportPurposeUI {
         var count = 0
         var how: FilmLabExportPurpose.Cropped?
         for id in ids {
-            guard let a = aspect(of: id, model: model), let c = purpose.cropped(a) else { continue }
+            guard let a = aspect(of: id, model: model),
+                  let c = purpose.cropped(FilmLabFrameBorderSettings.shared.current.aspect(around: a)) else { continue }
             count += 1
             if how == nil { how = c }
         }
@@ -441,9 +447,7 @@ struct FilmLabExportPurposeCards: View {
     }
 }
 
-/// SegmentedSwitch's same thumb and tap animation, with widths that fit all three full English labels at 12.5 pt.
-/// At the 393 pt column minimum there are 349 pt here (393 − 2×12 − 2×10). Each label gets 4 pt per side;
-/// the remaining width is shared. Measure semibold for every segment so selecting one cannot move its neighbours.
+/// Measure every label in semibold so selecting a segment cannot move its neighbours.
 private struct FilmLabExportBorderSwitch: View {
     @Binding var selection: FilmLabExportBorder
     @Namespace private var thumb
@@ -454,7 +458,9 @@ private struct FilmLabExportBorderSwitch: View {
         let font = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
         let widths = titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width.rounded(.up) + 8 }
         GeometryReader { room in
-            let extra = max(0, (room.size.width - widths.reduce(0, +)) / CGFloat(options.count))
+            let total = widths.reduce(0, +)
+            let scale = min(1, room.size.width / total)
+            let extra = max(0, (room.size.width - total) / CGFloat(options.count))
             HStack(spacing: 0) {
                 ForEach(options.indices, id: \.self) { i in
                     let option = options[i]
@@ -463,8 +469,9 @@ private struct FilmLabExportBorderSwitch: View {
                         .font(Theme.Font.ui(12.5, on ? .semibold : .medium))
                         .foregroundStyle(on ? Theme.onSelection : Theme.secondaryText)
                         .lineLimit(1)
-                        .fixedSize()
-                        .frame(width: widths[i] + extra, height: 30)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 4)
+                        .frame(width: widths[i] * scale + extra, height: 30)
                         .background {
                             if on {
                                 Capsule().fill(Theme.selection).padding(2)
@@ -535,13 +542,7 @@ struct FilmLabExportPurposeGlyph: View {
 
 // MARK: - the border
 
-/// 加白边 / 加黑边: after the exporter has saved a picture the place would crop, its file is laid on a sheet of the nearest
-/// shape the place shows, and written over itself.
-///
-/// A step after the export, not inside it: the exporter is not asked for anything new, and a picture that already fits
-/// is never touched. The saved JPEG is read once and written once more at the same quality, with its profile and its
-/// EXIF. Margins start at multiples of 16 px; if the sheet exceeds the recipe's target, picture and margins shrink
-/// together in the same draw/encode. A gain map (an HDR frame's) does not survive it.
+/// Legacy padding for already written SDR JPEGs. Purpose exports send their pad to the encoder.
 @MainActor
 enum FilmLabExportPurposeBorder {
     private static var task: Task<Void, Never>?
@@ -570,38 +571,6 @@ enum FilmLabExportPurposeBorder {
         }
     }
 
-    /// The sheet a `width` × `height` picture is laid on so its shape is inside `fits`; nil where it already is.
-    nonisolated static func sheet(width w: Int, height h: Int, fits: ClosedRange<Double>) -> (width: Int, height: Int)? {
-        guard w > 0, h > 0 else { return nil }
-        let a = Double(w) / Double(h)
-        func margin(_ need: Int) -> Int { ((need + 1) / 2 + 15) / 16 * 16 }
-        if a > fits.upperBound * 1.01 {
-            return (w, h + 2 * margin(Int((Double(w) / fits.upperBound).rounded(.up)) - h))
-        }
-        if a < fits.lowerBound / 1.01 {
-            return (w + 2 * margin(Int((Double(h) * fits.lowerBound).rounded(.up)) - w), h)
-        }
-        return nil
-    }
-
-    /// Size the whole sheet, never up: the encoder and the estimate share these final pixels and placement.
-    nonisolated static func layout(width w: Int, height h: Int, fits: ClosedRange<Double>, size: ExportRecipe.Size)
-        -> (sheet: PixelSize, picture: CGRect)? {
-        guard let base = sheet(width: w, height: h, fits: fits) else { return nil }
-        let whole = PixelSize(width: base.width, height: base.height)
-        let final: PixelSize
-        switch size {
-        case .shortEdge(let e): final = whole.scaled(toShortEdge: e)
-        case .longEdge(let e): final = whole.scaled(toLongEdge: e)
-        case .megapixels(let mp): final = whole.scaled(toMegapixels: mp)
-        case .full, .preview: final = whole
-        }
-        let scale = min(CGFloat(final.width) / CGFloat(whole.width), CGFloat(final.height) / CGFloat(whole.height))
-        let picture = CGSize(width: CGFloat(w) * scale, height: CGFloat(h) * scale)
-        return (final, CGRect(x: (CGFloat(final.width) - picture.width) / 2, y: (CGFloat(final.height) - picture.height) / 2,
-                              width: picture.width, height: picture.height))
-    }
-
     /// True where the file was given a border.
     nonisolated static func pad(_ url: URL, fits: ClosedRange<Double>, quality: Int, border: FilmLabExportBorder = .white,
                                 size: ExportRecipe.Size = .full) -> Bool {
@@ -610,8 +579,10 @@ enum FilmLabExportPurposeBorder {
         var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         // A turned file's width is not its picture's: left as it is (the exporter writes them upright).
         if let turn = properties[kCGImagePropertyOrientation] as? Int, turn != 1 { return false }
-        guard let layout = layout(width: image.width, height: image.height, fits: fits, size: size) else { return false }
-        let sheet = layout.sheet
+        let picture = PixelSize(width: image.width, height: image.height)
+        let pad = ExportPlatformPad(fits: fits, colour: border == .black ? .black : .white)
+        guard let layout = ExportFrameLayout.make(picture: picture, frame: nil, platformPad: pad, limit: size) else { return false }
+        let sheet = layout.output
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         let space = image.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? srgb
         guard let context = CGContext(data: nil, width: sheet.width, height: sheet.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -619,8 +590,8 @@ enum FilmLabExportPurposeBorder {
         let level: CGFloat = border == .black ? 0 : 1
         context.setFillColor(CGColor(colorSpace: space, components: [level, level, level, 1]) ?? CGColor(gray: level, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: sheet.width, height: sheet.height))
-        context.interpolationQuality = layout.picture.width < CGFloat(image.width) ? .high : .none
-        context.draw(image, in: layout.picture)
+        context.interpolationQuality = layout.pictureOutput.width < CGFloat(image.width) ? .high : .none
+        context.draw(image, in: layout.pictureOutput)
         guard let made = context.makeImage() else { return false }
         // The sheet's size is the file's now.
         properties[kCGImagePropertyPixelWidth] = nil

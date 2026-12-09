@@ -185,13 +185,22 @@ private struct MacExportScreen: View {
     /// A batch under way, this page's or one it was opened over (Develop's Exporting).
     private var busy: Bool { run.isRunning || exporter.isExporting }
 
+    private func recipeWithFrame(_ recipe: ExportRecipe) -> ExportRecipe {
+        if run.isRunning, let active = run.recipe, let id = shown?.id, run.line(for: id) != nil {
+            var resolved = recipe
+            resolved.frame = active.frame
+            return resolved
+        }
+        return FilmLabFrameBorderSettings.shared.capture(recipe)
+    }
+
     var body: some View {
         let binding = Binding(get: { recipe ?? opening }, set: { recipe = $0 })
         HStack(spacing: 0) {
             column(binding)
                 .frame(width: WindowLayout.columnWidth)
             Rectangle().fill(Theme.wall).frame(width: 1).ignoresSafeArea()
-            preview
+            preview(frameBorder: recipeWithFrame(binding.wrappedValue).frame)
         }
         .background(Theme.background.ignoresSafeArea())
         .appColorScheme()
@@ -249,7 +258,8 @@ private struct MacExportScreen: View {
     private func column(_ recipe: Binding<ExportRecipe>) -> some View {
         ZStack {
             if choosingSize {
-                ExportSizePage(frames: frames, size: recipe.size, backTitle: L("Export")) {
+                ExportSizePage(frames: frames, size: recipe.size, backTitle: L("Export"),
+                               frameBorder: recipeWithFrame(recipe.wrappedValue).frame) {
                     withAnimation(.snappy(duration: 0.3)) { choosingSize = false }
                 }
                 .transition(.move(edge: .trailing))
@@ -292,7 +302,8 @@ private struct MacExportScreen: View {
     }
 
     private func controls(_ recipe: Binding<ExportRecipe>) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let estimateRecipe = recipeWithFrame(recipe.wrappedValue)
+        return VStack(alignment: .leading, spacing: 0) {
             SectionLabel(L("Recipe")).padding(.horizontal, 20).padding(.top, 6)
             RecipeChips(recipe: recipe, admit: { ExportRecipe.opening($0) }, wraps: true)
                 .padding(.top, 10)
@@ -301,7 +312,7 @@ private struct MacExportScreen: View {
                 ExportRow(label: L("Format"), height: 46) { FormatSwitch(recipe: recipe) }
                     .modifier(Separated())
                 QualitySliderRow(recipe: recipe).modifier(Separated())
-                ExportSizeRow(size: recipe.wrappedValue.size, line: sizeLine(recipe.wrappedValue)) {
+                ExportSizeRow(size: recipe.wrappedValue.size, line: sizeLine(estimateRecipe)) {
                     withAnimation(.snappy(duration: 0.3)) { choosingSize = true }
                 }
                 .modifier(Separated())
@@ -310,7 +321,7 @@ private struct MacExportScreen: View {
             }
             .padding(.horizontal, Theme.Metric.margin)
             .padding(.top, 18)
-            .task(id: estimateKey(recipe.wrappedValue)) { await measureEstimate(recipe.wrappedValue) }
+            .task(id: estimateKey(estimateRecipe)) { await measureEstimate(estimateRecipe) }
             // The file's name (issue #111): 1.x's four parts, and the name the picture shown gets.
             SectionLabel(L("Naming")).padding(.horizontal, 20).padding(.top, 24)
             GroupBox(radius: 14) {
@@ -318,6 +329,7 @@ private struct MacExportScreen: View {
             }
             .padding(.horizontal, Theme.Metric.margin)
             .padding(.top, 10)
+            FilmLabFrameBorderSection().padding(.top, 16)
             SectionLabel(L("Save to")).padding(.horizontal, 20).padding(.top, 24)
             SegmentedSwitch(options: ExportRecipe.Destination.allCases, selection: recipe.destination,
                             title: \.shownTitle, height: 32, track: Theme.card)
@@ -470,9 +482,10 @@ private struct MacExportScreen: View {
     /// What the estimate depends on: the picture shown and its develop, and what the recipe makes of it.
     private func estimateKey(_ recipe: ExportRecipe) -> String {
         guard let f = shown else { return "none" }
-        let out = exporter.outputSize(f, recipe)
+        let made = exporter.prepared(f, recipe)
+        let areas = ExportEstimate.areas(output: made.output, layout: made.borderLayout)
         return [f.id.uuidString, f.shownDevelop?.stamp ?? "-", recipe.format.rawValue, "\(recipe.format.takesQuality ? recipe.quality : 0)",
-                "\(out.width)x\(out.height)"].joined(separator: "|")
+                "\(areas.picture)+\(areas.paper)"].joined(separator: "|")
     }
 
     /// The estimate for the picture shown (`ExportEstimate`), measured on its kept develop, a moment after
@@ -481,9 +494,10 @@ private struct MacExportScreen: View {
         guard let f = shown, let source = (f.shownDevelop?.picture ?? f.picture).fileURL else { estimate = nil; return }
         try? await Task.sleep(for: .milliseconds(150))
         guard !Task.isCancelled else { return }
-        let out = exporter.outputSize(f, recipe)
+        let made = exporter.prepared(f, recipe)
+        let areas = ExportEstimate.areas(output: made.output, layout: made.borderLayout)
         let bytes = await ExportEstimate.bytes(source: source, format: recipe.format, quality: recipe.quality,
-                                               pixels: out.width * out.height)
+                                               pixels: areas.picture, paperPixels: areas.paper)
         guard !Task.isCancelled else { return }
         estimate = bytes
     }
@@ -535,22 +549,22 @@ private struct MacExportScreen: View {
     /// the room. One picture is the viewer alone. Each picture is drawn developed, as the canvas has it
     /// (`MacShownFrame`); one with no develop yet has its develop asked as it comes into view, and wears
     /// the develop ring over its camera's preview until it lands (`want`).
-    private var preview: some View {
+    private func preview(frameBorder: ExportRecipe.FrameBorder?) -> some View {
         VStack(spacing: 0) {
             if pictures.count > 1 {
                 previewHeader
                 Rectangle().fill(Theme.wall).frame(height: 1)
                 if viewerShown {
                     HStack(spacing: 0) {
-                        viewer
+                        viewer(frameBorder: frameBorder)
                         Rectangle().fill(Theme.wall).frame(width: 1)
-                        grid.frame(width: MacMetric.pt(MacLibraryBrowser.shared.browserWidth))
+                        grid(frameBorder: frameBorder).frame(width: MacMetric.pt(MacLibraryBrowser.shared.browserWidth))
                     }
                 } else {
-                    grid
+                    grid(frameBorder: frameBorder)
                 }
             } else {
-                viewer
+                viewer(frameBorder: frameBorder)
             }
         }
         .onChange(of: focus, initial: true) { _, i in if let i, pictures.indices.contains(i) { want(pictures[i]) } }
@@ -559,8 +573,9 @@ private struct MacExportScreen: View {
         .environment(\.gamutProof, CanvasGamut((recipe ?? opening).colour))
     }
 
-    private var viewer: some View {
-        BrowserViewerSplit(image: focus.flatMap { pictures.indices.contains($0) ? pictures[$0].image : nil }, open: { _ in })
+    private func viewer(frameBorder: ExportRecipe.FrameBorder?) -> some View {
+        let picture = focus.flatMap { pictures.indices.contains($0) ? pictures[$0] : nil }
+        return BrowserViewerSplit(image: picture?.image, open: { _ in }, frameBorder: frameBorder, exportFrameID: picture?.frameID)
     }
 
     /// The switch, the count, the cells' size: the library's header, for the batch.
@@ -592,14 +607,15 @@ private struct MacExportScreen: View {
 
     /// The batch as the grid's cells, the one in front framed; each says how its export went. A click puts
     /// a picture in front; a click on the empty space puts none (as the library's grid, 2026-10-25).
-    private var grid: some View {
+    private func grid(frameBorder: ExportRecipe.FrameBorder?) -> some View {
         GeometryReader { geo in
             let layout = MacGridLayout(width: geo.size.width, cell: cell, count: pictures.count)
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVGrid(columns: layout.items, alignment: .leading, spacing: layout.gap) {
                         ForEach(pictures) { p in
-                            MacGridCell(image: p.image, side: layout.side, selected: p.id == focus, focused: p.id == focus)
+                            MacGridCell(image: p.image, side: layout.side, selected: p.id == focus, focused: p.id == focus,
+                                        frameBorder: frameBorder, exportFrameID: p.frameID)
                                 .overlay(alignment: .topTrailing) { badge(p).padding(MacMetric.pt(8)) }
                                 .modifier(MacClick { _ in focus = p.id })
                                 .onAppear { want(p) }

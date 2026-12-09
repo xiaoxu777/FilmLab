@@ -201,7 +201,13 @@ final class FrameDecoder {
         return CGColorSpace(calibratedRGBWhitePoint: d50, blackPoint: black, gamma: gamma, matrix: m)!
     }()
 
-    init(device: MTLDevice) { self.device = device }
+    private let exportDecoder: RawDecoderChoice?
+    private let noFallback: Bool
+    init(device: MTLDevice, exportDecoder: RawDecoderChoice? = nil, noFallback: Bool = false) {
+        self.device = device
+        self.exportDecoder = exportDecoder
+        self.noFallback = noFallback
+    }
 
     /// Only the existing uncut half-float proxy: no final ProPhoto buffer, engine open or render.
     func prefetchProxy(_ ask: DecodeAsk, cancelled: () -> Bool) throws -> DecodeReport {
@@ -468,7 +474,8 @@ final class FrameDecoder {
     private func picture(_ url: URL, isRAW: Bool, settings: DecodeSettings, longEdge: Int?, lens: LensResolution? = nil,
                          report: inout DecodeReport) -> CIImage? {
         if isRAW {
-            guard let prepared = RawExposure.prepare(url, settings: settings, longEdge: longEdge, lens: lens) else { return nil }
+            guard let prepared = RawExposure.prepare(url, settings: settings, longEdge: longEdge, lens: lens, exportDecoder: exportDecoder,
+                                                           noFallback: noFallback) else { return nil }
             report.asShot = prepared.asShot
             report.rawExposure = prepared.facts
             report.how = prepared.how

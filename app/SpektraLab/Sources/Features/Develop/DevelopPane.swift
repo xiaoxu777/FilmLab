@@ -52,6 +52,20 @@ struct DevelopOpening {
     /// leaves the one the pair's session starts on.
     var layer: HalfFramePair.Layer? = nil
 
+    #if targetEnvironment(macCatalyst)
+    var switchHold: DevelopSwitchHold?
+    #endif
+
+    /// Register the stock strip before open so the canvas decode also feeds its cards.
+    @MainActor func enter(_ id: LibraryFrame.ID, model: AppServices) -> (StockStrip, OpenFrameSession) {
+        let strip = model.stockPreviews.strip(for: id)
+        let session = model.session(for: id)
+        DevelopWorkspace.prepareOpening(session, opening: self)
+        session.enter()
+        if let layer { session.pick(layer) }
+        return (strip, session)
+    }
+
     static func tab(_ tab: DevelopTab, status: DevelopStatus? = nil) -> DevelopOpening {
         DevelopOpening(tab: tab, status: status)
     }
@@ -63,6 +77,26 @@ struct DevelopOpening {
         return opening
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// Travels with the controller's opening across a pane remake. A superseded opening or a
+/// route that disappears before take() also gives its hold back.
+@MainActor final class DevelopSwitchHold {
+    private(set) var session: OpenFrameSession?
+
+    init(_ entered: OpenFrameSession) { session = entered }
+
+    func release() {
+        let held = session
+        session = nil
+        held?.leave()
+    }
+
+    deinit {
+        if let session { Task { @MainActor in session.leave() } }
+    }
+}
+#endif
 
 struct DevelopPane: View {
     let frameID: LibraryFrame.ID
@@ -110,8 +144,15 @@ struct DevelopPane: View {
         .background { OwnReads { watches } }
         // Another frame on the same page (2.4.0 A2b, `DevelopController.made`): the next frame's session taken, then
         // the last one's let go — the order a page made again had (the next page appeared before the last one went),
-        // the letting go and the next develop once the next frame is on the screen.
+        // the last frame is released once the next is on the screen.
         .onChange(of: frameID) { _, next in switchSession(to: next) }
+        #if targetEnvironment(macCatalyst)
+        // Reconciliation can remove the selected frame before the pane switches, leaving
+        // the original frame on screen with a new opening. There is then no take() to run.
+        .onChange(of: opening.switchHold?.session?.frameID) { _, heldID in
+            if let heldID, heldID != frameID { opening.switchHold?.release() }
+        }
+        #endif
         // The page is gone (a cover over it is not a disappearance): it lets
         // go of the session, which closes when nothing else holds it.
         .onDisappear {
@@ -137,12 +178,13 @@ struct DevelopPane: View {
 
     /// The frame's session and its stock strip taken up: the page holds them while it shows the frame.
     private func take(_ id: LibraryFrame.ID) {
-        stockStrip = model.stockPreviews.strip(for: id)
-        session = model.session(for: id)
-        if let session { DevelopWorkspace.prepareOpening(session, opening: opening) }
-        session?.enter()
-        // A snapshot's own: the pair's darkroom on the layer its drawing shows.
-        if let layer = opening.layer { session?.pick(layer) }
+        let (strip, next) = opening.enter(id, model: model)
+        stockStrip = strip
+        session = next
+        #if targetEnvironment(macCatalyst)
+        next.pendingOpeningStrip = nil  // the pane now owns the registered strip
+        opening.switchHold?.release()
+        #endif
         #if DEBUG && SPK_ENGINE
         TransitionMarks.mark("pane.taken")
         #endif
@@ -162,13 +204,8 @@ struct DevelopPane: View {
         session?.leave()
     }
 
-    /// Another frame on this page: its session in at once — the page draws the frame's kept picture with it — and the
-    /// finder on it; once that frame is on the screen, its develop asked and the last frame's session let go.
-    ///
-    /// Asked in the same turn, the develop's submission wrote the queue the page's status line reads, inside SwiftUI's
-    /// update (this `onChange`), and the graph was flushed again under it before the first frame of the next picture
-    /// could be committed: ~30 ms of the switch's main thread, by `sample` (2.4.0 A2b). A frame later it costs the
-    /// picture nothing, and the develop, hundreds of ms on a RAW, starts ~10 ms later.
+    /// Take the destination session and focus the finder. Submitting from this onChange used to flush the
+    /// status line's graph again before the first frame could commit (~30 ms, 2.4.0 A2b).
     private func switchSession(to id: LibraryFrame.ID) {
         #if DEBUG && SPK_ENGINE
         TransitionMarks.mark("pane.switch>")
@@ -183,10 +220,8 @@ struct DevelopPane: View {
         let next = session, model = model
         // The finder on the next frame at once (it only starts a task), so the last one's close finds it moved on.
         if let next { MaskFinding.shared.pageOpened(next) }
-        // FilmLab (2026-11-23, measured by the render-scheduling pass): two display frames after a switch were 0.2–0.47 s
-        // in practice — the main thread is drawing the new page, so the frames come late — and the develop waited all of
-        // it. It is asked on the next turn of the main queue now, once this update is over: ~30 ms of a graph flush
-        // against hundreds of ms of the picture's own develop. Letting the last frame go still waits for the frames.
+        // Mac 冲洗 already asked before selection. For other switches, ask outside this SwiftUI update.
+        // open() is idempotent while held. Letting the last frame go still waits for the frames.
         DispatchQueue.main.async {
             // Still this page's (not left since, which `leave` says by letting go of it): its develop asked.
             if let next, next.isHeld { next.open() }
