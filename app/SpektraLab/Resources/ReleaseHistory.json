@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.8.2",
+    "build": "8",
+    "date": "2026-12-16",
+    "notes": {
+      "zh-Hans": [
+        "更新会自动选择更快的下载来源",
+        "下载中途断开后，从断开处接着下载",
+        "检查下载文件时也可以取消"
+      ],
+      "zh-Hant": [
+        "更新會自動選擇更快的下載來源",
+        "下載中途斷開後，從斷開處接著下載",
+        "檢查下載檔案時也可以取消"
+      ],
+      "en": [
+        "Updates now pick the faster download source automatically.",
+        "A download that is interrupted continues from where it stopped.",
+        "You can now cancel while the download is being checked."
+      ],
+      "ja": [
+        "アップデートは、より速いダウンロード元を自動で選ぶようになりました。",
+        "途中で切れたダウンロードは、切れたところから続けます。",
+        "ダウンロードしたファイルの確認中もキャンセルできます。"
+      ]
+    }
+  },
+  {
     "version": "2.8.1",
     "build": "7",
     "date": "2026-12-09",

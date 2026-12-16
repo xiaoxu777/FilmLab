@@ -16,7 +16,8 @@
 #     FL_ADHOC=1            sign ad-hoc even if the Developer ID identity is there (a local test)
 #     FL_NOTARIZE=0         do not notarize (a local test); otherwise a missing profile stops the release
 #     FL_KEY_FILE=<file>    sign the update with a key file instead of the keychain's key (tests only)
-#     FL_DOWNLOAD_BASE=<u>  where the zip will be downloaded from (tests: a local server); default the GitHub release
+#     MIRROR=<u>            mirror origin; defaults to FilmLab's Hong Kong OSS bucket
+#     FL_DOWNLOAD_BASE=<u>  override the enclosure's download directory (tests: a local server)
 #     FL_SKIP_BUILD=1       package the last built product (same version, build and notes; a real release records them)
 #     FL_APP=<app>          package this app instead of building (same checks as FL_SKIP_BUILD)
 #     FL_SKIP_DMG=1         no DMG (a local test of the update archive only)
@@ -24,13 +25,16 @@ set -euo pipefail
 HERE=${0:A:h:h}
 cd "$HERE"
 source "$HERE/tools/filmlab_signing.zsh"
-[[ $# -eq 3 ]] || { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[[ $# -eq 3 ]] || { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 VERSION=$1 BUILD=$2 NOTES=${3:A}
 [[ "$VERSION" =~ '^[0-9]+(\.[0-9]+){1,2}$' ]] || { echo "Version must look like 2.6.0" >&2; exit 1; }
 [[ "$BUILD" =~ '^[0-9]+$' ]] || { echo "Build must be a whole number" >&2; exit 1; }
 [[ -s "$NOTES" ]] || { echo "No notes at $NOTES" >&2; exit 1; }
 TAG="filmlab-v$VERSION"
-BASE=${FL_DOWNLOAD_BASE:-"https://github.com/xiaoxu777/FilmLab/releases/download/$TAG"}
+MIRROR=${MIRROR:-"https://filmlab-releases.oss-cn-hongkong.aliyuncs.com"}
+MIRROR=${MIRROR%/}
+MIRROR_RELEASE="$MIRROR/releases/$TAG"
+BASE=${FL_DOWNLOAD_BASE:-"$MIRROR_RELEASE"}
 OUT=${FL_OUT:-"$HERE/build/release/$VERSION"}
 PRODUCT=${FL_APP:-"$HERE/build/DerivedData/Build/Products/Release-maccatalyst/FilmLab.app"}
 [[ -n "${FL_APP:-}" ]] && FL_SKIP_BUILD=1
@@ -200,10 +204,31 @@ echo
 echo "Release $VERSION ($BUILD) is ready in $OUT — signed: $FL_SIGNED_WITH, notarized: $NOTARIZED. Nothing was published."
 echo "For publication, the controller must commit the updated Resources/ReleaseHistory.json with the release."
 ls -l "$OUT"
+assets=("FilmLab-$VERSION.zip")
+[[ ${FL_SKIP_DMG:-0} == 1 ]] || assets+=("FilmLab-$VERSION.dmg")
+checksums=$(cd "$OUT" && /usr/bin/shasum -a 256 "${assets[@]}")
+verify_args=()
+release_args=()
+for asset in "${assets[@]}"; do
+  verify_args+=(--remote-name "$MIRROR_RELEASE/$asset")
+  release_args+=("$OUT/$asset")
+done
+release_args+=("$OUT/appcast.xml")
 cat <<EOF
 
 To publish (the owner, when ready; this script never does it):
-  gh release create $TAG -R xiaoxu777/FilmLab --title "FilmLab $VERSION" --notes-file "$NOTES" \\
-    "$OUT/FilmLab-$VERSION.dmg" "$OUT/FilmLab-$VERSION.zip" "$OUT/appcast.xml"
-Installed copies find it through https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml
+1. In the OSS web console, upload ${(j: and :)assets} to releases/$TAG/ in $MIRROR.
+2. Verify the public files with anonymous downloads and SHA-256:
+   ( verify_dir=\$(mktemp -d) && cd "\$verify_dir" &&
+     curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' ${(j: :)${(@q)verify_args}} &&
+     printf '%s\n' ${(q)checksums} | /usr/bin/shasum -a 256 -c - )
+3. Create the GitHub release:
+   gh release create $TAG -R xiaoxu777/FilmLab --title "FilmLab $VERSION" --notes-file ${(q)NOTES} ${(j: :)${(@q)release_args}}
+4. In the OSS web console, upload appcast.xml to the mirror root last, with Cache-Control: no-cache.
+   $MIRROR/appcast.xml
+5. Check that GitHub's feed serves $VERSION ($BUILD); its cache can keep the old feed for an hour or so:
+   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml | grep -E 'sparkle:(version|shortVersionString)'
+6. Only then, in the OSS web console, delete the older releases/filmlab-v* folders from the mirror.
+   Keep releases/$TAG/, appcast.xml and every other project's folders. GitHub releases stay.
+   (2.8.1 and older have no fallback: a copy still served the old cached feed would ask the mirror for a deleted zip.)
 EOF

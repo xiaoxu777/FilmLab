@@ -1,7 +1,7 @@
 //  FilmLabUpdater.swift — FilmLab's own updater (round 6, update6). The owner: "我希望有专门的更新组件".
 //
 //  Design and sources: the notes folder's `round6/update-design.md`. In short:
-//  - **Feed**: a Sparkle-format appcast (`FilmLabUpdateConfig.feed`, the GitHub release's `appcast.xml`).
+//  - **Feed**: a Sparkle-format appcast from the Hong Kong mirror or the GitHub release.
 //  - **When**: a few seconds after a plain launch, at most once a day; and from 检查更新 (Settings › 关于, the
 //    FilmLab menu). A launch check that fails says nothing.
 //  - **Trust**: the archive's bytes must carry a valid Ed25519 signature (`sparkle:edSignature`, the same check
@@ -30,6 +30,8 @@ struct FilmLabUpdateItem: Equatable, Sendable {
 }
 
 enum FilmLabUpdateConfig {
+    static let mirror = URL(string: "https://filmlab-releases.oss-cn-hongkong.aliyuncs.com")!
+    static let mirrorFeed = mirror.appendingPathComponent("appcast.xml")
     static let downloadPage = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest")!
     static let feed = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml")!
 
@@ -38,9 +40,19 @@ enum FilmLabUpdateConfig {
         (Bundle.main.bundleIdentifier ?? "").hasPrefix("com.filmlab.mac.check.")
     }
 
-    nonisolated static var feedURL: URL {
-        if isCheckCopy, let s = UserDefaults.standard.string(forKey: "filmlab.update.feed"), let u = URL(string: s) { return u }
-        return feed
+    nonisolated static var feedOverride: URL? {
+        guard isCheckCopy else { return nil }
+        return UserDefaults.standard.string(forKey: "filmlab.update.feed").flatMap(URL.init(string:))
+    }
+
+    static func archiveSources(_ item: FilmLabUpdateItem, feedOverride: URL?) -> [URL] {
+        guard feedOverride == nil, item.version.range(of: #"\A[0-9]+(\.[0-9]+){1,2}\z"#, options: .regularExpression) != nil
+        else { return [item.url] }
+        let path = "filmlab-v\(item.version)/FilmLab-\(item.version).zip"
+        let mirrorZip = mirror.appendingPathComponent("releases/\(path)")
+        let githubZip = downloadPage.deletingLastPathComponent().appendingPathComponent("download/\(path)")
+        var seen = Set<URL>()
+        return [mirrorZip, item.url, githubZip].filter { seen.insert($0).inserted }
     }
 
     nonisolated static var publicKey: String {
@@ -61,6 +73,11 @@ enum FilmLabUpdateConfig {
     /// `--filmlab-update-yes` (check copies only) says yes to the offer as if clicked.
     nonisolated static var forcedLaunchCheck: Bool { CommandLine.arguments.contains("--filmlab-update-check") }
     nonisolated static var autoYes: Bool { isCheckCopy && CommandLine.arguments.contains("--filmlab-update-yes") }
+
+    static func checkCancellation(_ error: Error) throws {
+        try Task.checkCancellation()
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+    }
 }
 
 // MARK: - the appcast
@@ -73,7 +90,8 @@ enum FilmLabAppcast {
         let parser = XMLParser(data: data)
         parser.delegate = reader
         parser.shouldResolveExternalEntities = false
-        guard parser.parse() else { throw Failure.unreadable }
+        guard parser.parse(), parser.parserError == nil, reader.sawChannel,
+              !reader.sawItem || !reader.items.isEmpty else { throw Failure.unreadable }
         return reader.items
     }
 
@@ -108,6 +126,9 @@ enum FilmLabAppcast {
 
     private final class Reader: NSObject, XMLParserDelegate {
         var items: [FilmLabUpdateItem] = []
+        var sawChannel = false
+        var sawItem = false
+        private var depth = 0, rss = false, inChannel = false
         private var inItem = false
         private var text = ""
         private var version = "", build = "", minimum: String?, notes = ""
@@ -116,12 +137,15 @@ enum FilmLabAppcast {
 
         func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?,
                     attributes: [String: String]) {
+            depth += 1
+            if depth == 1 { rss = name == "rss" }
+            if depth == 2, rss, name == "channel" { inChannel = true; sawChannel = true }
             text = ""
-            if name == "item" {
-                inItem = true
+            if depth == 3, inChannel, name == "item" {
+                inItem = true; sawItem = true
                 version = ""; build = ""; minimum = nil; notes = ""; url = nil; length = 0; signature = ""
                 enclosureVersion = ""; enclosureBuild = ""
-            } else if inItem, name == "enclosure" {
+            } else if depth == 4, inItem, name == "enclosure" {
                 url = attributes["url"].flatMap(URL.init(string:))
                 length = Int64(attributes["length"] ?? "") ?? 0
                 signature = attributes["sparkle:edSignature"] ?? ""
@@ -134,18 +158,21 @@ enum FilmLabAppcast {
         func parser(_ parser: XMLParser, foundCDATA block: Data) { text += String(decoding: block, as: UTF8.self) }
 
         func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
-            guard inItem else { return }
+            defer { depth -= 1 }
+            if depth == 2 { inChannel = false }
+            guard inItem, depth == 3 || depth == 4 else { return }
             let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
             switch name {
             case "sparkle:version": build = value
             case "sparkle:shortVersionString": version = value
             case "sparkle:minimumSystemVersion": minimum = value.isEmpty ? nil : value
             case "description": notes = value
-            case "item":
+            case "item" where depth == 3:
                 inItem = false
                 let b = build.isEmpty ? enclosureBuild : build
                 let v = version.isEmpty ? (enclosureVersion.isEmpty ? b : enclosureVersion) : version
-                if let url, !b.isEmpty, !signature.isEmpty {
+                if let url, FilmLabUpdateConfig.allowed(url), !b.isEmpty, length > 0,
+                   Data(base64Encoded: signature)?.count == 64 {
                     let lines = notes.split(whereSeparator: \.isNewline)
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .map { $0.hasPrefix("- ") || $0.hasPrefix("• ") ? String($0.dropFirst(2)) : $0 }
@@ -189,18 +216,68 @@ struct FilmLabDefaultUpdateBackend: FilmLabUpdateBackend {
     init() { FilmLabUpdateWork.removeLeftovers() }
 
     func fetch() async throws -> [FilmLabUpdateItem] {
-        guard !FilmLabUpdateConfig.publicKey.isEmpty else {
+        try await Self.fetch()
+    }
+
+    static func fetch(publicKey: String = FilmLabUpdateConfig.publicKey, feedOverride: URL? = FilmLabUpdateConfig.feedOverride,
+                      runningBuild: String = FilmLabUpdater.runningBuild, runningVersion: String = FilmLabUpdater.runningVersion,
+                      system: String = FilmLabUpdater.systemVersion, configuration: URLSessionConfiguration = .ephemeral,
+                      mirrorTimeout: TimeInterval = 5, githubTimeout: TimeInterval = 15) async throws -> [FilmLabUpdateItem] {
+        guard !publicKey.isEmpty else {
             throw FilmLabUpdateFailure(message: L("This version cannot update itself yet."), detail: "no public key")
         }
-        let feed = FilmLabUpdateConfig.feedURL
+        try Task.checkCancellation()
+        if let feedOverride {
+            do {
+                return try await fetchFeed(feedOverride, timeout: githubTimeout, configuration: configuration)
+            } catch {
+                try FilmLabUpdateConfig.checkCancellation(error)
+                throw error
+            }
+        }
+        var mirrorItems: [FilmLabUpdateItem]?
+        do {
+            let items = try await fetchFeed(FilmLabUpdateConfig.mirrorFeed, timeout: mirrorTimeout, configuration: configuration)
+            if FilmLabAppcast.newest(items, thanBuild: runningBuild, version: runningVersion, system: system) != nil {
+                return items
+            }
+            mirrorItems = items
+        } catch {
+            try FilmLabUpdateConfig.checkCancellation(error)
+        }
+        do {
+            let items = try await fetchFeed(FilmLabUpdateConfig.feed, timeout: githubTimeout, configuration: configuration)
+            return items + (mirrorItems ?? [])
+        } catch {
+            try FilmLabUpdateConfig.checkCancellation(error)
+            if let mirrorItems { return mirrorItems }
+            throw error
+        }
+    }
+
+    private static func fetchFeed(_ feed: URL, timeout: TimeInterval, configuration: URLSessionConfiguration)
+        async throws -> [FilmLabUpdateItem] {
+        try Task.checkCancellation()
         guard FilmLabUpdateConfig.allowed(feed) else {
             throw FilmLabUpdateFailure(message: L("The update address is not safe."), detail: "feed address not allowed")
         }
-        var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("FilmLab/\(FilmLabUpdater.runningVersion)", forHTTPHeaderField: "User-Agent")
-        let session = URLSession(configuration: .ephemeral, delegate: FilmLabUpdateRedirects(), delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: FilmLabUpdateRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
+        let appcastRequest = request
+        let (data, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+            // This is a wall-clock deadline, even if a server dribbles out bytes or redirects.
+            group.addTask { try await session.data(for: appcastRequest) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeout))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw URLError(.unknown) }
+            return result
+        }
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let final = response.url, FilmLabUpdateConfig.allowed(final) else { throw URLError(.badServerResponse) }
         return try FilmLabAppcast.parse(data)
@@ -230,9 +307,24 @@ struct FilmLabDefaultUpdateBackend: FilmLabUpdateBackend {
 
 /// Reject a downgrade to HTTP before URLSession follows it, including the archive's redirects.
 class FilmLabUpdateRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let allowLocalHTTP: Bool
+
+    init(allowLocalHTTP: Bool = FilmLabUpdateConfig.isCheckCopy && FilmLabUpdateConfig.forcedLaunchCheck) {
+        self.allowLocalHTTP = allowLocalHTTP
+    }
+
+    func allows(_ url: URL) -> Bool {
+        FilmLabUpdateConfig.allowed(url, isCheck: allowLocalHTTP, argPresent: allowLocalHTTP)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url.map { FilmLabUpdateConfig.allowed($0) } == true ? request : nil)
+        guard let url = request.url, allows(url),
+              response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 
@@ -291,6 +383,13 @@ final class FilmLabUpdater {
     var isBusy: Bool {
         switch phase {
         case .checking, .downloading, .verifying, .installing: true
+        default: false
+        }
+    }
+
+    var canCancelDownload: Bool {
+        switch phase {
+        case .downloading, .verifying: true
         default: false
         }
     }
@@ -374,8 +473,9 @@ final class FilmLabUpdater {
             do {
                 let staged = try await backend.prepare(item) { [weak self] fraction in
                     Task { @MainActor in
-                        guard let self, self.attemptID == id, case .downloading = self.phase else { return }
-                        self.phase = .downloading(fraction)
+                        guard let self, self.attemptID == id, case .downloading(let previous) = self.phase else { return }
+                        // A fresh source has to catch up to any progress already shown.
+                        self.phase = .downloading(max(previous, min(0.99, fraction)))
                     }
                 } verifying: { [weak self] in
                     Task { @MainActor in
@@ -389,7 +489,7 @@ final class FilmLabUpdater {
                 try await backend.install(staged) { [weak self] in self?.shownItem = nil }
             } catch {
                 shownItem = item
-                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     phase = .available(item)
                 } else if let failure = error as? FilmLabUpdateFailure, failure.cannotUpdateInPlace {
                     phase = .cannotUpdateInPlace(failure.message, FilmLabUpdateConfig.downloadPage)
@@ -405,11 +505,249 @@ final class FilmLabUpdater {
     }
 
     func cancelDownload() {
-        guard case .downloading = phase else { return }
+        guard canCancelDownload else { return }
         // Keep the attempt busy until its cancellation handler has removed the work folder.
         attempt?.cancel()
     }
 
+}
+
+// MARK: - choosing the faster source
+
+/// One source's probe: a ranged request for the zip's first bytes, timed by the bytes that arrived, not by the first
+/// response (GitHub can answer at once in mainland China and then crawl).
+struct FilmLabUpdateProbe: Sendable, Equatable {
+    let url: URL
+    var bytes: Int64 = 0
+    /// Seconds from the request to the first body bytes, and to the last bytes counted.
+    var firstByte: Double?
+    var lastByte: Double?
+    /// All the bytes asked for arrived (or the whole, shorter, body).
+    var finished = false
+    var failed = false
+
+    /// Body bytes a second once they flow; nil when nothing arrived.
+    var rate: Double? {
+        guard bytes > 0, let first = firstByte, let last = lastByte else { return nil }
+        // Everything in one burst (a near or fast server): the pace from the request is the only measure there is.
+        return last - first > 0.05 ? Double(bytes) / (last - first) : Double(bytes) / max(last, 0.001)
+    }
+
+    /// Seconds a whole download of `length` bytes would take at this pace.
+    func estimate(_ length: Int64) -> Double? {
+        guard let rate, rate > 0 else { return nil }
+        return (firstByte ?? 0) + Double(length) / rate
+    }
+
+    var summary: String {
+        let state = failed ? "failed" : finished ? "done" : "partial"
+        return "\(url.host ?? "?") \(state) \(bytes) B" + (lastByte.map { String(format: " in %.2f s", $0) } ?? "")
+    }
+}
+
+enum FilmLabUpdateSourceProbe {
+    /// Finished probes by estimated download time; then unfinished ones by bytes received; then those that received
+    /// nothing, in the given order; failed ones last. Ties keep the given order.
+    static func rank(_ sources: [URL], _ probes: [FilmLabUpdateProbe], length: Int64) -> [URL] {
+        func probe(_ url: URL) -> FilmLabUpdateProbe? { probes.first { $0.url == url } }
+        func group(_ url: URL) -> Int {
+            guard let p = probe(url), !p.failed else { return probe(url) == nil ? 2 : 3 }
+            if p.finished, p.estimate(length) != nil { return 0 }
+            return p.bytes > 0 ? 1 : 2
+        }
+        return sources.enumerated().sorted { a, b in
+            let ga = group(a.element), gb = group(b.element)
+            if ga != gb { return ga < gb }
+            if ga == 0, let ea = probe(a.element)?.estimate(length), let eb = probe(b.element)?.estimate(length), ea != eb {
+                return ea < eb
+            }
+            if ga == 1, let ba = probe(a.element)?.bytes, let bb = probe(b.element)?.bytes, ba != bb { return ba > bb }
+            return a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// Ask every source for its first `bytes` at once, for at most `limit`. A source that ignores Range is cut off at
+    /// `bytes`, so a probe never fetches the whole file. Cancelling the caller stops every probe at once.
+    static func measure(_ sources: [URL], bytes: Int64 = 1 << 20, limit: TimeInterval = 5,
+                        configuration: URLSessionConfiguration = .ephemeral,
+                        allowLocalHTTP: Bool = FilmLabUpdateConfig.isCheckCopy && FilmLabUpdateConfig.forcedLaunchCheck)
+        async throws -> [FilmLabUpdateProbe] {
+        try Task.checkCancellation()
+        let queue = DispatchQueue(label: "FilmLab.update.probe")
+        let delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.underlyingQueue = queue
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.timeoutIntervalForRequest = limit
+        let delegate = ProbeDelegate(want: bytes, allowLocalHTTP: allowLocalHTTP)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
+        defer { session.invalidateAndCancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<[FilmLabUpdateProbe], Error>) in
+                queue.async {
+                    delegate.begin(sources, session: session, limit: limit, queue: queue, continuation: c)
+                }
+            }
+        } onCancel: {
+            queue.async { delegate.end(cancelled: true) }
+        }
+    }
+
+    private final class ProbeDelegate: FilmLabUpdateRedirects, URLSessionDataDelegate, @unchecked Sendable {
+        // Touched only on the probe's serial queue.
+        let want: Int64
+        var probes: [FilmLabUpdateProbe] = []
+        var tasks: [Int: (index: Int, task: URLSessionDataTask)] = [:]
+        var open = Set<Int>()
+        var started = ContinuousClock.now
+        var continuation: CheckedContinuation<[FilmLabUpdateProbe], Error>?
+        var deadline: DispatchSourceTimer?
+        var cancelled = false
+
+        init(want: Int64, allowLocalHTTP: Bool) {
+            self.want = want
+            super.init(allowLocalHTTP: allowLocalHTTP)
+        }
+
+        func begin(_ sources: [URL], session: URLSession, limit: TimeInterval, queue: DispatchQueue,
+                   continuation: CheckedContinuation<[FilmLabUpdateProbe], Error>) {
+            self.continuation = continuation
+            // A cancel that arrived before the probes were set up.
+            if cancelled { end(cancelled: true); return }
+            probes = sources.map { FilmLabUpdateProbe(url: $0) }
+            started = .now
+            for (index, url) in sources.enumerated() {
+                guard allows(url) else { probes[index].failed = true; continue }
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: limit)
+                request.setValue("bytes=0-\(want - 1)", forHTTPHeaderField: "Range")
+                request.setValue("FilmLab/\(FilmLabUpdater.runningVersion)", forHTTPHeaderField: "User-Agent")
+                let task = session.dataTask(with: request)
+                tasks[task.taskIdentifier] = (index, task)
+                open.insert(task.taskIdentifier)
+            }
+            if open.isEmpty { end(cancelled: false); return }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + limit)
+            timer.setEventHandler { [weak self] in self?.end(cancelled: false) }
+            deadline = timer
+            timer.resume()
+            tasks.values.forEach { $0.task.resume() }
+        }
+
+        func end(cancelled: Bool) {
+            if cancelled { self.cancelled = true }
+            deadline?.cancel()
+            deadline = nil
+            tasks.values.forEach { $0.task.cancel() }
+            open.removeAll()
+            guard let c = continuation else { return }
+            continuation = nil
+            if cancelled { c.resume(throwing: CancellationError()) } else { c.resume(returning: probes) }
+        }
+
+        private func close(_ task: URLSessionTask) {
+            task.cancel()
+            open.remove(task.taskIdentifier)
+            if open.isEmpty { end(cancelled: false) }
+        }
+
+        private var now: Double {
+            let d = ContinuousClock.now - started
+            return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let i = tasks[dataTask.taskIdentifier]?.index, continuation != nil else { completionHandler(.cancel); return }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let url = http.url, allows(url) else {
+                probes[i].failed = true
+                completionHandler(.cancel)
+                close(dataTask)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard let i = tasks[dataTask.taskIdentifier]?.index, open.contains(dataTask.taskIdentifier) else { return }
+            let t = now
+            if probes[i].firstByte == nil { probes[i].firstByte = t }
+            probes[i].bytes = min(want, probes[i].bytes + Int64(data.count))
+            probes[i].lastByte = t
+            // A server that ignores Range would send the whole archive: stop at what was asked.
+            if probes[i].bytes >= want { probes[i].finished = true; close(dataTask) }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let i = tasks[task.taskIdentifier]?.index, open.contains(task.taskIdentifier) else { return }
+            if error == nil, probes[i].bytes > 0 { probes[i].finished = true } else { probes[i].failed = true }
+            close(task)
+        }
+    }
+}
+
+/// Whether a download slower than its probe should give way: judged over at least `window` seconds, it switches when
+/// the time left here is more than twice a whole download from the other source at that source's probed pace.
+struct FilmLabUpdateSwitchJudge {
+    let length: Int64
+    let alternative: Double?
+    let window: Double
+    private var samples: [(t: Double, bytes: Double)] = [(0, 0)]
+
+    init(length: Int64, alternative: Double?, window: Double) {
+        self.length = length
+        self.alternative = alternative
+        self.window = window
+    }
+
+    mutating func shouldSwitch(at t: Double, fraction: Double) -> Bool {
+        guard let alternative, length > 0 else { return false }
+        // The most that has arrived: a restart on the same source is not negative speed.
+        let bytes = max(samples.last?.bytes ?? 0, max(0, min(1, fraction)) * Double(length))
+        samples.append((t, bytes))
+        // The baseline is the newest sample at least `window` old: a short dip inside the window cannot decide.
+        while samples.count > 2, t - samples[1].t >= window { samples.removeFirst() }
+        guard let base = samples.first, t - base.t >= window else { return false }
+        let remaining = Double(length) - bytes
+        guard remaining > 0 else { return false }
+        let rate = (bytes - base.bytes) / (t - base.t)
+        return rate <= 0 || remaining / rate > 2 * alternative
+    }
+}
+
+/// The judge as the download's progress callback reaches it, on URLSession's queue; it cancels the transfer once.
+final class FilmLabUpdateSwitchWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var judge: FilmLabUpdateSwitchJudge
+    private let started = ContinuousClock.now
+    private var task: Task<Void, Error>?
+    private var didFire = false
+
+    init(length: Int64, alternative: Double?, window: Double) {
+        judge = FilmLabUpdateSwitchJudge(length: length, alternative: alternative, window: window)
+    }
+
+    var fired: Bool { lock.lock(); defer { lock.unlock() }; return didFire }
+
+    func attach(_ task: Task<Void, Error>) {
+        lock.lock()
+        self.task = task
+        let cancel = didFire
+        lock.unlock()
+        if cancel { task.cancel() }
+    }
+
+    func record(_ fraction: Double) {
+        let d = ContinuousClock.now - started
+        let t = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+        lock.lock()
+        guard !didFire, judge.shouldSwitch(at: t, fraction: fraction) else { lock.unlock(); return }
+        didFire = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+    }
 }
 
 // MARK: - download, check, stage, swap
@@ -437,6 +775,11 @@ enum FilmLabUpdateInstall {
                         publicKey: String = FilmLabUpdateConfig.publicKey,
                         registry: URL = FilmLabUpdateWork.registry,
                         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+                        feedOverride: URL? = FilmLabUpdateConfig.feedOverride,
+                        probe: @escaping @Sendable ([URL]) async throws -> [FilmLabUpdateProbe] = { sources in
+                            try await FilmLabUpdateSourceProbe.measure(sources)
+                        },
+                        switchWindow: Double = 10,
                         transfer: @escaping @Sendable (URL, URL, @escaping @Sendable (Double) -> Void) async throws -> Void = { url, target, progress in
                             try await download(url, to: target, progress: progress)
                         })
@@ -477,27 +820,82 @@ enum FilmLabUpdateInstall {
             return Failure(message: message, detail: detail)
         }
         let archive = work.appendingPathComponent("update.zip")
-        do {
-            try await transfer(item.url, archive, progress)
-            try Task.checkCancellation()
-        } catch {
-            throw fail(L("The update could not be downloaded. FilmLab was not changed."), "download: \(error)")
+        let bad = L("The downloaded file did not pass the check and was thrown away. FilmLab was not changed.")
+        var lastBadFile: Failure?
+        var lastDownloadError: Error?
+        var accepted = false
+        var queue = FilmLabUpdateConfig.archiveSources(item, feedOverride: feedOverride).filter { FilmLabUpdateConfig.allowed($0) }
+        // The fastest source first: the Hong Kong mirror helps in mainland China and slows a download in the US.
+        // The probe's bytes are counted and thrown away; nothing of them reaches `archive`.
+        var probes: [FilmLabUpdateProbe] = []
+        if queue.count > 1 {
+            probes = try await probe(queue)
+            queue = FilmLabUpdateSourceProbe.rank(queue, probes, length: item.length)
+            Log.note(.app, "update: sources", ["order": queue.map { $0.host ?? "?" }.joined(separator: " > "),
+                                                "probes": probes.map(\.summary).joined(separator: "; ")])
         }
         try Task.checkCancellation()
-        verifying()
-        let bad = L("The downloaded file did not pass the check and was thrown away. FilmLab was not changed.")
-        let size = (try? fm.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? -1
-        if item.length > 0, size != item.length { throw fail(bad, "length \(size) != \(item.length)") }
-        guard let bytes = try? Data(contentsOf: archive, options: .mappedIfSafe),
-              validArchive(bytes, signature: item.signature, publicKey: publicKey) else {
-            throw fail(bad, "EdDSA signature does not match")
+        var switched = false
+        while !queue.isEmpty {
+            let source = queue.removeFirst()
+            try Task.checkCancellation()
+            // A source slower than its probe yields once to the fastest other probed source; never back again.
+            let alternative = switched ? nil : queue.lazy.compactMap { url in
+                probes.first { $0.url == url }?.estimate(item.length).map { (url: url, seconds: $0) }
+            }.first
+            let watch = FilmLabUpdateSwitchWatch(length: item.length, alternative: alternative?.seconds, window: switchWindow)
+            do {
+                let child = Task {
+                    try await transfer(source, archive) { fraction in
+                        progress(fraction)
+                        watch.record(fraction)
+                    }
+                }
+                watch.attach(child)
+                try await withTaskCancellationHandler { try await child.value } onCancel: { child.cancel() }
+            } catch {
+                if watch.fired, !Task.isCancelled, let alternative {
+                    // The partial file is from the slow source: start the other one afresh, keep this one as a fallback.
+                    Log.note(.app, "update: switching source", ["from": source.host ?? "?", "to": alternative.url.host ?? "?"])
+                    switched = true
+                    if fm.fileExists(atPath: archive.path) { try fm.removeItem(at: archive) }
+                    queue.removeAll { $0 == alternative.url }
+                    queue = [alternative.url] + queue + [source]
+                    continue
+                }
+                try FilmLabUpdateConfig.checkCancellation(error)
+                lastDownloadError = error
+                if fm.fileExists(atPath: archive.path) { try fm.removeItem(at: archive) }
+                continue
+            }
+            try Task.checkCancellation()
+            let size = (try? fm.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? -1
+            if item.length <= 0 || size != item.length {
+                lastBadFile = fail(bad, "length \(size) != \(item.length)")
+            } else if let bytes = try? Data(contentsOf: archive, options: .mappedIfSafe),
+                      validArchive(bytes, signature: item.signature, publicKey: publicKey) {
+                accepted = true
+                break
+            } else {
+                lastBadFile = fail(bad, "EdDSA signature does not match")
+            }
+            if fm.fileExists(atPath: archive.path) { try fm.removeItem(at: archive) }
         }
+        try Task.checkCancellation()
+        guard accepted else {
+            if let lastBadFile { throw lastBadFile }
+            throw fail(L("The update could not be downloaded. FilmLab was not changed."),
+                       "download: \(lastDownloadError ?? URLError(.unsupportedURL))")
+        }
+        verifying()
 
+        try Task.checkCancellation()
         let unpacked = work.appendingPathComponent("unpacked", isDirectory: true)
         try? fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
         guard run("/usr/bin/ditto", ["-x", "-k", archive.path, unpacked.path]).status == 0 else {
             throw fail(bad, "ditto could not unpack")
         }
+        try Task.checkCancellation()
         try? fm.removeItem(at: archive)
         let found = ((try? fm.contentsOfDirectory(atPath: unpacked.path)) ?? []).filter { !$0.hasPrefix(".") && $0 != "__MACOSX" }
         guard found.count == 1, found[0].hasSuffix(".app") else { throw fail(bad, "archive holds \(found)") }
@@ -553,41 +951,123 @@ enum FilmLabUpdateInstall {
         let progress: @Sendable (Double) -> Void
         let target: URL
         var continuation: CheckedContinuation<Void, Error>?
-        var moved: Error?
-        init(progress: @escaping @Sendable (Double) -> Void, target: URL) { self.progress = progress; self.target = target }
+        var failure: Error?
+        var responseMonitor: DispatchSourceTimer?
+        init(progress: @escaping @Sendable (Double) -> Void, target: URL, allowLocalHTTP: Bool) {
+            self.progress = progress
+            self.target = target
+            super.init(allowLocalHTTP: allowLocalHTTP)
+        }
 
+        private func usable(_ response: URLResponse?) -> Bool {
+            guard let http = response as? HTTPURLResponse, let url = http.url else { return false }
+            return (200..<300).contains(http.statusCode) && allows(url)
+        }
+
+        func watchHeaders(of task: URLSessionDownloadTask, on queue: DispatchQueue) {
+            // Download tasks have no response delegate callback. Check for headers on the delegate
+            // queue so an HTTP error can fail over even if its body never arrives.
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+            timer.setEventHandler { [weak self, weak task] in
+                guard let self, let task, let response = task.response as? HTTPURLResponse,
+                      !(300..<400).contains(response.statusCode) else { return }
+                self.responseMonitor?.cancel()
+                self.responseMonitor = nil
+                if !self.usable(response) {
+                    self.failure = URLError(.badServerResponse)
+                    task.cancel()
+                }
+            }
+            responseMonitor = timer
+            timer.resume()
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didResumeAtOffset offset: Int64,
+                        expectedTotalBytes expected: Int64) {
+            if expected > 0 { progress(Double(offset) / Double(expected)) }
+        }
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
                         totalBytesWritten written: Int64, totalBytesExpectedToWrite expected: Int64) {
+            if let response = downloadTask.response, !usable(response) {
+                failure = URLError(.badServerResponse)
+                downloadTask.cancel()
+                return
+            }
             if expected > 0 { progress(Double(written) / Double(expected)) }
         }
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-            if let http = downloadTask.response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode) || http.url.map({ !FilmLabUpdateConfig.allowed($0) }) == true {
-                moved = URLError(.badServerResponse); return
+            guard usable(downloadTask.response) else {
+                failure = URLError(.badServerResponse)
+                return
             }
-            do { try FileManager.default.moveItem(at: location, to: target) } catch { moved = error }
+            do { try FileManager.default.moveItem(at: location, to: target) } catch { failure = error }
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            responseMonitor?.cancel()
+            responseMonitor = nil
             let c = continuation; continuation = nil
-            if let e = error ?? moved { c?.resume(throwing: e) } else { c?.resume() }
-            session.finishTasksAndInvalidate()
+            if let response = task.response, !usable(response) { failure = URLError(.badServerResponse) }
+            if let e = failure ?? error { c?.resume(throwing: e) } else { c?.resume() }
         }
     }
 
     static func download(_ url: URL, to target: URL, progress: @escaping @Sendable (Double) -> Void,
-                         configuration: URLSessionConfiguration = .ephemeral) async throws {
-        guard FilmLabUpdateConfig.allowed(url) else { throw URLError(.unsupportedURL) }
-        let delegate = DownloadDelegate(progress: progress, target: target)
-        configuration.timeoutIntervalForRequest = 30
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                         configuration: URLSessionConfiguration = .ephemeral, idleTimeout: TimeInterval = 20,
+                         retryPause: Duration = .milliseconds(400),
+                         allowLocalHTTP: Bool = FilmLabUpdateConfig.isCheckCopy && FilmLabUpdateConfig.forcedLaunchCheck)
+        async throws {
+        guard FilmLabUpdateConfig.allowed(url, isCheck: allowLocalHTTP, argPresent: allowLocalHTTP)
+        else { throw URLError(.unsupportedURL) }
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.timeoutIntervalForRequest = idleTimeout
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: idleTimeout)
+        request.setValue("FilmLab/\(FilmLabUpdater.runningVersion)", forHTTPHeaderField: "User-Agent")
+        let delegate = DownloadDelegate(progress: progress, target: target, allowLocalHTTP: allowLocalHTTP)
+        let networkQueue = DispatchQueue(label: "FilmLab.update.download")
+        let delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.underlyingQueue = networkQueue
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
+        // Keep the ephemeral session alive while its resume data can still refer to a partial file.
+        defer { session.finishTasksAndInvalidate() }
+        var resumeData: Data?
+        var stalled = false
+        for retry in 0...3 {
+            try Task.checkCancellation()
+            do {
+                try await downloadAttempt(request, resumeData: resumeData, session: session,
+                                          delegate: delegate, queue: networkQueue)
+                try Task.checkCancellation()
+                return
+            } catch {
+                try FilmLabUpdateConfig.checkCancellation(error)
+                let code = (error as? URLError)?.code
+                resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+                // A stall keeps what has arrived and continues here once; a second one, or a source that
+                // sent nothing, yields to the next URL.
+                let continuesStall = code == .timedOut && resumeData != nil && !stalled
+                if code == .timedOut { stalled = true }
+                guard retry < 3, continuesStall ||
+                      [.networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed]
+                          .contains(code) else { throw error }
+                try await Task.sleep(for: retryPause)
+            }
+        }
+    }
+
+    private static func downloadAttempt(_ request: URLRequest, resumeData: Data?, session: URLSession,
+                                        delegate: DownloadDelegate, queue: DispatchQueue) async throws {
         let cancellation = DownloadCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                delegate.continuation = c
-                var request = URLRequest(url: url)
-                request.setValue("FilmLab/\(FilmLabUpdater.runningVersion)", forHTTPHeaderField: "User-Agent")
-                let task = session.downloadTask(with: request)
-                cancellation.start(task)
+                queue.async {
+                    delegate.continuation = c
+                    delegate.failure = nil
+                    let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
+                    delegate.watchHeaders(of: task, on: queue)
+                    cancellation.start(task)
+                }
             }
         } onCancel: { cancellation.cancel() }
     }
@@ -597,11 +1077,11 @@ enum FilmLabUpdateInstall {
         private let lock = NSLock()
         private var task: URLSessionDownloadTask?
         private var cancelled = false
-        func start(_ next: URLSessionDownloadTask) {
+        func start(_ task: URLSessionDownloadTask) {
             lock.lock()
-            task = next
-            if cancelled { next.cancel() }
-            next.resume()
+            self.task = task
+            task.resume()
+            if cancelled { task.cancel() }
             lock.unlock()
         }
         func cancel() {

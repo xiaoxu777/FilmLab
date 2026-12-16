@@ -124,7 +124,7 @@ struct FilmLabUpdateSheet: View {
                 if let page = updater.downloadPage {
                     Button(L("Open Download Page")) { UIApplication.shared.open(page) }
                         .buttonStyle(MacSettingsButtonStyle(kind: .primary))
-                } else if case .downloading = updater.phase {
+                } else if updater.canCancelDownload {
                     Button(L("Cancel")) { updater.cancelDownload() }
                         .buttonStyle(MacSettingsButtonStyle())
                 } else {
@@ -163,7 +163,14 @@ struct FilmLabUpdateProgress: View {
         case .downloading(let f):
             VStack(alignment: .leading, spacing: MacMetric.pt(6)) {
                 ProgressView(value: max(0, min(1, f))).tint(Theme.accent)
-                Text(L("Downloading…")).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
+                HStack(spacing: MacMetric.pt(6)) {
+                    Text(L("Downloading…")).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
+                    // Before the first byte (the sources are being timed, up to 5 s) the bar is empty: a small
+                    // spinner in the text's line says it is not stuck, and goes once the bar moves.
+                    if f <= 0 {
+                        ProgressView().controlSize(.mini).frame(height: MacMetric.pt(12))
+                    }
+                }
             }
         case .verifying:
             Text(L("Checking the download…")).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
@@ -201,7 +208,7 @@ struct FilmLabUpdateSettingsGroup: View {
                 if let page = updater.downloadPage {
                     Button(L("Open Download Page")) { UIApplication.shared.open(page) }
                         .buttonStyle(MacSettingsButtonStyle(kind: .primary))
-                } else if case .downloading = updater.phase {
+                } else if updater.canCancelDownload {
                     Button(L("Cancel")) { updater.cancelDownload() }
                         .buttonStyle(MacSettingsButtonStyle())
                 } else if case .available(let item) = updater.phase {
