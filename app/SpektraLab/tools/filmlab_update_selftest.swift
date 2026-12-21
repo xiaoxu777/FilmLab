@@ -293,8 +293,8 @@ struct FilmLabUpdateSelfTest {
         expect(FilmLabAppcast.compare("2.9.0", "2.9") == 0, "missing numeric part is zero")
         // Download page (2026-12-20): FilmLab's page on laminate.one. A failed install and an informational item (no
         // archive, only a page) both lead to a page, and only the owner's own pages may be opened.
-        expect(FilmLabUpdateConfig.downloadPage.absoluteString == "https://laminate.one/filmlab",
-               "download page is laminate.one's FilmLab page")
+        expect(FilmLabUpdateConfig.downloadPage.absoluteString == "https://laminate.one/filmlab/update",
+               "download page is laminate.one's FilmLab update page")
         for (link, allowed) in [("https://laminate.one/filmlab", true), ("https://ericxu.me/apps/filmlab", true),
                                 ("https://www.ericxu.me/apps/filmlab", true),
                                 ("https://github.com/xiaoxu777/FilmLab/releases/latest", true),

@@ -24,7 +24,7 @@
 #
 #   Two feeds (2026-12-21, the owner: "这个版本后的更新就不要往老设备推送了"):
 #     updates.xml  this release, read by 2.8.3 and later (FilmLabUpdateConfig.mirrorFeed / .feed).
-#     appcast.xml  what apps before 2.8.3 read, frozen at one notice that sends them to laminate.one/filmlab
+#     appcast.xml  what apps before 2.8.3 read, frozen at one notice that sends them to laminate.one/filmlab/update
 #                  (their key is gone, so they cannot install any later release in place). It is
 #                  tools/legacy-appcast.xml, made once by the 2.8.3 release from tools/legacy-update-notice.txt with
 #                  that release's zip on GitHub; every release attaches it unchanged, since 2.6.0-2.8.1 read the latest
@@ -256,7 +256,7 @@ To publish (the owner, when ready; this script never does it):
    $MIRROR/appcast.xml   (the frozen notice for older apps; the same file every release)
 5. Check that GitHub's feeds serve them; its cache can keep an old feed for an hour or so:
    curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/updates.xml | grep -E 'sparkle:(version|shortVersionString)'
-   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml | grep laminate.one
+   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml | grep laminate.one/filmlab/update
 6. Only then, in the OSS web console, delete the older releases/filmlab-v* folders from the mirror.
    Keep releases/$TAG/, updates.xml, appcast.xml and every other project's folders. GitHub releases stay.
 EOF
