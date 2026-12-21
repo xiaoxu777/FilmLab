@@ -226,6 +226,7 @@ final class FilmLabOpening {
         normalSizePolicyAllowed = true
         MacWindow.applyMinimumSize()
         MacWindow.hideTitle()
+        MacWindow.holdActiveAppearance()
         if wasLeaving {
             if FilmLabHome.shared.welcome { FilmLabHome.shared.openingWelcome(reveal: false) }
             FilmLabHome.shared.openingWelcome(reveal: true)
@@ -245,6 +246,7 @@ final class FilmLabOpening {
         lease = nil
         heldShellSize = nil; active = false; phase = .done; rootVisible = true
         MacWindow.hideTitle()
+        MacWindow.holdActiveAppearance()
         drainCompletions()
         if replayQueued {
             replayQueued = false

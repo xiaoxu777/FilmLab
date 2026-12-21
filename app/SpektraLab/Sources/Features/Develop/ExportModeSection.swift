@@ -39,6 +39,18 @@ final class FilmLabExportUI {
 /// The kept recipe, named as the saved one it matches (as the Export page opens it).
 @MainActor
 enum FilmLabExportRecipe {
+    /// What 导出's button exports with: 专业版's kept recipe, or in 普通版 the chosen purpose's (`FilmLabExportPurposeUI`).
+    static func now(_ settings: AppSettings, _ recipes: ExportRecipeStore) -> ExportRecipe {
+        FeatureFlags.simpleWindow ? FilmLabExportPurposeUI.shared.recipe(settings) : binding(settings, recipes).wrappedValue
+    }
+
+    /// The purpose's sheet 导出's button exports with (普通版's 加白边 / 加黑边); nil in 专业版.
+    static func platformPadNow() -> ExportPlatformPad? {
+        guard FeatureFlags.simpleWindow else { return nil }
+        let ui = FilmLabExportPurposeUI.shared
+        return ui.purpose.platformPad(ui.border)
+    }
+
     static func binding(_ settings: AppSettings, _ recipes: ExportRecipeStore) -> Binding<ExportRecipe> {
         Binding(get: {
             var r = ExportRecipe.opening(settings.recipe)
@@ -134,7 +146,12 @@ final class FilmLabFrameBorderSettings {
 
     func capture(_ recipe: ExportRecipe) -> ExportRecipe {
         var result = recipe
-        result.frame = recipe.frame ?? current
+        if recipe.frame == nil {
+            var border = current
+            // 导出's FilmLab mark on the paper widens the bottom edge for it (`ExportFrameLayout.make`).
+            border.markBand = FilmLabCreditMarkSettings.shared.reservesBand ? true : nil
+            result.frame = border
+        }
         return result
     }
 }
@@ -377,6 +394,7 @@ struct ExportModeSection: View {
                 FilmLabExportCreditSection()
             }
             FilmLabFrameBorderSection()
+            FilmLabCreditMarkSection()
             FilmLabSectionHeader(title: L("Save to"), folded: saveFolded, id: "export.save",
                                  value: r.destination == .files ? ui.folder.map { MacExportFolder.place($0) } : r.destination.shownTitle) {
                 saveFolded.toggle()
@@ -487,10 +505,7 @@ struct FilmLabExportFooter: View {
     }
 
     /// What the button exports with: 专业版's kept recipe, or in 普通版 the chosen purpose's (`FilmLabExportPurposeUI`).
-    private var recipeNow: ExportRecipe {
-        FeatureFlags.simpleWindow ? FilmLabExportPurposeUI.shared.recipe(settings)
-                                  : FilmLabExportRecipe.binding(settings, recipes).wrappedValue
-    }
+    private var recipeNow: ExportRecipe { FilmLabExportRecipe.now(settings, recipes) }
 
     /// The summary's first line: "TIFF 16-bit · ProPhoto · Full", or in 普通版 "JPEG · 约 2.4 MB".
     private func headline(_ r: ExportRecipe, colour: String) -> String {

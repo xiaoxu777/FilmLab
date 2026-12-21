@@ -212,7 +212,7 @@ extension FrameEdit {
         for field in dateBack.wire(text: film.dateText, filmEdge: filmEdge, dataText: film.dataText) { wire[field.name] = field.value }
         // PRD-D (`LensEdge.swift`): the frame's leak, with the overscan seeds it reads when the film edge is off, and
         // the lens in front of it. A frame's own develop only (`film` given): never a stock card's or a meter's.
-        for field in leakWire(bodySeed: film.bodySeed, rate: film.leakRate) { wire[field.name] = field.value }
+        for field in leakWire(bodySeed: film.bodySeed, rate: film.leakRate, edgeText: film.edgeText) { wire[field.name] = field.value }
         for field in lens.wire { wire[field.name] = field.value }
         return wire
     }

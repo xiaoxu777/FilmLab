@@ -387,12 +387,32 @@ struct Boxed<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendabl
     static func == (a: Boxed, b: Boxed) -> Bool { a.storage === b.storage || a.storage.value == b.storage.value }
 }
 
+// MARK: - the edit as the pages before 个性化 show it
+
+extension FrameEdit {
+    /// **The edit as 冲洗 and 二级调色 show it** (FilmLab, the owner, 2026-11-24: "只有在导出界面才可以看到加上片边的效果"):
+    /// everything 个性化 adds held back — 片边, 日期后背 and the watermarks (`OpenFrameSession.shownEdit`, the browser's
+    /// tiles). A film edge on a frame without film emulation (edge-only) stays: it is the picture there.
+    var withoutPersonalize: FrameEdit {
+        guard filmEdge.active || dateBack.active || !watermarks.isEmpty else { return self }
+        var e = self
+        e.filmEdge.active = !appliesFilm && filmEdge.active
+        // The film is still shot through the edge's camera: the leak stays where 个性化 lays it (`leakCamera`).
+        e.filmEdge.heldBack = appliesFilm && filmEdge.active
+        e.dateBack.active = false
+        e.watermarks = []
+        return e
+    }
+}
+
 // MARK: - the frame's wire for them
 
 extension FrameEdit {
-    /// The camera a leak is laid on: the film edge's format while it is on; otherwise a 135 body, as the date
-    /// back's is (`DateBackSettings.camera`), so the two agree on `overscan_format`.
-    var leakCamera: FilmEdgeFormat { filmEdge.effective ? filmEdge.format : .f135 }
+    /// The camera a leak is laid on: the film edge's format while it is on — drawn, or held back by a page that shows
+    /// the picture without it (`FilmEdgeSettings.heldBack`, 冲洗 before 个性化), so 冲洗 lays the leak 个性化 and the
+    /// export lay; otherwise a 135 body, as the date back's is (`DateBackSettings.camera`), so the two agree on
+    /// `overscan_format` (a held-back edge holds the date back too: `withoutPersonalize`).
+    var leakCamera: FilmEdgeFormat { filmEdge.shotThrough ? filmEdge.format : .f135 }
 
     /// Whether the frame's leak kind is drawn: on, of a kind its camera can have, and an engine that has leaks.
     var leakKindIsDrawn: Bool {
@@ -405,11 +425,23 @@ extension FrameEdit {
     /// Whether any of the frame's leak is drawn.
     var leakIsDrawn: Bool { leakKindIsDrawn || leakEdgeIsDrawn }
 
+    /// Whether this edit's leak is laid other than `old`'s because of the camera (个性化's reminder, the owner,
+    /// 2026-12-20: 「因为更换大画幅而改变光晕，我希望有个小弹窗提醒下」): a leak drawn on either side, and another camera,
+    /// or a kind one camera has and the other has not. A leak's place, width and length are millimetres of its camera's
+    /// film and gate (`leak_layout`), and `auto` draws a 120 back's spot that a 135 body has not, so any other camera
+    /// moves it on the picture. No leak, an edge that is off (its leak is a 135 body's whatever format it keeps), or
+    /// the same camera: nothing to say.
+    func leakMoves(from old: FrameEdit) -> Bool {
+        guard leakIsDrawn || old.leakIsDrawn else { return false }
+        return leakCamera != old.leakCamera || leakKindIsDrawn != old.leakKindIsDrawn || leakIsDrawn != old.leakIsDrawn
+    }
+
     /// `leak_*`, and — with the film edge off — the overscan seeds the leak reads (API-SPEC §21.1's
     /// seeds), from the same body and frame seed the film edge sends, so the leak does not move when the film
     /// edge goes on. `bodySeed` is the host's body for a frame with none of its own; `rate` is `LeakSettings.rateAlone`
-    /// for one picture and `rateBatch` for a batch export.
-    func leakWire(bodySeed: Int, rate: Double = LeakSettings.rateAlone) -> [(name: String, value: ParamValue)] {
+    /// for one picture and `rateBatch` for a batch export; `edgeText` is the film's edge words (`FilmWire.edgeText`), which
+    /// a held-back edge's frame number is read through as the drawn edge's is (`FilmEdgeSettings.engineNumber`).
+    func leakWire(bodySeed: Int, rate: Double = LeakSettings.rateAlone, edgeText: String = "") -> [(name: String, value: ParamValue)] {
         guard leakIsDrawn else { return [] }
         var out: [(name: String, value: ParamValue)] = []
         // The kind and its strength only while it is drawn: with the edge burn alone `leak_kind` stays at its rest,
@@ -434,11 +466,15 @@ extension FrameEdit {
         }
         if !filmEdge.effective {
             let body = filmEdge.cameraSeed == 0 ? bodySeed : filmEdge.cameraSeed
+            // A held-back edge: the number the drawn edge sends (a Kodak half frame's A reads one on); an edge that is
+            // off, its number as it always was.
+            let number = filmEdge.shotThrough ? filmEdge.engineNumber(edgeText: edgeText)
+                                              : filmEdge.frameNumber.clamped(to: FilmEdgeSettings.frameNumberRange)
             out += [
                 ("overscan_format", .string(leakCamera.rawValue)),
                 ("overscan_camera_seed", .double(Double(body.clamped(to: FilmEdgeSettings.seedRange)))),
                 ("overscan_frame_seed", .double(Double(frameSeed.clamped(to: FilmEdgeSettings.seedRange)))),
-                ("overscan_frame_number", .double(Double(filmEdge.frameNumber.clamped(to: FilmEdgeSettings.frameNumberRange)))),
+                ("overscan_frame_number", .double(Double(number))),
             ]
         }
         return out

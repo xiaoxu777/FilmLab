@@ -34940,6 +34940,28 @@
         }
       }
     },
+    "New format: the light leak moves and changes size" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "判型が変わり、光漏れの位置と大きさも変わりました"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "换了画幅，漏光的位置和大小随之变化"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "換了畫幅，漏光的位置和大小隨之變化"
+          }
+        }
+      }
+    },
     "Spot {a light leak}" : {
       "localizations" : {
         "ja" : {
@@ -42248,6 +42270,182 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "四周加邊"
+          }
+        }
+      }
+    },
+    "Made with FilmLab" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab で制作"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用 FilmLab 制作"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用 FilmLab 製作"
+          }
+        }
+      }
+    },
+    "FilmLab Watermark" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 透かし"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 水印"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FilmLab 浮水印"
+          }
+        }
+      }
+    },
+    "Icon Only" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アイコンのみ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "纯图标"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "純圖示"
+          }
+        }
+      }
+    },
+    "Film Edge Print" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "エッジプリント"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "片边"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "片邊"
+          }
+        }
+      }
+    },
+    "On the Photo" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写真の上"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片上"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "照片上"
+          }
+        }
+      }
+    },
+    "On the Border" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フチの上"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "白边上"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "白邊上"
+          }
+        }
+      }
+    },
+    "A FilmLab mark with a QR code to the download page, in the photo's lower right or on the border below it." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ダウンロードページへの QR コード付きの FilmLab マークを、写真の右下か、その下のフチに入れます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加一枚带下载二维码的 FilmLab 标记，放在照片右下角，或照片下方的白边上。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加一枚附下載 QR 碼的 FilmLab 標記，放在照片右下角，或照片下方的白邊上。"
+          }
+        }
+      }
+    },
+    "Turn on Border All Around above to put it on the border." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フチに入れるには、上の「四辺にフチ」をオンにしてください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要放在白边上，请先打开上方的「四周加边」。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要放在白邊上，請先開啟上方的「四周加邊」。"
           }
         }
       }

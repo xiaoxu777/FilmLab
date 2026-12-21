@@ -3,12 +3,13 @@
 // "FilmLab"), so Sparkle's own `sign_update --account FilmLab` could sign with it too.
 //
 //   swift tools/filmlab_update_key.swift generate              # once, by the owner: make the key (or show the one there)
-//   swift tools/filmlab_update_key.swift public                # the public key (FilmLabUpdateKey.publicKey)
+//   swift tools/filmlab_update_key.swift public                # the public key (first of FilmLabUpdateKey.publicKeys)
 //   swift tools/filmlab_update_key.swift sign <file>           # base64 sparkle:edSignature of the file's bytes
 //   swift tools/filmlab_update_key.swift sign <file> --key-file <seed-file>     # with a key file instead (tests)
 //   swift tools/filmlab_update_key.swift public --key-file <seed-file>
 //   swift tools/filmlab_update_key.swift test-key <seed-file>  # a throwaway key in a file, for checks only
 //   swift tools/filmlab_update_key.swift verify <file> <signature> <public-key>
+//   … --account FilmLab-spare                                 # any command, on the spare key instead
 //
 // The private key is never printed. Nothing here touches the network.
 import CryptoKit
@@ -16,7 +17,7 @@ import Foundation
 import Security
 
 let service = "https://sparkle-project.org"
-let account = "FilmLab"
+var account = "FilmLab"
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data("filmlab_update_key: \(message)\n".utf8))
@@ -58,6 +59,13 @@ func privateKey(_ seed: Data) -> Curve25519.Signing.PrivateKey {
 }
 
 var args = Array(CommandLine.arguments.dropFirst())
+// --account <name>: another key under the same service. The spare key (FilmLabUpdateKey.publicKeys, second entry) is
+// made as `generate --account FilmLab-spare`, copied to the owner's password manager, and may then leave this Mac.
+if let i = args.firstIndex(of: "--account") {
+    guard i + 1 < args.count, !args[i + 1].isEmpty else { fail("--account needs a name") }
+    account = args[i + 1]
+    args.removeSubrange(i...(i + 1))
+}
 var keyFile: String?
 if let i = args.firstIndex(of: "--key-file") {
     guard i + 1 < args.count else { fail("--key-file needs a path") }
@@ -73,7 +81,7 @@ func seed() -> Data {
 switch args.first {
 case "generate":
     if let existing = keychainSeed() {
-        print("The keychain already has FilmLab's update key. Public key:")
+        print("The keychain already has the update key \"\(account)\". Public key:")
         print(privateKey(existing).publicKey.rawRepresentation.base64EncodedString())
         exit(0)
     }
@@ -81,13 +89,13 @@ case "generate":
     let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
     var q = query()
     q[kSecAttrLabel as String] = "Private key for signing FilmLab updates"
-    q[kSecAttrComment as String] = "Public key (FilmLabUpdateKey.publicKey):\n\n\(publicKey)"
+    q[kSecAttrComment as String] = "Public key (in FilmLabUpdateKey.publicKeys):\n\n\(publicKey)"
     q[kSecAttrDescription as String] = "private key"
     q[kSecAttrIsSensitive as String] = true
     q[kSecValueData as String] = key.rawRepresentation.base64EncodedData()
     let status = SecItemAdd(q as CFDictionary, nil)
     guard status == errSecSuccess else { fail("could not add the key to the keychain (status \(status))") }
-    print("Made FilmLab's update key in the login keychain. Public key:")
+    print("Made the update key \"\(account)\" in the login keychain. Back it up now (Keychain Access: search sparkle-project.org). Public key:")
     print(publicKey)
 case "public":
     print(privateKey(seed()).publicKey.rawRepresentation.base64EncodedString())

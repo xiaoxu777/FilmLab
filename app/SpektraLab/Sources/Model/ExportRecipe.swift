@@ -145,6 +145,10 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
         var enabled = true
         var percent = 6
         var colour: Colour = .white
+        /// 导出's FilmLab mark goes on the paper below the picture (`FilmLabCreditMarkSettings`): the bottom edge is
+        /// widened as far as the mark needs (`ExportFrameLayout.make`), the other three keep `percent`. Nil in every
+        /// border kept before 2026-12-20, and in one with the mark off or on the photograph.
+        var markBand: Bool? = nil
         var fraction: Double { enabled ? Double(percent.clamped(to: 1...25)) / 100 : 0 }
 
         func inset(for picture: PixelSize) -> Int {
@@ -156,14 +160,27 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
             return PixelSize(width: picture.width + margin, height: picture.height + margin)
         }
 
-        func aspect(around pictureAspect: Double) -> Double {
-            let margin = 2 * fraction * min(pictureAspect, 1)
-            return (pictureAspect + margin) / (1 + margin)
+        /// `footer`: the paper added under the picture for the FilmLab mark, of the picture's short edge (the file's
+        /// `ExportFrameLayout.footer`, as `FilmLabCreditMarkInput.footer` hands it to the page); 0 for none.
+        func aspect(around pictureAspect: Double, footer: Double = 0) -> Double {
+            let short = min(pictureAspect, 1)
+            let margin = 2 * fraction * short
+            return (pictureAspect + margin) / (1 + margin + (enabled ? footer * short : 0))
         }
 
         func previewInset(in sheet: CGSize) -> CGFloat {
             let fraction = CGFloat(self.fraction)
             return min(sheet.width, sheet.height) * fraction / (1 + 2 * fraction)
+        }
+
+        /// The page's sheet of `sheet` points round a picture of `pictureAspect`: the inset on the top and the sides,
+        /// and the paper added under the picture. With no footer the inset is `previewInset`'s.
+        func previewEdges(in sheet: CGSize, pictureAspect: Double, footer: Double = 0) -> (inset: CGFloat, footer: CGFloat) {
+            guard enabled, footer > 0 else { return (previewInset(in: sheet), 0) }
+            let short = CGFloat(min(pictureAspect, 1))
+            // In units of the picture's height: the sheet is a + 2i wide.
+            let k = sheet.width / (CGFloat(pictureAspect) + 2 * CGFloat(fraction) * short)
+            return (k * CGFloat(fraction) * short, k * CGFloat(footer) * short)
         }
     }
 
@@ -339,12 +356,61 @@ struct ExportPlatformPad: Equatable, Sendable {
     let colour: ExportRecipe.FrameBorder.Colour
 }
 
+/// The FilmLab mark's sizes that the border's layout needs too (`ExportCreditMark` draws it): one place for them.
+enum ExportCreditMetrics {
+    /// The code's modules a side: version 2 at level L holds `ExportCreditMark.address`, 28 bytes (its self-test checks
+    /// it). Level M needs version 3, 29 modules; a crisp digital tile needs little of M's recovery, and WeChat's own
+    /// reader (wechat_qrcode) read L and M alike at every size measured, so the fewer, larger modules win.
+    static let modules = 25
+    static let correction = "L"
+    /// The white round the code, in modules: the standard's 4. 2.8.3 had 2, and WeChat's reader is strict about it.
+    static let quiet = 4
+    /// WeChat Moments re-encodes a post to about this long side before 识别图中二维码 reads it (the owner, 2026-12-20:
+    /// "你这个二维码朋友圈不识别啊" — 2.8.3 sized the code at 5 % of the photograph's short side, 1.1-2 px a module there).
+    static let wechatLongSide = 1080.0
+    /// Pixels a module at that size, the least: the code is sized from the whole file's long side so a module is
+    /// still this many pixels once WeChat has scaled the file down (and never fewer in a file smaller than that).
+    /// 2: the owner posted marks at 1.4-3.1 px a module to Moments and every one scanned (2026-12-20); WeChat's own
+    /// reader, re-encoded at 1080 (q70, q50) and 720, read every case from 2.2 and flickered below 2. The owner picked
+    /// 2 ("A2") over 4, which they found far too big ("一定要这么大吗，这太夸张了").
+    static let wechatModule = 2.0
+    /// And never fewer than 3 pixels a module, in a file WeChat need not scale (1080 px or less; larger files get 3 or
+    /// more from the rule anyway): at 2 the mark would fit, and cover, a thumbnail a couple of hundred pixels across.
+    static let minimumModule = 3
+    /// In from the photograph's edges, of its short side: the watermark's safe margin (`WatermarkGeometry.safeMargin`).
+    static let margin = 0.04
+
+    /// The words' ink height on a photograph (or picture) of short side `side`: where option 3 put them before the
+    /// WeChat fix (38 % of a code 5 % of the short side, 29 modules of at least 3 px), so they no longer grow with the code.
+    static func wordsInk(shortSide side: Double) -> Double {
+        0.38 * Double(29 * max(3, Int((0.05 * side / 29).rounded())))
+    }
+
+    /// Pixels a module in a file whose long side is `long` pixels.
+    static func module(fileLong long: Double) -> Int {
+        max(minimumModule, Int((wechatModule * long / wechatLongSide - 1e-9).rounded(.up)))
+    }
+
+    /// The paper under the picture that holds the mark, in a file of long side `long`: the code's side with 0.3 of it
+    /// above and below (more than the 4-module quiet zone the paper gives the code).
+    static func band(fileLong long: Double) -> Int {
+        let code = modules * module(fileLong: long)
+        return code + 2 * Int((0.3 * Double(code)).rounded())
+    }
+}
+
 /// Integer placement on the full sheet, followed by one centred fit for both the base and gain map.
+/// y down: `picture` is `frame`'s inset from its top and sides; a border with the FilmLab mark under it (`markBand`)
+/// has `footer` more paper below.
 struct ExportFrameLayout: Equatable, Sendable {
     let sheet: PixelSize
     let frame: CGRect
     let picture: CGRect
     let output: PixelSize
+    /// Paper added under the picture for the FilmLab mark, sheet pixels; 0 for none.
+    var footer = 0
+    /// The border holds the FilmLab mark under the picture (`FrameBorder.markBand`).
+    var markBand = false
 
     static func platformSheet(for picture: PixelSize, fits: ClosedRange<Double>) -> PixelSize? {
         let w = picture.width, h = picture.height
@@ -363,7 +429,31 @@ struct ExportFrameLayout: Equatable, Sendable {
     static func make(picture: PixelSize, frame border: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?,
                      limit: ExportRecipe.Size) -> Self? {
         guard picture.width > 0, picture.height > 0 else { return nil }
-        let framed = border?.sheet(for: picture) ?? picture
+        guard let border, border.enabled, border.markBand == true else {
+            return make(picture: picture, frame: border, platformPad: platformPad, limit: limit, footer: 0)
+        }
+        // The mark's band is sized in the file's pixels, and the file's size comes from the sheet the band widens (at
+        // full size the file grows with it, and with the file the code): widen until the band holds what the file it
+        // makes needs, never narrowing, then keep a pixel spare.
+        let inset = border.inset(for: picture)
+        var footer = 0
+        var made: Self?
+        for _ in 0..<12 {
+            guard let l = make(picture: picture, frame: border, platformPad: platformPad, limit: limit, footer: footer) else { return nil }
+            made = l
+            let scale = Double(l.scale)
+            let need = Double(ExportCreditMetrics.band(fileLong: Double(max(l.output.width, l.output.height))))
+            if Double(inset + footer) * scale >= need + 1 { break }
+            footer = max(footer + 1, Int(((need + 1) / scale).rounded(.up)) - inset)
+        }
+        made?.markBand = true
+        return made
+    }
+
+    private static func make(picture: PixelSize, frame border: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?,
+                             limit: ExportRecipe.Size, footer: Int) -> Self? {
+        var framed = border?.sheet(for: picture) ?? picture
+        framed.height += footer
         let sheet = platformPad.flatMap { platformSheet(for: framed, fits: $0.fits) } ?? framed
         guard sheet != picture else { return nil }
         let x = (sheet.width - framed.width) / 2, y = (sheet.height - framed.height) / 2
@@ -386,17 +476,32 @@ struct ExportFrameLayout: Equatable, Sendable {
         }
         return Self(sheet: sheet, frame: CGRect(x: x, y: y, width: framed.width, height: framed.height),
                     picture: CGRect(x: x + inset, y: y + inset, width: picture.width, height: picture.height),
-                    output: PixelSize(width: max(1, out.width), height: max(1, out.height)))
+                    output: PixelSize(width: max(1, out.width), height: max(1, out.height)), footer: footer)
     }
 
+    /// The sheet's pixels to the file's.
+    var scale: CGFloat { min(CGFloat(output.width) / CGFloat(sheet.width), CGFloat(output.height) / CGFloat(sheet.height)) }
+
     var fitTransform: CGAffineTransform {
-        let scale = min(CGFloat(output.width) / CGFloat(sheet.width), CGFloat(output.height) / CGFloat(sheet.height))
+        let scale = self.scale
         return CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                  tx: (CGFloat(output.width) - CGFloat(sheet.width) * scale) / 2,
                                  ty: (CGFloat(output.height) - CGFloat(sheet.height) * scale) / 2)
     }
 
     var pictureOutput: CGRect { picture.applying(fitTransform) }
+
+    /// The paper under the picture, across the border, in the file (y down): where the FilmLab mark goes when the
+    /// border holds it (`markBand`); nil otherwise.
+    var bandOutput: CGRect? {
+        guard markBand else { return nil }
+        return CGRect(x: frame.minX, y: picture.maxY, width: frame.width, height: frame.maxY - picture.maxY).applying(fitTransform)
+    }
+
+    /// The footer as the page draws it: of the picture's short edge (`FrameBorder.aspect(around:footer:)`).
+    var footerFraction: Double {
+        footer > 0 ? Double(footer) / Double(max(1, min(picture.width, picture.height))) : 0
+    }
 }
 
 // MARK: - naming

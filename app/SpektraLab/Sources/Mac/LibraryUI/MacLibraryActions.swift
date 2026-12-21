@@ -278,6 +278,14 @@ final class MacLibraryActions {
 
     // MARK: Copy and Paste Settings (the owner, 2026-11-05)
 
+    /// A one-line reminder over the picture for a few seconds (个性化: a new camera moved the light leak, the owner,
+    /// 2026-12-20). It takes the toast's place rather than stacking under it, and never the place of a paste still
+    /// being made, whose line stays until it lands.
+    func remind(_ said: String) {
+        guard pasteProgress == nil, makingCount == 0 else { return }
+        say(Notice(said: said, reminder: true), for: .seconds(6))
+    }
+
     /// ⌘C: the frame's settings into the clipboard with the groups last ticked on the Copy Settings sheet
     /// (`ClipboardGroup.remembered`), and no sheet. Capture One's ⇧⌘C copies at once too, with the groups
     /// its Adjustments Clipboard tool has ticked; here the ticks are changed on the sheet, which ⇧⌘C and
@@ -297,6 +305,8 @@ final class MacLibraryActions {
         var said: String
         var more: String?
         var pasteBatch: UUID? = nil
+        /// A reminder of what an act did that is easy to miss (`remind`), not a report of work done: its own mark.
+        var reminder = false
         var line: String { more.map { said + " " + $0 } ?? said }
     }
     private var noticeShown: Task<Void, Never>?

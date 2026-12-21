@@ -214,18 +214,25 @@ struct DevelopCanvas: View {
             // Zoom and detail use the inner picture. Preview decode demand uses the bare fit above.
             let exporting = finishingComposition && FilmLabFinish.shared.page == .export
             let border = exporting ? FilmLabFrameBorderSettings.shared.current : nil
+            let credit = exporting && !displaysOriginal
+                ? FilmLabCreditMarkSettings.shared.overlay(frame, edit: edit, recipe: FilmLabExportRecipe.now(model.settings, model.recipes),
+                                                           platformPad: FilmLabExportRecipe.platformPadNow(), model: model)
+                : nil
             let calm = exporting && (reduceEdgeMotion || FilmLabExportPreviewMotion.calmCheck)
+            // The FilmLab mark on the paper widens the border's bottom edge as the file's is (`ExportFrameLayout.footer`).
+            let footer = credit?.footer ?? 0
             let sheet = border.flatMap { border in
-                border.enabled ? fitSize(in: area, aspect: CGFloat(border.aspect(around: Double(max(aspect, 0.0001))))) : nil
+                border.enabled ? fitSize(in: area, aspect: CGFloat(border.aspect(around: Double(max(aspect, 0.0001)), footer: footer))) : nil
             } ?? bareFit
-            let inset = border?.previewInset(in: sheet) ?? 0
-            let fit = CGSize(width: sheet.width - 2 * inset, height: sheet.height - 2 * inset)
+            let edges = border?.previewEdges(in: sheet, pictureAspect: Double(max(aspect, 0.0001)), footer: footer) ?? (inset: 0, footer: 0)
+            let inset = edges.inset
+            let fit = CGSize(width: sheet.width - 2 * inset, height: sheet.height - 2 * inset - edges.footer)
             let hundred = hundredZoom(fit: fit)
             let size = CGSize(width: fit.width * zoom, height: fit.height * zoom)
             let preparation = awaitingFoldPixels && !chromeMoving
                 ? FoldPreparation(area: area, proxies: foldProxies(size: requestSize, points: points)) : nil
             let pan = holding ? clamped(offset, zoom: zoom, fit: fit, area: area) : offset
-            let centre = CGPoint(x: area.width / 2 + pan.width, y: area.height / 2 + pan.height)
+            let centre = CGPoint(x: area.width / 2 + pan.width, y: area.height / 2 + pan.height - edges.footer * zoom / 2)
             let shown = CGRect(x: centre.x - size.width / 2, y: centre.y - size.height / 2,
                                width: size.width, height: size.height)
             #if DEBUG
@@ -251,6 +258,7 @@ struct DevelopCanvas: View {
                                 Rectangle()
                                     .fill(border.colour == .black ? Color.black : Color.white)
                                     .frame(width: sheet.width * zoom, height: sheet.height * zoom)
+                                    .offset(y: edges.footer * zoom / 2)
                                     .opacity(border.enabled ? 1 : 0)
                                     .id(calm ? border : nil)
                                     .transition(.opacity)
@@ -285,6 +293,14 @@ struct DevelopCanvas: View {
                             FilmLabOfflinePicture(frame: frame).allowsHitTesting(false)
                         }
                     }
+                    .overlay {
+                        // 导出's FilmLab mark: the file's plate, where the file gets it (`FilmLabCreditMarkOverlay`).
+                        if let credit {
+                            FilmLabCreditMarkOverlay(input: credit)
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(calm ? FilmLabExportPreviewMotion.crossfade : FilmLabExportPreviewMotion.near, value: credit)
                     .onChange(of: edgeFadeRun, initial: true) { _, run in
                         if run != nil, flightOwnsPicture { edgeFadeRun = nil; edgeKept = nil }
                     }

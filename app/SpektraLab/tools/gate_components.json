@@ -196,9 +196,13 @@
     "Sources/Mac/Export/MacExport*",
     "Sources/Services/ExportService.swift",
     "Sources/Services/ExportRecipeStore.swift",
-    "Sources/Services/KeptFileAside.swift"
+    "Sources/Services/KeptFileAside.swift",
+    "Sources/Mac/FilmLab/FilmLabCreditMarkCheck.swift",
+    "tools/credit_mark_check.sh"
    ],
-   "checks": []
+   "checks": [
+    "credit_mark"
+   ]
   },
   {
    "id": "lighttable",
@@ -277,12 +281,15 @@
     "Sources/Mac/MacHIDPost.swift",
     "tools/edit_refresh_check.sh",
     "tools/hdr_choice_check.sh",
-    "tools/finished_layers_check.sh"
+    "tools/finished_layers_check.sh",
+    "Sources/Mac/FilmLab/FilmLabLeakCheck.swift",
+    "tools/leak_check.sh"
    ],
    "checks": [
     "edit_refresh",
     "hdr_choice",
-    "finished_layers"
+    "finished_layers",
+    "leak"
    ]
   },
   {
@@ -421,6 +428,14 @@
    "full": "bash tools/edit_refresh_check.sh",
    "selftest": "bash tools/edit_refresh_check.sh --self-test",
    "quiet": 180
+  },
+  "leak": {
+   "run": "bash tools/leak_check.sh",
+   "full": "bash tools/leak_check.sh"
+  },
+  "credit_mark": {
+   "run": "bash tools/credit_mark_check.sh",
+   "full": "bash tools/credit_mark_check.sh"
   }
  },
  "untested": {

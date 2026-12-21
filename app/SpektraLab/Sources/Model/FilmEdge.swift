@@ -583,6 +583,12 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
     /// 齿孔 on a 120 film edge (`FilmEdgePerforation`): kept, and written only once it is not None, so an edit
     /// without it is the same JSON as before the field existed.
     var perforation = FilmEdgePerforation.none
+    /// **Held back by the page** (`FrameEdit.withoutPersonalize`: 冲洗 and 二级调色 show the picture without what 个性化
+    /// adds): the edge is on in the edit, and this page develops the frame without it. Never written, never sent, never
+    /// set on the edit itself. The frame is still shot through the edge's camera, so a leak — light on the film — is
+    /// laid on it here as in 个性化 and the export (`FrameEdit.leakCamera`; the owner, 2026-12-20: "我前面加了漏光，但是到
+    /// 导出页就不同了" — until 2.8.2 冲洗 laid a 6×9's leak on a 135 body).
+    var heldBack = false
 
     static let fogRange = 0.0...4.0
     static let leaksRange = 0.0...4.0
@@ -729,6 +735,8 @@ struct FilmEdgeSettings: Codable, Equatable, Sendable {
 
     /// True when the engine draws the film.
     var effective: Bool { FeatureFlags.filmEdge && active }
+    /// True when the frame is shot through this edge's camera: drawn, or held back by the page (`heldBack`).
+    var shotThrough: Bool { effective || (FeatureFlags.filmEdge && heldBack) }
 
     /// `overscan_mode`, the View drawn: the format's own where it has one (135 Full Width: Strip), else the kept
     /// `mode`. The wire, the layout, the price and the row's value read this, never `mode`.

@@ -23,6 +23,8 @@ struct BrowserViewerSplit: View {
     var infoStrip = true
     var frameBorder: ExportRecipe.FrameBorder? = nil
     var exportFrameID: LibraryFrame.ID? = nil
+    /// The Export page's FilmLab mark over the picture (`FilmLabCreditMarkOverlay`); nil elsewhere, and while it is off.
+    var credit: FilmLabCreditMarkInput? = nil
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
 
@@ -60,17 +62,20 @@ struct BrowserViewerSplit: View {
     }
 
     @ViewBuilder private func picture(_ image: MacImage, in box: CGSize) -> some View {
-        if let id = (frameBorder?.enabled == true ? exportFrameID : nil) ?? image.develop?.frameID,
+        if let id = (frameBorder?.enabled == true || credit != nil ? exportFrameID : nil) ?? image.develop?.frameID,
            let kept = library.frame(id) {
             let frame = MacShownFrame.of(kept, model: model)
             let a = MacShownFrame.aspect(frame)
             let fit = box.width / box.height > a ? CGSize(width: box.height * a, height: box.height)
                                                  : CGSize(width: box.width, height: box.width / a)
-            let paper = FilmLabFramePreviewFit(border: frameBorder, aspect: a, box: box, bare: fit)
+            let shows = id == exportFrameID ? credit : nil
+            let paper = FilmLabFramePreviewFit(border: frameBorder, aspect: a, box: box, bare: fit, footer: shows?.footer ?? 0)
             FrameView(frame: frame, pointSize: max(fit.width, fit.height), contentMode: .fit)
                 .frame(width: paper.picture.width, height: paper.picture.height)
+                .overlay { if let shows { FilmLabCreditMarkOverlay(input: shows) } }
                 .overlay { MacDevelopVeil(frame: frame, ring: MacMetric.pt(30), words: true) }
                 .padding(paper.inset)
+                .padding(.bottom, paper.footer)
                 .background(paper.colour)
         } else {
             MacFileThumb(url: image.url, box: box)
@@ -96,21 +101,26 @@ struct BrowserViewerSplit: View {
 }
 
 /// Fit the whole sheet inside the viewer or cell, with the same short-edge inset as the export.
+/// `footer`: the bottom edge widened for 导出's FilmLab mark on the paper, of the picture's short edge (the file's).
 struct FilmLabFramePreviewFit {
     let picture: CGSize
     let inset: CGFloat
+    /// Paper added under the picture, points.
+    var footer: CGFloat = 0
     let colour: Color
 
-    init(border: ExportRecipe.FrameBorder?, aspect: CGFloat, box: CGSize, bare: CGSize) {
+    init(border: ExportRecipe.FrameBorder?, aspect: CGFloat, box: CGSize, bare: CGSize, footer extra: Double = 0) {
         guard let border, border.enabled else {
             picture = bare; inset = 0; colour = .clear
             return
         }
-        let ratio = CGFloat(border.aspect(around: Double(aspect)))
+        let ratio = CGFloat(border.aspect(around: Double(aspect), footer: extra))
         let width = min(box.width, box.height * ratio)
         let sheet = CGSize(width: width, height: width / ratio)
-        inset = border.previewInset(in: sheet)
-        picture = CGSize(width: sheet.width - inset * 2, height: sheet.height - inset * 2)
+        let edges = border.previewEdges(in: sheet, pictureAspect: Double(aspect), footer: extra)
+        inset = edges.inset
+        footer = edges.footer
+        picture = CGSize(width: sheet.width - inset * 2, height: sheet.height - inset * 2 - footer)
         colour = border.colour == .black ? .black : .white
     }
 }

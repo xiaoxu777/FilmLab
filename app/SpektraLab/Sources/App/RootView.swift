@@ -44,6 +44,7 @@ struct RootView: View {
         .onAppear { FilmLabOpeningProbe.current?.model = model }
         .onAppear { MacWindow.applyMinimumSize() }                       // the Mac: no narrow window (Sources/Mac/MacWindow.swift)
         .onAppear { MacWindow.hideTitle() }                              // …and no "SpektraLab" over it
+        .onAppear { MacWindow.holdActiveAppearance() }                   // …and no whole-page redo as it comes forward
         .onChange(of: interfaceScale) { _, _ in MacWindow.applyMinimumSize() }   // …for the page's scale (InterfaceScale.swift)
         #if DEBUG
         .onAppear { MacDriver.startIfAsked(model: model) }               // the Mac: `--mac-drive` (Sources/Mac)
@@ -54,6 +55,8 @@ struct RootView: View {
         .onAppear { MacExportCheck.startIfAsked(model: model) }          // the Mac: `--export-check <dir>` (Sources/Mac/Export)
         .onAppear { MacExportHDRCheck.startIfAsked(model: model) }       // the Mac: `--export-hdr-check <dir>` (Enable HDR's files)
         .onAppear { MacWatermarkCheck.startIfAsked(model: model) }       // the Mac: `--watermark-export-check <dir>` (水印 in the files)
+        .onAppear { FilmLabLeakCheck.startIfAsked(model: model) }        // the Mac: `--leak-check <dir>` (漏光 on every surface)
+        .onAppear { FilmLabCreditMarkCheck.startIfAsked(model: model) }  // the Mac: `--credit-mark-check <dir>` (导出's FilmLab 水印)
         .onAppear { MacWatermarkCanvasCheck.startIfAsked(model: model) } // the Mac: `--watermark-canvas-check <dir>` (水印 on the canvas)
         .onAppear { MacStockGridCheck.startIfAsked(model: model) }       // the Mac: `--stock-grid-check <dir>` (the Film and Paper grids)
         .onAppear { MacRenderCheck.startIfAsked(model: model) }          // the Mac: `--render-check <dir>` (Sources/Mac/Render)

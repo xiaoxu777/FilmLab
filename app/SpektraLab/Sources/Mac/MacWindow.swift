@@ -22,6 +22,22 @@ enum MacWindow {
         }
     }
 
+    /// FilmLab (2026-12-20, the owner on an M1 Max: "我拖动窗口有卡顿的感觉"): the window's content keeps the active
+    /// appearance whether or not the app is in front. A click on the title bar of a window behind another app's starts
+    /// a drag and brings the app forward in the same moment, and the window's traits turned from inactive to active:
+    /// every hosting view's environment changed, and SwiftUI resolved every colour and text of the page again and laid
+    /// it out — 0.35 s of the main thread on the develop page (Time Profiler, the M1 Max, a title-bar drag from behind:
+    /// a 190 ms frame gap as the drag began, the same as the app went back). Nothing here draws differently when its
+    /// window is inactive (no `controlActiveState`; its switches and buttons carry the app's own tint), so the change
+    /// bought nothing on screen: 个性化 behind another app, with and without this, is the same to the pixel. The window's
+    /// own title-bar buttons are AppKit's and still dim as before.
+    @MainActor static func holdActiveAppearance() {
+        guard !FilmLabPerfSwitch.off("active") else { return }
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows { window.traitOverrides.activeAppearance = .active }
+        }
+    }
+
     /// Every window of the app, as it appears and as the interface scale changes (`RootView`). From 2026-10-24
     /// the least size grows with the develop page's scale past the old page's (InterfaceScale.swift: 80 %), so
     /// the page has the room it had; never past nine tenths of the display, where a window must still fit.

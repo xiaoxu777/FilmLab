@@ -139,7 +139,9 @@ import Foundation
 
     /// A stored property never written: a copy of another field's state, which the walk sees there.
     /// `FilmParams.yieldsToHDR` is `FrameEdit.hdrChoice == true`, kept beside the params for EDR's default (2026-11-16).
-    static let derived: Set<String> = ["yieldsToHDR"]
+    /// `FilmEdgeSettings.heldBack` is a page's copy of `active` (冲洗 shows the picture without 个性化's edge, 2026-12-20):
+    /// set only on the edit a page develops, never on the edit itself, never written.
+    static let derived: Set<String> = ["yieldsToHDR", "heldBack"]
 
     static func json(_ r: DevelopRevision) -> Any {
         let enc = JSONEncoder()

@@ -148,13 +148,23 @@ struct FilmLabKeptStockPanel<Content: View>: View, Equatable {
                 return
             }
             if !visible { visit += 1 }
+            // FilmLab (2026-12-20, the owner on an M1 Max: "我拖动窗口有卡顿的感觉"): a step of a window resize changes
+            // only the room (the column's height follows the window's), and re-making the drawing for it re-ran every
+            // film and paper card's body at every step (`StockCardButton` in a 冲洗 resize, Time Profiler). The same
+            // drawing is laid out in the new room (`FilmLabStockPanelContent` compares the size too); it is made again
+            // when this panel's own body ran since (its inputs changed), or it was hidden, or the column switched.
+            let remake = inputsChanged || !visible || drawing == nil || change != lastSwitch || FilmLabPerfSwitch.off("stockpanel")
+            inputsChanged = false
             visible = true
             activity.setHidden(false)
             self.size = size
+            guard remake else { return }
             lastSwitch = change
             drawing = make(activity, visit)
             revision += 1
         }
+        /// Set by the panel's body (its inputs changed); the room's geometry reader alone runs on a resize step.
+        var inputsChanged = true
     }
 
     // Hidden mode changes still reach the small memory; the cached drawing keeps its own Equatable boundary.
@@ -164,6 +174,7 @@ struct FilmLabKeptStockPanel<Content: View>: View, Equatable {
 
     var body: some View {
         let arriving = memory.modeArrival(shown: shown, mode: mode, frameID: frameID)
+        let _ = memory.inputsChanged = true
         let visit = memory.returnVisit
         let live = shown && visit == thawedVisit
         return GeometryReader { room in
@@ -226,7 +237,7 @@ private struct FilmLabStockPanelContent<Content: View>: View, Equatable {
     let revision: Int
     let size: CGSize
     let content: Content
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.owner == b.owner && a.revision == b.revision }
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.owner == b.owner && a.revision == b.revision && a.size == b.size }
     var body: some View { content.frame(width: size.width, height: size.height, alignment: .topLeading) }
 }
 
@@ -977,7 +988,7 @@ struct StockCardImage: View {
                     swatch.overlay {
                         if let placeholder {
                             Image(uiImage: placeholder).resizable().scaledToFill()
-                                .overlay(Color.black.opacity(0.45))
+                                .overlay { if StockCardLoadingFace.veil > 0 { Color.black.opacity(StockCardLoadingFace.veil) } }
                         }
                     }
                         .transition(.opacity)

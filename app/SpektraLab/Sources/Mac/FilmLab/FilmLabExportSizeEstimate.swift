@@ -77,6 +77,30 @@ enum FilmLabExportSizeEstimate {
     @MainActor
     private static func outputAreas(_ frame: LibraryFrame, recipe: ExportRecipe, platformPad: ExportPlatformPad?,
                                     model: AppServices) -> (picture: Int, paper: Int)? {
+        guard let made = planned(frame, recipe: recipe, platformPad: platformPad, model: model) else { return nil }
+        return ExportEstimate.areas(output: made.output, layout: made.layout)
+    }
+
+    /// The finished picture's pixels in the file `recipe` makes of `frame` (inside a border's or a purpose's sheet,
+    /// as that sheet is fitted to the recipe's size), the paper under it that holds 导出's FilmLab mark (from the picture's
+    /// top left, file pixels; nil where the border holds none) and the border's widened bottom edge (of the picture's
+    /// short edge): where the mark is placed from (`FilmLabCreditMarkOverlay`) and how the page draws the sheet.
+    /// `recipe` carries its border already (`FilmLabFrameBorderSettings.capture`).
+    @MainActor
+    static func fileGeometry(_ frame: LibraryFrame, recipe: ExportRecipe, platformPad: ExportPlatformPad?,
+                             model: AppServices) -> (picture: CGSize, band: CGRect?, footer: Double, fileLong: Double)? {
+        guard let made = planned(frame, recipe: recipe, platformPad: platformPad, model: model) else { return nil }
+        let long = Double(max(made.output.width, made.output.height))
+        guard let layout = made.layout else { return (CGSize(width: made.output.width, height: made.output.height), nil, 0, long) }
+        let picture = layout.pictureOutput
+        let band = layout.bandOutput.map { $0.offsetBy(dx: -picture.minX, dy: -picture.minY) }
+        return (picture.size, band, layout.footerFraction, long)
+    }
+
+    /// The file's pixels and its sheet, planned as the export plans them, with no source read.
+    @MainActor
+    private static func planned(_ frame: LibraryFrame, recipe: ExportRecipe, platformPad: ExportPlatformPad?,
+                                model: AppServices) -> (output: PixelSize, layout: ExportFrameLayout?)? {
         let fromPreview = !frame.original.isAvailable
         let source = fromPreview ? frame.previewSize : frame.originalSize
         guard source.width > 0, source.height > 0 else { return nil }
@@ -97,6 +121,6 @@ enum FilmLabExportSizeEstimate {
             return ExportPlan.make(ask, canvas: { film?.canvas($0) })
         }
         guard !framed.render.unavailable else { return nil }
-        return ExportEstimate.areas(output: framed.layout?.output ?? framed.render.output, layout: framed.layout)
+        return (framed.layout?.output ?? framed.render.output, framed.layout)
     }
 }

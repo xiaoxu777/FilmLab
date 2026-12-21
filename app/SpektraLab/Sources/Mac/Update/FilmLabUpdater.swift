@@ -5,11 +5,15 @@
 //  - **When**: a few seconds after a plain launch, at most once a day; and from 检查更新 (Settings › 关于, the
 //    FilmLab menu). A launch check that fails says nothing.
 //  - **Trust**: the archive's bytes must carry a valid Ed25519 signature (`sparkle:edSignature`, the same check
-//    Sparkle makes) for the key in `FilmLabUpdateKey`; the app inside must be FilmLab, the appcast's version, and
+//    Sparkle makes) for one of the keys in `FilmLabUpdateKey`; the app inside must be FilmLab, the appcast's version, and
 //    pass `codesign --verify --deep --strict`; a Developer ID build accepts only the same team's signature.
 //  - **Install**: everything is checked while the app still runs. Then a small helper script waits for this app to
 //    quit, swaps the two bundles with two renames in one folder (rolling back if the second fails) and opens the new
 //    one. The old bundle is kept until the new process starts; a failed launch restores and reopens it.
+//  - **Download page** (2026-12-20): FilmLab's page on laminate.one. A failed install offers it, and the appcast may
+//    carry an informational item (`<sparkle:informationalUpdate/>` and a `<link>`, no enclosure) whose only button
+//    opens its page: the way out when a release cannot install in place (the 2.x key, lost that month, is why).
+//    Only the owner's own pages may be opened (`allowedPage`). Apps before 2.8.3 skip such an item.
 //  - **Gift edition**: its greeting lives in its bundle; before quitting it is copied beside the app's own data
 //    (`KeptGreeting/`), which `FilmLabGreeting` reads when its bundle has none. Settings (defaults) are never touched.
 
@@ -27,12 +31,17 @@ struct FilmLabUpdateItem: Equatable, Sendable {
     var signature: String          // sparkle:edSignature, base64
     var minimumSystem: String?
     var notes: [String]
+    /// An informational item: no archive, only this page to open (`FilmLabUpdateConfig.allowedPage`).
+    var page: URL? = nil
 }
 
 enum FilmLabUpdateConfig {
     static let mirror = URL(string: "https://filmlab-releases.oss-cn-hongkong.aliyuncs.com")!
     static let mirrorFeed = mirror.appendingPathComponent("appcast.xml")
-    static let downloadPage = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest")!
+    /// Where people download FilmLab by hand: a failed install's button, and an informational item's default.
+    static let downloadPage = URL(string: "https://laminate.one/filmlab")!
+    /// GitHub's latest release, whose download folder holds each version's zip (`archiveSources`).
+    static let githubReleases = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest")!
     static let feed = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml")!
 
     /// Check copies (`com.filmlab.mac.check.*`) may be pointed at a local appcast and a test key; nothing else may.
@@ -50,14 +59,27 @@ enum FilmLabUpdateConfig {
         else { return [item.url] }
         let path = "filmlab-v\(item.version)/FilmLab-\(item.version).zip"
         let mirrorZip = mirror.appendingPathComponent("releases/\(path)")
-        let githubZip = downloadPage.deletingLastPathComponent().appendingPathComponent("download/\(path)")
+        let githubZip = githubReleases.deletingLastPathComponent().appendingPathComponent("download/\(path)")
         var seen = Set<URL>()
         return [mirrorZip, item.url, githubZip].filter { seen.insert($0).inserted }
     }
 
-    nonisolated static var publicKey: String {
-        if isCheckCopy, let k = UserDefaults.standard.string(forKey: "filmlab.update.publicKey"), !k.isEmpty { return k }
-        return FilmLabUpdateKey.publicKey
+    /// The keys an update may be signed with (any one is enough). A check copy may name its own single test key.
+    nonisolated static var publicKeys: [String] {
+        if isCheckCopy, let k = UserDefaults.standard.string(forKey: "filmlab.update.publicKey"), !k.isEmpty { return [k] }
+        return FilmLabUpdateKey.publicKeys
+    }
+
+    /// A page the app may open for an informational item: https, and only the owner's own sites.
+    nonisolated static func allowedPage(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        switch host {
+        case "laminate.one", "ericxu.me", "www.ericxu.me", mirror.host?.lowercased(): return true
+        case "github.com":
+            let parts = url.path.split(separator: "/")
+            return parts.count >= 2 && parts[0] == "xiaoxu777" && parts[1] == "FilmLab"
+        default: return false
+        }
     }
 
     /// https everywhere; plain http only to this Mac (a check's local appcast).
@@ -133,6 +155,7 @@ enum FilmLabAppcast {
         private var text = ""
         private var version = "", build = "", minimum: String?, notes = ""
         private var url: URL?, length: Int64 = 0, signature = ""
+        private var informational = false, link: URL?
         private var enclosureVersion = "", enclosureBuild = ""
 
         func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?,
@@ -144,7 +167,9 @@ enum FilmLabAppcast {
             if depth == 3, inChannel, name == "item" {
                 inItem = true; sawItem = true
                 version = ""; build = ""; minimum = nil; notes = ""; url = nil; length = 0; signature = ""
-                enclosureVersion = ""; enclosureBuild = ""
+                enclosureVersion = ""; enclosureBuild = ""; informational = false; link = nil
+            } else if depth == 4, inItem, name == "sparkle:informationalUpdate" {
+                informational = true
             } else if depth == 4, inItem, name == "enclosure" {
                 url = attributes["url"].flatMap(URL.init(string:))
                 length = Int64(attributes["length"] ?? "") ?? 0
@@ -167,16 +192,23 @@ enum FilmLabAppcast {
             case "sparkle:shortVersionString": version = value
             case "sparkle:minimumSystemVersion": minimum = value.isEmpty ? nil : value
             case "description": notes = value
+            case "link" where depth == 4: link = URL(string: value)
             case "item" where depth == 3:
                 inItem = false
                 let b = build.isEmpty ? enclosureBuild : build
                 let v = version.isEmpty ? (enclosureVersion.isEmpty ? b : enclosureVersion) : version
-                if let url, FilmLabUpdateConfig.allowed(url), !b.isEmpty, length > 0,
-                   Data(base64Encoded: signature)?.count == 64 {
-                    let lines = notes.split(whereSeparator: \.isNewline)
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .map { $0.hasPrefix("- ") || $0.hasPrefix("• ") ? String($0.dropFirst(2)) : $0 }
-                        .filter { !$0.isEmpty }
+                let lines = notes.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .map { $0.hasPrefix("- ") || $0.hasPrefix("• ") ? String($0.dropFirst(2)) : $0 }
+                    .filter { !$0.isEmpty }
+                if informational {
+                    // No archive to check: only a page, and only one of the owner's.
+                    if let link, FilmLabUpdateConfig.allowedPage(link), !b.isEmpty {
+                        items.append(.init(version: v, build: b, url: link, length: 0, signature: "",
+                                           minimumSystem: minimum, notes: Array(lines.prefix(8)), page: link))
+                    }
+                } else if let url, FilmLabUpdateConfig.allowed(url), !b.isEmpty, length > 0,
+                          Data(base64Encoded: signature)?.count == 64 {
                     items.append(.init(version: v, build: b, url: url, length: length, signature: signature,
                                        minimumSystem: minimum, notes: Array(lines.prefix(8))))
                 }
@@ -219,11 +251,11 @@ struct FilmLabDefaultUpdateBackend: FilmLabUpdateBackend {
         try await Self.fetch()
     }
 
-    static func fetch(publicKey: String = FilmLabUpdateConfig.publicKey, feedOverride: URL? = FilmLabUpdateConfig.feedOverride,
+    static func fetch(publicKeys: [String] = FilmLabUpdateConfig.publicKeys, feedOverride: URL? = FilmLabUpdateConfig.feedOverride,
                       runningBuild: String = FilmLabUpdater.runningBuild, runningVersion: String = FilmLabUpdater.runningVersion,
                       system: String = FilmLabUpdater.systemVersion, configuration: URLSessionConfiguration = .ephemeral,
                       mirrorTimeout: TimeInterval = 5, githubTimeout: TimeInterval = 15) async throws -> [FilmLabUpdateItem] {
-        guard !publicKey.isEmpty else {
+        guard publicKeys.contains(where: { !$0.isEmpty }) else {
             throw FilmLabUpdateFailure(message: L("This version cannot update itself yet."), detail: "no public key")
         }
         try Task.checkCancellation()
@@ -364,9 +396,15 @@ final class FilmLabUpdater {
         self.defaults = defaults
     }
 
+    /// The page the sheet's and Settings' button opens instead of installing: where the app cannot update in place,
+    /// after a failed install (whatever failed, there is a way out), and for an informational item.
     var downloadPage: URL? {
-        if case .cannotUpdateInPlace(_, let url) = phase { return url }
-        return nil
+        switch phase {
+        case .cannotUpdateInPlace(_, let url): return url
+        case .failed where shownItem != nil: return shownItem?.page ?? FilmLabUpdateConfig.downloadPage
+        case .available(let item): return item.page
+        default: return nil
+        }
     }
 
     nonisolated static var runningVersion: String {
@@ -430,7 +468,7 @@ final class FilmLabUpdater {
                     phase = .available(item)
                     offer = item
                     asked = false
-                    if FilmLabUpdateConfig.autoYes { install(item) }
+                    if FilmLabUpdateConfig.autoYes, item.page == nil { install(item) }
                 } else {
                     Log.note(.app, "update: up to date", ["build": Self.runningBuild])
                     phase = .upToDate
@@ -462,7 +500,7 @@ final class FilmLabUpdater {
 
     /// On the owner's yes: download, check, stage, then quit and let the helper swap and reopen.
     func install(_ item: FilmLabUpdateItem) {
-        guard !isBusy else { return }
+        guard !isBusy, item.page == nil else { return }
         shownItem = item
         phase = .downloading(0)
         offer = nil
@@ -760,10 +798,15 @@ enum FilmLabUpdateInstall {
         !path.contains("/AppTranslocation/") && !volumeReadOnly && parentWritable && appWritable
     }
 
-    static func validArchive(_ bytes: Data, signature: String, publicKey: String) -> Bool {
-        guard let key = Data(base64Encoded: publicKey), let sig = Data(base64Encoded: signature),
-              let verifier = try? Curve25519.Signing.PublicKey(rawRepresentation: key) else { return false }
-        return verifier.isValidSignature(sig, for: bytes)
+    /// The Ed25519 keys among `publicKeys`; an entry that is not one is skipped, never trusted.
+    static func verifiers(_ publicKeys: [String]) -> [Curve25519.Signing.PublicKey] {
+        publicKeys.compactMap { Data(base64Encoded: $0).flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) } }
+    }
+
+    /// True when any one of `publicKeys` verifies `signature` over `bytes`.
+    static func validArchive(_ bytes: Data, signature: String, publicKeys: [String]) -> Bool {
+        guard let sig = Data(base64Encoded: signature) else { return false }
+        return verifiers(publicKeys).contains { $0.isValidSignature(sig, for: bytes) }
     }
 
     static var installedApp: URL { Bundle.main.bundleURL.resolvingSymlinksInPath() }
@@ -772,7 +815,7 @@ enum FilmLabUpdateInstall {
                         verifying: @escaping @Sendable () -> Void,
                         installed: URL = installedApp, runningBuild: String = FilmLabUpdater.runningBuild,
                         runningVersion: String = FilmLabUpdater.runningVersion,
-                        publicKey: String = FilmLabUpdateConfig.publicKey,
+                        publicKeys: [String] = FilmLabUpdateConfig.publicKeys,
                         registry: URL = FilmLabUpdateWork.registry,
                         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
                         feedOverride: URL? = FilmLabUpdateConfig.feedOverride,
@@ -802,8 +845,7 @@ enum FilmLabUpdateInstall {
         guard FilmLabUpdateConfig.allowed(item.url) else {
             throw Failure(message: notChanged, detail: "download address not allowed: \(item.url)")
         }
-        guard let key = Data(base64Encoded: publicKey), key.count == 32,
-              let _ = try? Curve25519.Signing.PublicKey(rawRepresentation: key) else {
+        guard !verifiers(publicKeys).isEmpty else {
             throw Failure(message: notChanged, detail: "no public key")
         }
         guard let signature = Data(base64Encoded: item.signature), signature.count == 64 else {
@@ -873,7 +915,7 @@ enum FilmLabUpdateInstall {
             if item.length <= 0 || size != item.length {
                 lastBadFile = fail(bad, "length \(size) != \(item.length)")
             } else if let bytes = try? Data(contentsOf: archive, options: .mappedIfSafe),
-                      validArchive(bytes, signature: item.signature, publicKey: publicKey) {
+                      validArchive(bytes, signature: item.signature, publicKeys: publicKeys) {
                 accepted = true
                 break
             } else {

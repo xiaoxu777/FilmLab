@@ -90,6 +90,9 @@ struct ExportOrder: Equatable, Sendable {
     var platformPad: ExportPlatformPad? = nil
     var borderLayout: ExportFrameLayout? = nil
     var sizeLimit: ExportRecipe.Size = .full
+    /// 导出's FilmLab mark (`ExportCreditMark`): captured when the batch started, with this frame's photograph box.
+    /// Laid by the encoder on the finished file, after the border's sheet. Nil: none.
+    var creditMark: ExportCreditMark.Mark? = nil
     /// How the file carries its map (RFC-046): the recipe's `hdrLayoutInEffect`. Nothing without a map.
     var hdrLayout: ExportRecipe.HDRLayout = .iso
 }
@@ -472,7 +475,8 @@ private struct ExportFrameSheet {
             if frame != bars { try fill(layout.frame, with: frame, in: ctx) }
 
             // Preserve the picture's exact samples. A cropped provider can keep its parent's stride
-            // and have no padding after the last row. Top and bottom insets are equal.
+            // and have no padding after the last row. The layout is y down, as the rows are (a footer for the
+            // FilmLab mark makes the bottom inset the larger).
             let pixelBytes = image.bitsPerPixel / 8
             let row = image.width * pixelBytes
             if ctx.bitmapInfo == image.bitmapInfo, ctx.bitsPerPixel == image.bitsPerPixel,
@@ -486,7 +490,7 @@ private struct ExportFrameSheet {
                 }
             } else {
                 ctx.interpolationQuality = .none
-                ctx.draw(image, in: picture)
+                ctx.draw(image, in: Self.upward(picture, in: CGFloat(layout.sheet.height)))
             }
             if layout.output != layout.sheet {
                 guard let padded = ctx.makeImage() else { throw ExportWriter.Failure.write("could not make the export border") }
@@ -504,10 +508,15 @@ private struct ExportFrameSheet {
             try fill(CGRect(x: 0, y: 0, width: layout.output.width, height: layout.output.height), with: bars, in: ctx)
             if frame != bars { try fill(layout.frame.applying(layout.fitTransform), with: frame, in: ctx) }
             ctx.interpolationQuality = .high
-            ctx.draw(image, in: layout.pictureOutput)
+            ctx.draw(image, in: Self.upward(layout.pictureOutput, in: CGFloat(layout.output.height)))
         }
         guard let result = ctx.makeImage() else { throw ExportWriter.Failure.write("could not make the export border") }
         return result
+    }
+
+    /// A y-down rect of the layout's in Core Graphics' y-up space. The frame and the sheet are centred and need none.
+    private static func upward(_ r: CGRect, in height: CGFloat) -> CGRect {
+        CGRect(x: r.minX, y: height - r.maxY, width: r.width, height: r.height)
     }
 
     func gainMap(_ attachment: HDRGainMap.Attachment, matching image: CGImage) throws -> HDRGainMap.Attachment {
@@ -560,6 +569,11 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
             let pixels = UInt64(size.width * size.height)
             bytes += pixels * UInt64(image.bitsPerPixel / 8) * 3 + (map == nil ? 0 : 2 * pixels)
         }
+        // The FilmLab mark is laid on a copy of the file's picture (`ExportCreditMark.stamp`).
+        if order.creditMark != nil {
+            let output = order.borderLayout?.output ?? PixelSize(width: image.width, height: image.height)
+            bytes += UInt64(output.width * output.height) * UInt64(image.bitsPerPixel / 8)
+        }
         reservedBytes = bytes
         done.enter()
     }
@@ -609,6 +623,21 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
                 if let borderSheet {
                     base = try borderSheet.image(image)
                     if let map { attachment = try borderSheet.gainMap(map, matching: image) }
+                }
+                // 导出's FilmLab mark, last on the pixels: in the photograph's lower right, or on the paper under it,
+                // its gain held to none.
+                if let mark = order.creditMark {
+                    let stamped = try ExportCreditMark.stamp(base, mark: mark, picture: order.borderLayout?.pictureOutput,
+                                                             band: order.borderLayout?.bandOutput)
+                    base = stamped.image
+                    if let placed = stamped.placed, var held = attachment {
+                        ExportCreditMark.hold(&held.map.codes, width: held.map.width, height: held.map.height,
+                                              subsample: held.map.subsample, under: placed)
+                        attachment = held
+                    }
+                    Log.note(.export, "credit mark", ["style": stamped.placed?.plan.style.rawValue ?? "none: no room",
+                                                     "module": stamped.placed?.plan.module ?? 0,
+                                                     "on": stamped.placed.map { $0.onBand ? "border" : "photo" } ?? "-"])
                 }
                 let written: ExportWriter.Written
                 do {

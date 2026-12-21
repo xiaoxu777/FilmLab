@@ -154,6 +154,8 @@ final class AppServices {
         LensLibrary.shared.changed = { [weak self] in self?.lensDatabaseChanged() }
         exporter.finishedLayers = { [weak self] frame in self?.finishedLayers(frame) }
         exporter.cropIsFrame = { [settings] in settings.cropRemapsFrame }
+        exporter.creditBox = { [weak self] frame in self?.creditMarkBox(frame) ?? CGRect(x: 0, y: 0, width: 1, height: 1) }
+        exporter.creditTone = { [weak self] frame, mark, pixels, long in self?.creditMarkTone(frame, mark: mark, pixels: pixels, fileLong: long) }
         exporter.variantNumber = { [weak self] id in self?.macLibrary.variantNumber(of: id) }
         darkroom.originals = originals
         // The page's zoom renders a frame as its export at Full would (`FullRender`), so that export is made of it.
@@ -600,6 +602,37 @@ final class AppServices {
         guard let resolved = filmEdge(for: frame, edit: edit) else { return nil }
         let g = resolved.geometry, (box, tilt, centre) = g.pictureBox
         return .of(finished: g.canvasMM, film: (box, tilt, centre), printCrop: edit.printCrop)
+    }
+
+    /// Where 导出's FilmLab mark goes on a frame's finished picture, cut by Edit's crop (unit, y down): the photograph's
+    /// box — under a film edge the gate, as the watermark's places are measured (`FilmLabMarkPlace`, `watermarkCanvases`),
+    /// so the mark never lies on the rebate or the edge print — else the whole picture. The file and the page both ask.
+    func creditMarkBox(_ frame: LibraryFrame, edit: FrameEdit? = nil) -> CGRect {
+        let whole = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let e = edit ?? frame.edit
+        // `finished` is read only without a film edge, where the box is the whole picture anyway.
+        guard !frame.isComposite, e.filmEdge.effective,
+              let c = watermarkCanvases(frame, edit: e, finished: CGSize(width: 1, height: 1)), c.full.width > 0, c.full.height > 0 else { return whole }
+        let box = CGRect(origin: .zero, size: c.base).applying(c.baseToFull).intersection(CGRect(origin: .zero, size: c.full))
+        guard !box.isNull, box.width > 1e-3 * c.full.width, box.height > 1e-3 * c.full.height else { return whole }
+        return CGRect(x: box.minX / c.full.width, y: box.minY / c.full.height, width: box.width / c.full.width, height: box.height / c.full.height)
+    }
+
+    /// The ink 导出's FilmLab mark takes on a frame's photograph: from the light of the corner it covers in the frame's
+    /// developed picture as the app holds it (the thumbnail the page shows; Edit's crop is not applied, the corner is a
+    /// coarse read). The page and the batch's order both ask here, so the file is drawn in the tone the page showed;
+    /// nil where no picture is held, and the file reads its own corner.
+    func creditMarkTone(_ frame: LibraryFrame, edit: FrameEdit? = nil, mark: ExportCreditMark.Mark, pixels: CGSize,
+                        fileLong: Double) -> ExportCreditMark.Tone? {
+        guard pixels.width > 0, pixels.height > 0,
+              let made = openSession(frame.id)?.developed ?? frame.shownDevelop,
+              let image = ThumbnailStore.shared.cachedAny(made.picture)?.cgImage,
+              let placed = ExportCreditMark.place(mark, picture: CGRect(origin: .zero, size: pixels), fileLong: fileLong) else { return nil }
+        let m = CGFloat(placed.plan.module)
+        let r = placed.rect.insetBy(dx: -m, dy: -m)
+        let sx = CGFloat(image.width) / pixels.width, sy = CGFloat(image.height) / pixels.height
+        let light = ExportCreditMark.light(of: image, in: CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy))
+        return ExportCreditMark.Tone(light: light)
     }
 
     /// What `finishedLayers` is made of, for its memo.

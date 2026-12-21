@@ -24,6 +24,9 @@ import UIKit
 struct FilmLabExportPurposePreview: View {
     let session: OpenFrameSession
     let frame: LibraryFrame
+    /// 导出 is the page in front (`PadDevelopPage.exporting`). `FilmLabFinish.page` alone is not: it keeps 导出 (its
+    /// default) under 冲洗 too.
+    var front = true
 
     @Environment(AppServices.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -104,6 +107,9 @@ struct FilmLabExportPurposePreview: View {
             : zoomingOut ? FilmLabExportPreviewMotion.zoomOut : FilmLabExportPreviewMotion.near
     }
     private var detailsVisible: Bool { mounted && wanted }
+    private var stageBuilt: Bool {
+        FilmLabPerfSwitch.off("exportstage") || front || mounted || moving
+    }
     private var photoOpen: Bool { photoViewers[displayed.screenID] != nil }
     private var captionsVisible: Bool { detailsVisible && !near && zoomSettled }
     private var settled: Bool { mounted && wanted && !moving }
@@ -138,7 +144,12 @@ struct FilmLabExportPurposePreview: View {
                     // In Reduce Motion this same cover fades with the mock-up, giving a plain cross-fade instead.
                     Theme.well.opacity(mounted ? (travel ? 1 : Double(progress)) : 0)
                         .animation(travel ? nil : FilmLabExportPreviewMotion.crossfade, value: progress)
-                    stage(displayed.purpose)
+                    // Built while 导出 is in front (`front`), or the phone is still on its way out, so its slot is measured before
+                    // the preview is asked for (`beginIfReady` waits on it, and a slot that arrives late begins it). Under
+                    // 冲洗 and 个性化 it was in the tree with nothing drawn — the bar, the phone, a platform's whole feed —
+                    // and laid out again at every step of a window resize (FilmLab, 2026-12-20, the M1 Max: Time Profiler
+                    // found `FilmLabPurposeFeed` and `positionedPhone` in a 冲洗 resize; see `FilmLabResizeProbe`).
+                    if stageBuilt { stage(displayed.purpose) }
                     // Keep this animatable leaf mounted even when it draws nothing. A return during the near spring
                     // then starts from the same presentation zoom as the phone, rather than the spring's target.
                     FilmLabExportPreviewMovingPhoto(flight: flight, pose: phonePose, progress: progress, zoom: zoom)
@@ -347,8 +358,15 @@ struct FilmLabExportPurposePreview: View {
         let edit = open?.shownEdit ?? source.edit
         let aspect = CGFloat(max(0.05, DevelopedFrameView.shownAspect(frame: source, edit: edit, model: model,
                                                                       developed: open?.developed)))
+        // The file's mark, as each sheet choice would make the file; on the paper it widens the border's bottom edge.
+        var credit: [FilmLabExportBorder: FilmLabCreditMarkInput] = [:]
+        for option in FilmLabExportBorder.allCases {
+            credit[option] = FilmLabCreditMarkSettings.shared.overlay(source, edit: edit, recipe: p.recipe,
+                                                                     platformPad: p.platformPad(option), model: model)
+        }
         var shot = FilmLabPurposeShot(session: open, frame: source, aspect: aspect, sheet: sheet(p, aspect: aspect),
-                                     border: content.border)
+                                     border: content.border, footer: credit[content.border]?.footer ?? 0)
+        shot.credit = credit
         // Request the final near rendition before arrival; a border or a zoom never shrinks this decode budget.
         shot.previewPoints = max(402, max(area.width, area.height))
         shot.reducesMotion = calm
@@ -881,13 +899,22 @@ struct FilmLabPurposeShot {
     var pixels: FilmLabExportPreviewPixels? = nil
     var previewPoints: CGFloat = FilmLabPhoneMetrics.screenWidth
     var reducesMotion = false
+    /// 导出's FilmLab mark over the picture, for each sheet choice (its pixels in the file differ): nil while it is off.
+    var credit: [FilmLabExportBorder: FilmLabCreditMarkInput] = [:]
 
-    @MainActor init(session: OpenFrameSession?, frame: LibraryFrame, aspect: CGFloat, sheet: CGFloat?, border: FilmLabExportBorder = .white) {
+    /// The picture's own shape, and the border's bottom edge widened for 导出's FilmLab mark (of its short edge).
+    let pictureAspect: CGFloat
+    let footer: Double
+
+    @MainActor init(session: OpenFrameSession?, frame: LibraryFrame, aspect: CGFloat, sheet: CGFloat?, border: FilmLabExportBorder = .white,
+                    footer: Double = 0) {
         self.session = session
         self.frame = frame
         self.border = border
+        self.pictureAspect = aspect
+        self.footer = footer
         frameBorder = FilmLabFrameBorderSettings.shared.current
-        let framed = CGFloat(frameBorder.aspect(around: Double(aspect)))
+        let framed = CGFloat(frameBorder.aspect(around: Double(aspect), footer: footer))
         self.aspect = framed
         // Equal borders move the ratio toward square. A former platform crop can now fit.
         self.sheet = sheet.flatMap { bound in
@@ -922,8 +949,13 @@ struct FilmLabPurposeShot {
     var frameColour: Color { frameBorder.colour == .black ? .black : .white }
 
     func innerPicture(in framed: CGSize) -> CGSize {
-        let inset = frameBorder.previewInset(in: framed)
-        return CGSize(width: framed.width - 2 * inset, height: framed.height - 2 * inset)
+        let edges = frameBorder.previewEdges(in: framed, pictureAspect: Double(pictureAspect), footer: footer)
+        return CGSize(width: framed.width - 2 * edges.inset, height: framed.height - 2 * edges.inset - edges.footer)
+    }
+
+    /// The widened bottom edge in a sheet of `framed` points.
+    func footerPoints(in framed: CGSize) -> CGFloat {
+        frameBorder.previewEdges(in: framed, pictureAspect: Double(pictureAspect), footer: footer).footer
     }
 
     func renditionSizes(_ width: CGFloat, _ height: CGFloat, border: FilmLabExportBorder)
@@ -986,7 +1018,9 @@ struct FilmLabPurposeShot {
                 else { DevelopedFrameView(frame: frame, pointSize: max(previewPoints, max(width, height))) }
             }
             .frame(width: picture.width, height: picture.height)
+            .overlay { if let mark = credit[border] { FilmLabCreditMarkOverlay(input: mark) } }
             .scaleEffect(frameBorder.enabled ? 1 : 1 + 2 / max(min(picture.width, picture.height), 1))
+            .offset(y: -footerPoints(in: framed) / 2)
         }
         .frame(width: width, height: height)
         .clipped()

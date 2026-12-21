@@ -218,9 +218,14 @@ final class TestBackend: FilmLabUpdateBackend, @unchecked Sendable {
     let sawSheetAtInstall = Locked(false)
     var locationFails = false
     var holdDownload = false
+    var fetchFails = false
     let callbacks = Locked<[@Sendable () -> Void]>([])
     init(root: URL, item: FilmLabUpdateItem) { self.root = root; self.item = item }
-    func fetch() async throws -> [FilmLabUpdateItem] { calls.mutate { $0.append("fetch") }; return [item] }
+    func fetch() async throws -> [FilmLabUpdateItem] {
+        calls.mutate { $0.append("fetch") }
+        if fetchFails { throw FilmLabUpdateFailure(message: "offline", detail: "test") }
+        return [item]
+    }
     func prepare(_ item: FilmLabUpdateItem, progress: @escaping @Sendable (Double) -> Void,
                  verifying: @escaping @Sendable () -> Void) async throws -> FilmLabUpdateStaged {
         calls.mutate { $0.append("prepare") }
@@ -286,6 +291,39 @@ struct FilmLabUpdateSelfTest {
         }
         expect(FilmLabAppcast.compare("2.10", "2.9") > 0, "2.10 exceeds 2.9")
         expect(FilmLabAppcast.compare("2.9.0", "2.9") == 0, "missing numeric part is zero")
+        // Download page (2026-12-20): FilmLab's page on laminate.one. A failed install and an informational item (no
+        // archive, only a page) both lead to a page, and only the owner's own pages may be opened.
+        expect(FilmLabUpdateConfig.downloadPage.absoluteString == "https://laminate.one/filmlab",
+               "download page is laminate.one's FilmLab page")
+        for (link, allowed) in [("https://laminate.one/filmlab", true), ("https://ericxu.me/apps/filmlab", true),
+                                ("https://www.ericxu.me/apps/filmlab", true),
+                                ("https://github.com/xiaoxu777/FilmLab/releases/latest", true),
+                                ("https://filmlab-releases.oss-cn-hongkong.aliyuncs.com/index.html", true),
+                                ("http://laminate.one/filmlab", false), ("https://laminate.one.evil.example/", false),
+                                ("https://github.com/someone/FilmLab", false), ("https://github.com/xiaoxu777/FilmLabX", false),
+                                ("https://evil.example/apps/filmlab", false)] {
+            expect(FilmLabUpdateConfig.allowedPage(URL(string: link)!) == allowed, "page allowed: \(link) \(allowed)")
+        }
+        func feed(_ items: String) -> Data {
+            Data("<rss xmlns:sparkle=\"http://www.andymatuschak.org/xml-namespaces/sparkle\"><channel>\(items)</channel></rss>".utf8)
+        }
+        let informational = try FilmLabAppcast.parse(feed("""
+            <item><sparkle:version>9</sparkle:version><sparkle:shortVersionString>2.9.0</sparkle:shortVersionString>
+            <sparkle:informationalUpdate/><link>https://laminate.one/filmlab</link>
+            <description>请到官网下载</description></item>
+            """))
+        expect(informational.count == 1 && informational[0].page?.absoluteString == "https://laminate.one/filmlab"
+               && informational[0].build == "9" && informational[0].notes == ["请到官网下载"], "informational item carries its page")
+        for bad in ["https://evil.example/filmlab", "http://laminate.one/filmlab", ""] {
+            let parsed = try? FilmLabAppcast.parse(feed(
+                "<item><sparkle:version>9</sparkle:version><sparkle:informationalUpdate/><link>\(bad)</link></item>"))
+            expect(parsed == nil || parsed!.isEmpty, "informational item with page \(bad.debugDescription) is dropped")
+        }
+        let ordinary = try FilmLabAppcast.parse(feed("""
+            <item><sparkle:version>9</sparkle:version><link>https://laminate.one/filmlab</link>
+            <enclosure url="https://example.invalid/u.zip" length="5" sparkle:edSignature="\(Data(count: 64).base64EncodedString())"/></item>
+            """))
+        expect(ordinary.count == 1 && ordinary[0].page == nil, "an ordinary release with a link still installs")
         for (output, team) in [("Executable=/a\nTeamIdentifier=Z279W68W6M\nRuntime Version=1", "Z279W68W6M"),
                                ("Signature=adhoc\nTeamIdentifier=not set\n", nil),
                                ("Executable=/a\nSignature=adhoc", nil), ("TeamIdentifier=\n", nil)] {
@@ -349,7 +387,7 @@ struct FilmLabUpdateSelfTest {
         let newFeed = appcast("2")
         let newerFeed = appcast("3")
         func fetch(_ override: URL? = nil) async throws -> [FilmLabUpdateItem] {
-            try await FilmLabDefaultUpdateBackend.fetch(publicKey: publicKey, feedOverride: override,
+            try await FilmLabDefaultUpdateBackend.fetch(publicKeys: [publicKey], feedOverride: override,
                 runningBuild: "1", runningVersion: "2.10", system: "27", configuration: StubUpdateRequest.configuration,
                 mirrorTimeout: 0.05, githubTimeout: 1)
         }
@@ -380,11 +418,33 @@ struct FilmLabUpdateSelfTest {
         do { _ = try await check.value; expect(false, "feed cancellation throws") }
         catch { expect(error is CancellationError, "feed cancellation stays cancellation") }
         expect(StubUpdateRequest.requests.value == [mirrorFeed], "cancelled check never asks GitHub")
-        expect(FilmLabUpdateInstall.validArchive(bytes, signature: signature, publicKey: publicKey), "valid archive signature")
-        expect(!FilmLabUpdateInstall.validArchive(bytes + Data([0]), signature: signature, publicKey: publicKey), "tampered archive refused")
+        expect(FilmLabUpdateInstall.validArchive(bytes, signature: signature, publicKeys: [publicKey]), "valid archive signature")
+        expect(!FilmLabUpdateInstall.validArchive(bytes + Data([0]), signature: signature, publicKeys: [publicKey]), "tampered archive refused")
         expect(!FilmLabUpdateInstall.validArchive(bytes, signature: signature,
-                 publicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()), "wrong archive key refused")
-        expect(!FilmLabUpdateInstall.validArchive(bytes, signature: "bad", publicKey: publicKey), "malformed signature refused")
+                 publicKeys: [Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()]), "wrong archive key refused")
+        expect(!FilmLabUpdateInstall.validArchive(bytes, signature: "bad", publicKeys: [publicKey]), "malformed signature refused")
+        // Key rotation (2026-12-19): the 2.x key's private half was lost with a returned Mac. Any trusted key may sign a
+        // release; the app ships a main and a spare key, and no longer trusts the lost one.
+        let spare = Curve25519.Signing.PrivateKey()
+        let spareSignature = try spare.signature(for: bytes).base64EncodedString()
+        let spareKey = spare.publicKey.rawRepresentation.base64EncodedString()
+        expect(FilmLabUpdateInstall.validArchive(bytes, signature: spareSignature, publicKeys: [publicKey, spareKey]),
+               "spare key's signature accepted")
+        expect(FilmLabUpdateInstall.validArchive(bytes, signature: signature, publicKeys: ["not a key", publicKey]),
+               "a malformed entry does not hide a good key")
+        expect(!FilmLabUpdateInstall.validArchive(bytes, signature: spareSignature, publicKeys: [publicKey]),
+               "a key the app does not list is refused")
+        expect(!FilmLabUpdateInstall.validArchive(bytes, signature: signature, publicKeys: []), "no keys refuses")
+        let shipped = FilmLabUpdateKey.publicKeys
+        expect(shipped.count >= 2 && Set(shipped).count == shipped.count, "app ships a main and a spare key")
+        expect(shipped.allSatisfy { Data(base64Encoded: $0).flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) } != nil },
+               "shipped keys are Ed25519 public keys")
+        expect(!shipped.contains("k8KymbIEXT7FxQVgd3F49gTN+QCjKesTxIffOPBAKjs="), "the lost 2.x key is no longer trusted")
+        do {
+            _ = try await FilmLabDefaultUpdateBackend.fetch(publicKeys: [], feedOverride: customFeed, runningBuild: "1",
+                runningVersion: "2.10", system: "27", configuration: StubUpdateRequest.configuration)
+            expect(false, "a build with no keys does not check")
+        } catch { expect((error as? FilmLabUpdateFailure)?.detail == "no public key", "a build with no keys does not check") }
         let registry = root.appendingPathComponent("ledger")
         let installed = root.appendingPathComponent("installed.app")
         try fm.createDirectory(at: installed, withIntermediateDirectories: true)
@@ -392,7 +452,7 @@ struct FilmLabUpdateSelfTest {
         var release = item(); release.signature = signature; release.length = Int64(bytes.count)
         func prepare(_ release: FilmLabUpdateItem, data: Data) async throws -> FilmLabUpdateStaged {
             try await FilmLabUpdateInstall.prepare(release, progress: { _ in }, verifying: {}, installed: installed,
-                runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                 bundleIdentifier: "com.filmlab.test.payload", probe: noProbe, transfer: { _, target, _ in try data.write(to: target) })
         }
         let staged = try await prepare(release, data: bytes)
@@ -402,6 +462,18 @@ struct FilmLabUpdateSelfTest {
         expect(workVolume != nil && workVolume == appVolume, "staging stays on installed app's volume")
         expect(Log.messages.value.contains("update: running build is ad-hoc; team check skipped"), "ad-hoc team skip logged")
         FilmLabUpdateWork.remove(staged.work, registry: registry)
+        var spareRelease = release; spareRelease.signature = spareSignature
+        let spareStaged = try await FilmLabUpdateInstall.prepare(spareRelease, progress: { _ in }, verifying: {}, installed: installed,
+            runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey, spareKey], registry: registry,
+            bundleIdentifier: "com.filmlab.test.payload", probe: noProbe, transfer: { _, target, _ in try bytes.write(to: target) })
+        expect(fm.fileExists(atPath: spareStaged.app.path), "release signed by the spare key stages")
+        FilmLabUpdateWork.remove(spareStaged.work, registry: registry)
+        do {
+            _ = try await FilmLabUpdateInstall.prepare(release, progress: { _ in }, verifying: {}, installed: installed,
+                runningBuild: "1", runningVersion: "2.9", publicKeys: ["not a key"], registry: registry,
+                bundleIdentifier: "com.filmlab.test.payload", probe: noProbe, transfer: { _, target, _ in try bytes.write(to: target) })
+            expect(false, "no valid key refuses before downloading")
+        } catch { expect((error as? FilmLabUpdateFailure)?.detail == "no public key", "no valid key refuses before downloading") }
         let failedWork = Locked<URL?>(nil)
         var changed = bytes; changed[0] ^= 1
         let tampered = changed
@@ -424,7 +496,7 @@ struct FilmLabUpdateSelfTest {
         }
         func prepareStubbed(_ release: FilmLabUpdateItem, feedOverride: URL? = nil) async throws -> FilmLabUpdateStaged {
             try await FilmLabUpdateInstall.prepare(release, progress: { _ in }, verifying: {}, installed: installed,
-                runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                 bundleIdentifier: "com.filmlab.test.payload", feedOverride: feedOverride, probe: noProbe, transfer: stubTransfer)
         }
         StubUpdateRequest.reset([mirrorZip: [.response(200, tampered)], githubZip: [.response(200, bytes)]])
@@ -470,7 +542,7 @@ struct FilmLabUpdateSelfTest {
         let pausingRelease = mirrored
         let pause = Task {
             try await FilmLabUpdateInstall.prepare(pausingRelease, progress: { _ in }, verifying: {},
-                installed: installed, runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                installed: installed, runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                 probe: noProbe, transfer: { url, target, progress in
                     pausingWork.mutate { $0 = target.deletingLastPathComponent() }
                     try await FilmLabUpdateInstall.download(url, to: target, progress: progress,
@@ -690,7 +762,7 @@ struct FilmLabUpdateSelfTest {
                     }
                     let chosenProbe = probe.map { given in { @Sendable urls in try await given(urls) } as @Sendable ([URL]) async throws -> [FilmLabUpdateProbe] }
                     return try await FilmLabUpdateInstall.prepare(bigRelease, progress: { _ in }, verifying: {}, installed: installed,
-                        runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                        runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                         bundleIdentifier: "com.filmlab.test.payload", probe: chosenProbe ?? realProbe, switchWindow: window,
                         transfer: { url, target, progress in
                             try await FilmLabUpdateInstall.download(map[url]!, to: target, progress: progress,
@@ -721,7 +793,7 @@ struct FilmLabUpdateSelfTest {
                 let stuckWork = Locked<URL?>(nil)
                 let stuck = Task {
                     try await FilmLabUpdateInstall.prepare(mirrored, progress: { _ in }, verifying: {}, installed: installed,
-                        runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                        runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                         probe: { urls in
                             try await FilmLabUpdateSourceProbe.measure([local("/hold/p3.zip"), local("/hold/p4.zip")], bytes: 8192,
                                                                        limit: 8, allowLocalHTTP: true)
@@ -743,7 +815,7 @@ struct FilmLabUpdateSelfTest {
 
         do {
             _ = try await FilmLabUpdateInstall.prepare(release, progress: { _ in }, verifying: {}, installed: installed,
-                runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                 probe: noProbe, transfer: { _, target, _ in failedWork.mutate { $0 = target.deletingLastPathComponent() }; try tampered.write(to: target) })
             expect(false, "tampered prepare refuses")
         } catch {
@@ -769,7 +841,7 @@ struct FilmLabUpdateSelfTest {
         let cancelledRelease = release
         let cancel = Task {
             try await FilmLabUpdateInstall.prepare(cancelledRelease, progress: { _ in }, verifying: {}, installed: installed,
-                runningBuild: "1", runningVersion: "2.9", publicKey: publicKey, registry: registry,
+                runningBuild: "1", runningVersion: "2.9", publicKeys: [publicKey], registry: registry,
                 probe: noProbe, transfer: { url, target, progress in
                     cancelWork.mutate { $0 = target.deletingLastPathComponent() }
                     let configuration = URLSessionConfiguration.ephemeral
@@ -920,6 +992,7 @@ struct FilmLabUpdateSelfTest {
         expect(backend.calls.value == ["fetch", "prepare", "install"], "UI installs through backend protocol")
         expect(backend.sawSheetAtInstall.value, "sheet stays up until helper starts")
         expect(model.phase == .failed("install failed") && model.shownItem == backend.item, "install failure keeps sheet's item and error")
+        expect(model.downloadPage == FilmLabUpdateConfig.downloadPage, "a failed install offers the download page")
         backend.locationFails = true
         model.install(backend.item)
         await waitFor { !model.isBusy }
@@ -935,6 +1008,22 @@ struct FilmLabUpdateSelfTest {
         for callback in backend.callbacks.value { callback() }
         try? await Task.sleep(nanoseconds: 20_000_000)
         expect(model.phase == phase, "late callbacks cannot change the finished attempt")
+
+        // An informational offer opens its page and never downloads; a failed check shows no page.
+        var pageItem = item("999999999999", "99"); pageItem.page = URL(string: "https://laminate.one/filmlab")
+        let pageBackend = TestBackend(root: root, item: pageItem)
+        let pageModel = FilmLabUpdater(backend: pageBackend, defaults: defaults)
+        pageModel.check()
+        await waitFor { !pageModel.isBusy }
+        expect(pageModel.offer == pageItem && pageModel.downloadPage == pageItem.page, "informational offer opens its page")
+        pageModel.install(pageItem)
+        await waitFor { !pageModel.isBusy }
+        expect(!pageBackend.calls.value.contains("prepare"), "informational offer never downloads")
+        pageBackend.fetchFails = true
+        pageModel.later()
+        pageModel.check()
+        await waitFor { !pageModel.isBusy }
+        expect(pageModel.phase == .failed("offline") && pageModel.downloadPage == nil, "a failed check shows no download page")
 
         // What's New tracks its own seen version. The updater may only write its check timestamp.
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()

@@ -72,6 +72,9 @@ final class ExportService {
         let id = UUID()
         let credit = FilmLabExportCredit.saved()
         var recipe: ExportRecipe
+        /// 导出's FilmLab mark as it was when the batch started (`FilmLabCreditMarkSettings`): a switch moved while the
+        /// batch runs is the next batch's. Each frame's photograph box is added as its order is made (`creditBox`).
+        var creditMark: ExportCreditMark.Mark? = nil
         var items: [Item]
         var platformPad: ExportPlatformPad? = nil
         var index = 0
@@ -119,6 +122,12 @@ final class ExportService {
     /// film's size the plan follows the cut from is the one the develop page was sent
     /// (`FrameEdit.wireFilmFormatMM`), so an export is at the page's pitch.
     @ObservationIgnored var cropIsFrame: () -> Bool = { false }
+    /// The photograph's box on a frame's finished picture (unit, y down: the gate under a film edge), where the FilmLab
+    /// mark goes; set by the app's model (`AppServices.creditMarkBox`). The whole picture where it is not known.
+    @ObservationIgnored var creditBox: (LibraryFrame) -> CGRect = { _ in CGRect(x: 0, y: 0, width: 1, height: 1) }
+    /// The ink the mark takes on a frame's photograph, as the page decided it (`AppServices.creditMarkTone`): the
+    /// mark, the finished picture's pixels in the file, and the file's long side. Nil: the file reads its own corner.
+    @ObservationIgnored var creditTone: (LibraryFrame, ExportCreditMark.Mark, CGSize, Double) -> ExportCreditMark.Tone? = { _, _, _, _ in nil }
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "export")
 
     // A Mac placement can be awaiting a copy after rendering has finished. Keep its batch and
@@ -282,7 +291,7 @@ final class ExportService {
                         cappedFrom: made.plan.isCapped ? f.originalSize : nil, limit: made.plan.isCapped ? .device : nil)
         }
         guard !items.isEmpty else { return }
-        batch = Batch(recipe: recipe, items: items, platformPad: platformPad,
+        batch = Batch(recipe: recipe, creditMark: FilmLabCreditMarkSettings.shared.current, items: items, platformPad: platformPad,
                       folder: wroteFiles ? Self.folder.appendingPathComponent(UUID().uuidString, isDirectory: true) : nil)
         worker = Task { [weak self] in await self?.run() }
     }
@@ -529,6 +538,16 @@ final class ExportService {
                                     layers: frame.edit.editPassActs ? finishedLayers(frame) : nil,
                                     printCrop: made.plan.printCrop, gainMap: hdr.map, slideHeadroom: slideHeadroom,
                                     frame: recipe.frame, platformPad: platformPad, borderLayout: made.borderLayout, sizeLimit: recipe.size,
+                                    creditMark: batch?.creditMark.map { mark in
+                                        var m = mark
+                                        m.box = creditBox(frame)
+                                        let picture = made.borderLayout?.pictureOutput.size
+                                            ?? CGSize(width: made.plan.output.width, height: made.plan.output.height)
+                                        // The file: the border's sheet where there is one, else the picture.
+                                        let file = made.borderLayout?.output ?? made.plan.output
+                                        m.tone = creditTone(frame, m, picture, Double(max(file.width, file.height)))
+                                        return m
+                                    },
                                     hdrLayout: recipe.hdrLayoutInEffect)
             if allowsPipeline(frame), !made.fromPreview {
                 var reserve = scheduler.costModel.estimate(job, mode: .whole)

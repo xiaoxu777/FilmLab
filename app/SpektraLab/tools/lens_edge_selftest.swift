@@ -49,6 +49,10 @@ struct Rules {
     var line: (PerforationLine) -> String = { $0.text }
     var decode: (Data) -> FrameEdit? = { try? JSONDecoder().decode(FrameEdit.self, from: $0) }
     var encode: (FrameEdit) -> Data? = { try? JSONEncoder().encode($0) }
+    /// The edit as 冲洗 shows it, before 个性化 (`FrameEdit.withoutPersonalize`).
+    var shown: (FrameEdit) -> FrameEdit = { $0.withoutPersonalize }
+    /// Whether 个性化 reminds that a new camera moved the leak (`FrameEdit.leakMoves`): the new edit, then the old.
+    var reminds: (FrameEdit, FrameEdit) -> Bool = { new, old in new.leakMoves(from: old) }
 
     static var broken: [Rules] {
         var a = Rules(name: "the filter shows every format whatever is chosen")
@@ -119,7 +123,27 @@ struct Rules {
             guard e.leak.edge == 0, !e.leak.isAtRest else { return d }
             return text.replacingOccurrences(of: "(\"leak\":\\{[^}]*)\\}", with: "$1,\"edge\":0}", options: .regularExpression).data(using: .utf8)
         }
-        return [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u]
+        var v = Rules(name: "冲洗 lays the leak on a 135 body while the film edge is held back (2.8.2)")
+        v.engineWire = { e in
+            var w = wire(e)
+            if !e.filmEdge.effective, w["leak_rate"] != nil { w["overscan_format"] = .string(FilmEdgeFormat.f135.rawValue) }
+            return w
+        }
+        var x = Rules(name: "冲洗 shows the film edge 个性化 adds")
+        x.shown = { $0 }
+        var y = Rules(name: "冲洗 lays the leak on the edge's raw number, not the one it prints")
+        y.engineWire = { e in
+            var w = wire(e)
+            if !e.filmEdge.effective, w["leak_rate"] != nil { w["overscan_frame_number"] = .double(Double(e.filmEdge.frameNumber)) }
+            return w
+        }
+        var z1 = Rules(name: "个性化 reminds of a leak at every camera picked, leak or none")
+        z1.reminds = { new, old in new.filmEdge.format != old.filmEdge.format }
+        var z2 = Rules(name: "个性化 never reminds")
+        z2.reminds = { _, _ in false }
+        var z3 = Rules(name: "个性化 reminds whenever a leak is on, the camera the same or not")
+        z3.reminds = { new, old in new.leak.isOn || old.leak.isOn }
+        return [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, x, y, z1, z2, z3]
     }
 }
 
@@ -131,7 +155,7 @@ func wire(_ e: FrameEdit, body: Int = 7) -> [String: ParamValue] {
     if edge.cameraSeed == 0 { edge.cameraSeed = body }
     for f in edge.wire(edgeText: "KODAK PORTRA 400", frameSeed: e.frameSeed, fNumber: 2.8) { w[f.name] = f.value }
     for f in e.dateBack.wire(text: "'26 11 11", filmEdge: e.filmEdge) { w[f.name] = f.value }
-    for f in e.leakWire(bodySeed: body) { w[f.name] = f.value }
+    for f in e.leakWire(bodySeed: body, edgeText: "KODAK PORTRA 400") { w[f.name] = f.value }
     for f in e.lens.wire { w[f.name] = f.value }
     return w
 }
@@ -728,6 +752,128 @@ func leakEdgeChecks(_ c: inout Checker, _ r: Rules) {
     EngineFeatures.publish(edgeEngine)
 }
 
+// MARK: - 冲洗 and 个性化 lay one leak (the owner, 2026-12-20: "我前面加了漏光，但是到导出页就不同了")
+
+/// 冲洗 develops the edit with 个性化's film edge held back (`withoutPersonalize`); 个性化, 导出's preview and the file
+/// develop it with the edge. The leak is light on the film, so all four must lay it on one camera: the edge's format,
+/// body and frame, with the engine laying the format's nominal gate over the bare picture (API-SPEC §21.1: "so a frame's
+/// leak does not move when Film Edge is switched on"). Until 2.8.2 the held-back edge read as no edge, and the leak went
+/// on a 135 body: on 120 `auto` drew from 135's kinds (no spot), and every leak was placed and sized on a 36 mm gate.
+/// (`leak_check.sh` holds the pictures themselves against each other in the running app.)
+func pageChecks(_ c: inout Checker, _ r: Rules) {
+    EngineFeatures.publish(edgeEngine)
+    let leakFields = ["leak_kind", "leak_amount", "leak_rate", "leak_front", "leak_edge", "leak_seed",
+                      "overscan_format", "overscan_camera_seed", "overscan_frame_seed", "overscan_frame_number"]
+    func leakOf(_ w: [String: ParamValue]) -> [String: ParamValue] { w.filter { leakFields.contains($0.key) } }
+    let formats: [FilmEdgeFormat] = [.f135, .half, .f645, .f6x6, .f6x7, .f6x9, .xpan]
+    var cases = 0, agree = 0, worst = ""
+    for format in formats {
+        for kind in LeakKind.allCases where kind != .off {
+            for edge in [0.0, 1.5] {
+                for (seed, number, halfA) in [(0, 0, false), (5, 12, true)] {
+                    var e = FrameEdit.default
+                    e.filmEdge.active = true
+                    e.filmEdge.take(format: format, stockID: "kodak_portra_400")
+                    e.filmEdge.cameraSeed = 31
+                    e.filmEdge.frameNumber = number
+                    e.filmEdge.halfA = halfA && format == .half
+                    e.frameSeed = 1234
+                    e.leak.kind = kind
+                    e.leak.amount = 1.5
+                    e.leak.edge = edge
+                    e.leak.seed = seed
+                    let page = r.shown(e)
+                    let export = leakOf(r.engineWire(e)), develop = leakOf(r.engineWire(page))
+                    cases += 1
+                    if export == develop && !page.filmEdge.effective && export["leak_rate"] != nil { agree += 1 }
+                    else if worst.isEmpty {
+                        worst = "\(format.rawValue) \(kind.rawValue) edge \(edge) seed \(seed) #\(number): 冲洗 \(develop.sorted { $0.key < $1.key }) "
+                            + "against 个性化 \(export.sorted { $0.key < $1.key }) (the edge drawn on 冲洗: \(page.filmEdge.effective))"
+                    }
+                }
+            }
+        }
+    }
+    c.expect(agree == cases, "冲洗 lays every leak on the camera 个性化 and the export lay it on: \(agree) of \(cases); first: \(worst)")
+    // The held-back edge is the page's alone: the edit itself is never changed, nothing is written of it, and an edge
+    // that was never on, or a frame without film emulation (edge-only, where the edge is the picture), is not held.
+    var e = FrameEdit.default
+    e.filmEdge.active = true; e.filmEdge.take(format: .f6x9, stockID: "kodak_portra_400"); e.leak.kind = .spot
+    let page = r.shown(e)
+    c.expect(!page.filmEdge.effective && page.leakCamera == .f6x9 && e.leakCamera == .f6x9,
+             "冲洗's spot is the 6×9 window's, as 个性化's is (the camera: \(page.leakCamera.rawValue))")
+    c.expect(r.encode(page).flatMap(r.decode).map { !$0.filmEdge.active && $0.leakCamera == .f135 } == true,
+             "the held-back edge is never written: read back it is an edge that is off")
+    var never = FrameEdit.default; never.leak.kind = .band
+    c.expect(r.shown(never) == never && r.shown(never).leakCamera == .f135, "a frame with no film edge lays its leak on a 135 body, as before")
+    let neverWire = leakOf(r.engineWire(never))
+    c.expect(neverWire["overscan_format"] == .string("135") && neverWire["overscan_frame_number"] == .double(0),
+             "and is sent as it was: \(neverWire.sorted { $0.key < $1.key })")
+    var off = e; off.filmEdge.active = false
+    c.expect(r.shown(off).leakCamera == .f135 && r.shown(off) == off, "an edge turned off is not held back: its 6×9 is only kept for next time")
+    var digital = e; digital.filmOff = .init(filmEdgeActive: true, dateBackActive: false, liveEdgeVersion: 1)
+    c.expect(r.shown(digital).filmEdge.effective == digital.filmEdge.effective, "edge-only keeps its edge on 冲洗: it is the picture there")
+}
+
+/// 个性化's reminder (the owner, 2026-12-20: 「因为更换大画幅而改变光晕，我希望有个小弹窗提醒下」): said when picking
+/// another camera moves the frame's leak, and only then. What the leak is laid on is read off the wire 冲洗 sends
+/// (the edge held back, so the leak's own `overscan_*` are there), not off the rule itself: the reminder is due exactly
+/// when that wire changes.
+func reminderChecks(_ c: inout Checker, _ r: Rules) {
+    EngineFeatures.publish(edgeEngine)
+    let leakFields = ["leak_kind", "leak_amount", "leak_rate", "leak_front", "leak_edge", "leak_seed",
+                      "overscan_format", "overscan_camera_seed", "overscan_frame_seed", "overscan_frame_number"]
+    func laid(_ e: FrameEdit) -> [String: ParamValue] { wire(e.withoutPersonalize).filter { leakFields.contains($0.key) } }
+    func frame(_ format: FilmEdgeFormat, kind: LeakKind, edge: Double, on: Bool = true) -> FrameEdit {
+        var e = FrameEdit.default
+        e.filmEdge.active = on
+        e.filmEdge.take(format: format, stockID: "kodak_portra_400")
+        e.filmEdge.cameraSeed = 31
+        e.frameSeed = 1234
+        e.leak.kind = kind
+        e.leak.amount = 1.5
+        e.leak.edge = edge
+        return e
+    }
+    // Every pick on 个性化's grid, from every format, with each leak and none: the reminder exactly when the leak moves.
+    let formats = FilmEdgeFormat.offered
+    var cases = 0, right = 0, moved = 0, wrong = ""
+    for from in formats {
+        for to in formats where to != from {
+            for (kind, edge) in [(LeakKind.off, 0.0), (.auto, 0.0), (.band, 0.0), (.wash, 0.0), (.spot, 0.0), (.off, 1.5), (.band, 1.5)] {
+                for on in [true, false] {
+                    let old = frame(from, kind: kind, edge: edge, on: on)
+                    var new = old
+                    new.filmEdge.take(format: to, stockID: "kodak_portra_400")
+                    let due = laid(new) != laid(old)
+                    cases += 1
+                    if due { moved += 1 }
+                    if r.reminds(new, old) == due { right += 1 }
+                    else if wrong.isEmpty {
+                        wrong = "\(from.rawValue) → \(to.rawValue), \(kind.rawValue) edge \(edge), film edge \(on ? "on" : "off"): "
+                            + "reminded \(r.reminds(new, old)), the leak \(due ? "moved" : "stayed")"
+                    }
+                }
+            }
+        }
+    }
+    c.expect(right == cases, "个性化 reminds exactly when another camera moves the leak: \(right) of \(cases); first: \(wrong)")
+    c.expect(moved > 0 && moved < cases, "and the picks hold both: \(moved) of \(cases) move a leak")
+    // The plain cases, said out loud.
+    let spot = frame(.f6x9, kind: .spot, edge: 0)
+    var spot68 = spot; spot68.filmEdge.take(format: .f6x8, stockID: "kodak_portra_400")
+    c.expect(r.reminds(spot68, spot), "6×9 → 6×8 with a spot: reminded (the owner's screenshot)")
+    let none = frame(.f6x9, kind: .off, edge: 0)
+    var none68 = none; none68.filmEdge.take(format: .f6x8, stockID: "kodak_portra_400")
+    c.expect(!r.reminds(none68, none), "no leak: not reminded")
+    c.expect(!r.reminds(spot, spot), "the same camera picked again: not reminded")
+    var edited = spot; edited.leak.amount = 3
+    c.expect(!r.reminds(edited, spot), "the leak itself changed, the camera not: not reminded (that is the leak's own act)")
+    EngineFeatures.publish(mainEngine)
+    c.expect(!r.reminds(spot68, spot), "an engine with no leaks draws none: not reminded")
+    EngineFeatures.publish(edgeEngine)
+}
+
 @main
 enum Main {
     static func main() {
@@ -746,6 +892,8 @@ enum Main {
             perforationChecks(&c, rules)
             leakSeedChecks(&c, rules)
             leakEdgeChecks(&c, rules)
+            pageChecks(&c, rules)
+            reminderChecks(&c, rules)
             return c
         }
         if CommandLine.arguments.contains("--self-test") {

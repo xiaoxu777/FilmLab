@@ -42,20 +42,24 @@ KEYTOOL=(swift "$HERE/tools/filmlab_update_key.swift")
 KEYARGS=(); [[ -n "${FL_KEY_FILE:-}" ]] && KEYARGS=(--key-file "$FL_KEY_FILE")
 [[ ! -e "$OUT" ]] || { echo "$OUT already exists: remove it or choose another version" >&2; exit 1; }
 
-# 1. The update key: the app must carry the public half of the key that signs this release.
+# 1. The update key: the app must list the public half of the key that signs this release (FilmLabUpdateKey.publicKeys,
+#    main key first, then the spare). FL_KEY_ACCOUNT=FilmLab-spare signs with the spare, only once the main key is lost:
+#    that release then drops the main key and lists a new spare (FilmLabUpdateKey.swift says why).
+[[ -n "${FL_KEY_ACCOUNT:-}" ]] && KEYARGS+=(--account "$FL_KEY_ACCOUNT")
 PUB=$("${KEYTOOL[@]}" public "${KEYARGS[@]}") || {
-  echo "No update key yet. Make it once: swift tools/filmlab_update_key.swift generate" >&2; exit 1; }
+  echo "No update key in this Mac's keychain. Never make a new one to get past this: the installed apps trust only" >&2
+  echo "the keys in Sources/Mac/Update/FilmLabUpdateKey.swift. Import the main key from the password manager." >&2
+  exit 1; }
 KEYSRC="$HERE/Sources/Mac/Update/FilmLabUpdateKey.swift"
-INAPP=$(sed -n 's/.*static let publicKey = "\(.*\)".*/\1/p' "$KEYSRC")
-if [[ -z "$INAPP" && -z "${FL_KEY_FILE:-}" ]]; then
-  sed -i '' "s|static let publicKey = \"\"|static let publicKey = \"$PUB\"|" "$KEYSRC"
-  echo "Wrote the public update key into ${KEYSRC#$HERE/} (commit it with this release)."
-  INAPP=$PUB
-fi
-if [[ -z "${FL_KEY_FILE:-}" && "$INAPP" != "$PUB" ]]; then
-  echo "The app's public key ($INAPP) is not the keychain's ($PUB): refusing to sign with a key the app does not trust." >&2
+INAPP=($(awk '/static let publicKeys/ { on = 1 }
+  on { line = $0; while (match(line, /"[A-Za-z0-9+\/=]+"/)) { print substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH) } }
+  on && /\]/ { exit }' "$KEYSRC"))
+if [[ -z "${FL_KEY_FILE:-}" ]] && (( ! ${INAPP[(Ie)$PUB]} )); then
+  echo "The keychain's key ($PUB) is not one the app trusts (${INAPP[*]:-none}, in ${KEYSRC#$HERE/}):" >&2
+  echo "refusing to sign with a key the installed apps would refuse." >&2
   exit 1
 fi
+echo "Update key: $PUB (${INAPP[(Ie)$PUB]} of ${#INAPP} the app trusts)."
 
 # 2. Bundle the notes, then build this version. Only a real release writes the tracked history: a local test puts
 #    its entry into a private copy, and everything checked and signed from here on is a private copy of the app.

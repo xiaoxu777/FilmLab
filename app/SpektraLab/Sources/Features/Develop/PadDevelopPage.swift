@@ -74,7 +74,7 @@ extension DevelopWorkspace {
                 .environment(\.filmLabChromeMoving, phase.moving)
                 .transaction { if phase.moving { $0.animation = nil } }
                 // 普通版's 预览效果 in 导出 (`FilmLabExportPurposePreview`): the place's mock-up in the viewer's place; nothing otherwise.
-                .overlay { FilmLabExportPurposePreview(session: session, frame: frame) }
+                .overlay { FilmLabExportPurposePreview(session: session, frame: frame, front: exporting) }
                 // Where an export's card lifts from (`FilmLabExportStage`: stored, not observed — nothing is drawn again).
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(FilmLabExportStage.space)) } action: {
                     FilmLabExportStage.shared.viewer = $0

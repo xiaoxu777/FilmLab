@@ -28,6 +28,10 @@
 //    model of the row as `StockPreviewPanel` lays it out (16 pt margins, 100 pt cards 8 pt apart)
 //    at four reference device widths, every scroll offset and every point a finger can land on.
 //
+//  - a card's face while its picture is made shows the stand-in in its own tones (2026-12-20, the owner on an M1 Max:
+//    "选胶片的时候，照片的暗部死黑，一开始黑后来好了"): a 45% black veil halved it, a photograph's shadows shown black for
+//    the seconds a slower Mac takes to make the cards (`StockCardLoadingFace`).
+//
 //  It renders nothing: the renders are `StockPreviews`'s, seen in the simulator (`--strip-check`).
 
 import Foundation
@@ -107,6 +111,8 @@ enum Broken: String, CaseIterable {
     case favouritesGreyPapers = "favourites-grey-papers"
     /// The pill's Favourites row offered, and kept, on No Paper alone: the last star off never sends the row back.
     case favouritesCountNoPaper = "favourites-count-no-paper"
+    /// The loading face's stand-in under Round 9's 45% black veil.
+    case veiledStandIn = "veiled-stand-in"
 }
 
 func run(_ broken: Broken, catalog: StockCatalog, quiet: Bool) -> Checker {
@@ -901,6 +907,13 @@ func run(_ broken: Broken, catalog: StockCatalog, quiet: Bool) -> Checker {
         again.save()
         c.expect(written() == [340, 180], "heights: both kept, each under its own key")
     }
+
+    // The loading face: the stand-in in its own tones, the ring alone saying the card is being made. Measured on the
+    // owner's M1 Max (2026-12-20, a Sony ILCE-1 ARW, Portra cards in the strip): a finished card's tenth percentile was
+    // 16 of 255 and its median 35, the face before it 10 and 17 -- shadows gone to black for the 3 to 5 s the cards took.
+    let veil = broken == .veiledStandIn ? 0.45 : StockCardLoadingFace.veil
+    let darkened = [16.0, 35.0, 74.0, 200.0].map { $0 / 255 }.filter { StockCardLoadingFace.shown($0, veil: veil) < $0 * 0.95 }
+    c.expect(darkened.isEmpty, "loading face: the stand-in keeps its tones (veil \(veil)) -- darkened \(darkened.map { Int(($0 * 255).rounded()) })")
 
     return c
 }

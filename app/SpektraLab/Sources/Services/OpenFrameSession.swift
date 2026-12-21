@@ -191,12 +191,7 @@ final class OpenFrameSession {
 
     static func shownEdit(_ edit: FrameEdit, showsFilmEdge: Bool) -> FrameEdit {
         if Self.edgeCheck, showsFilmEdge, edit.appliesFilm, !edit.filmEdge.active { var e = edit; e.filmEdge.active = true; return e }
-        guard !showsFilmEdge, edit.filmEdge.active || edit.dateBack.active || !edit.watermarks.isEmpty else { return edit }
-        var e = edit
-        e.filmEdge.active = !edit.appliesFilm && edit.filmEdge.active
-        e.dateBack.active = false
-        e.watermarks = []
-        return e
+        return showsFilmEdge ? edit : edit.withoutPersonalize
     }
 
     /// A check's launch only (`--filmlab-edge-check`, for `--capture-window`): the page shows the film edge on where it is

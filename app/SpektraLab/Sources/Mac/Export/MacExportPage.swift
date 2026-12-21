@@ -575,7 +575,19 @@ private struct MacExportScreen: View {
 
     private func viewer(frameBorder: ExportRecipe.FrameBorder?) -> some View {
         let picture = focus.flatMap { pictures.indices.contains($0) ? pictures[$0] : nil }
-        return BrowserViewerSplit(image: picture?.image, open: { _ in }, frameBorder: frameBorder, exportFrameID: picture?.frameID)
+        return BrowserViewerSplit(image: picture?.image, open: { _ in }, frameBorder: frameBorder, exportFrameID: picture?.frameID,
+                                  credit: picture?.frameID.flatMap(credit(for:)))
+    }
+
+    /// 导出's FilmLab mark over the picture in front, as its file will carry it: a running batch's own for a frame of
+    /// that batch (as its border is, `recipeWithFrame`), else the setting's.
+    private func credit(for id: LibraryFrame.ID) -> FilmLabCreditMarkInput? {
+        guard let kept = model.library.frame(id) else { return nil }
+        let frame = MacShownFrame.of(kept, model: model)
+        let recipe = recipeWithFrame(recipe ?? opening)
+        let running = run.isRunning && run.line(for: id) != nil
+        return FilmLabCreditMarkSettings.shared.overlay(frame, edit: frame.edit, recipe: recipe, platformPad: nil, model: model,
+                                                        batch: running ? .some(exporter.batch?.creditMark) : .none)
     }
 
     /// The switch, the count, the cells' size: the library's header, for the batch.

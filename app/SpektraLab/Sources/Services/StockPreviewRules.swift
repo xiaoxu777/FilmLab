@@ -37,6 +37,21 @@ import CryptoKit
 import Foundation
 import Observation
 
+/// A card's face while its picture is made (`StockCardImage`, the strip's and the grid's): the frame's own picture
+/// as it is already on the page — its develop, else the camera's preview — under the card's progress ring.
+///
+/// The stand-in is shown in its own tones: the ring alone says the card is being made. Round 9 drew it under a 45%
+/// black veil, which halved it (measured 2026-12-20 on the owner's M1 Max, a Sony ILCE-1 ARW: the face's median 17 of
+/// 255 against the finished card's 35, its shadows black) — the owner read it as the film crushing the shadows
+/// ("选胶片的时候，照片的暗部死黑，一开始黑后来好了"). On the M5 Max it was a blink; on the M1 Max the strip waits ~3.5 s for
+/// the page's first decode of a fresh RAW, and the face stayed up that long. `tools/stock_previews_selftest.swift`.
+enum StockCardLoadingFace {
+    /// The black drawn over that stand-in, 0…1.
+    static let veil = 0.0
+    /// An sRGB value of the stand-in (0…1) as the face shows it.
+    static func shown(_ value: Double, veil: Double = veil) -> Double { value * (1 - veil) }
+}
+
 /// One card of a strip: the film and paper it shows the frame through.
 struct StockPreviewCard: Identifiable, Hashable, Sendable {
     enum Strip: String, Hashable, Sendable { case film, paper }

@@ -407,12 +407,29 @@ struct FilmLabEdgeSection: View, Equatable {
     }
 
     private func pick(_ format: FilmEdgeFormat) {
-        guard format != session.edit.filmEdge.format else { return }
         let a = frame.originalSize.aspect
         let aspect = session.edit.geometry.quarterTurns % 2 == 0 ? a : 1 / max(a, 0.0001)
+        Self.pick(format, session: session, pictureAspect: aspect)
+    }
+
+    /// A format card's click (and `FilmLabLeakCheck`'s, the same act): the format through the session, and the
+    /// reminder if it moved the frame's light leak. The owner (2026-12-20): 「因为更换大画幅而改变光晕，我希望有个小弹窗
+    /// 提醒下」. Said here, at the click alone: a paste, an undo or a batch that changes the format says nothing.
+    static func pick(_ format: FilmEdgeFormat, session: OpenFrameSession, pictureAspect aspect: Double) {
+        guard format != session.edit.filmEdge.format else { return }
+        let before = session.edit
         withAnimation(.easeOut(duration: 0.18)) {
             session.change { Self.pick(format, in: &$0, pictureAspect: aspect) }
         }
+        if let said = leakReminder(after: session.edit, before: before) { MacLibraryActions.shared.remind(said) }
+    }
+
+    /// The reminder a pick says, if its new camera moves the frame's light leak (`FrameEdit.leakMoves`): where it
+    /// lies and how big, or that the kind is not made on the new camera (an older engine's spot off 120).
+    static func leakReminder(after new: FrameEdit, before old: FrameEdit) -> String? {
+        guard new.leakMoves(from: old) else { return nil }
+        if old.leakKindIsDrawn, !new.leakKindIsDrawn, let why = new.leak.kind.reason(on: new.leakCamera) { return why }
+        return L("New format: the light leak moves and changes size")
     }
 
     static func pick(_ format: FilmEdgeFormat, in e: inout FrameEdit, pictureAspect: Double) {

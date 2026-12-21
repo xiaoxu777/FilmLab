@@ -671,7 +671,8 @@ struct FilmLabCheckOverlay: View {
 
 /// What the library's acts just did (`MacLibraryActions.notice`: "Settings pasted onto 4 pictures."), said over the
 /// picture while the develop page is in front, where the library's sidebar line cannot be seen (design A). It goes
-/// when the notice does (8 s after a paste lands).
+/// when the notice does (8 s after a paste lands). A reminder (`MacLibraryActions.remind`: 个性化's new camera moved
+/// the light leak) is said the same way, for 6 s, with an ⓘ in the accent.
 struct FilmLabToast: View {
     var body: some View {
         VStack { toast }
@@ -681,9 +682,9 @@ struct FilmLabToast: View {
     @ViewBuilder private var toast: some View {
         if let notice = MacLibraryActions.shared.notice, MacLibraryActions.shared.pasteProgress == nil {
             HStack(spacing: MacMetric.pt(8)) {
-                Image(systemName: notice.said.hasSuffix("…") ? "hourglass" : "checkmark.circle.fill")
+                Image(systemName: notice.reminder ? "info.circle.fill" : notice.said.hasSuffix("…") ? "hourglass" : "checkmark.circle.fill")
                     .font(MacMetric.font(13, .semibold))
-                    .foregroundStyle(notice.said.hasSuffix("…") ? Theme.secondaryText : Theme.labelGreen)
+                    .foregroundStyle(notice.reminder ? Theme.accent : notice.said.hasSuffix("…") ? Theme.secondaryText : Theme.labelGreen)
                 Text(L(shown: notice.line)).font(MacMetric.font(12.5)).foregroundStyle(Theme.text)
                     .lineLimit(2)
             }
