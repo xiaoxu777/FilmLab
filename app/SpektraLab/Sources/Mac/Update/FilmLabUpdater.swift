@@ -1,7 +1,10 @@
 //  FilmLabUpdater.swift — FilmLab's own updater (round 6, update6). The owner: "我希望有专门的更新组件".
 //
 //  Design and sources: the notes folder's `round6/update-design.md`. In short:
-//  - **Feed**: a Sparkle-format appcast from the Hong Kong mirror or the GitHub release.
+//  - **Feed**: a Sparkle-format appcast, `updates.xml`, from the Hong Kong mirror or the GitHub release. 2.8.3 moved it
+//    there (2026-12-21, the owner: "这个版本后的更新就不要往老设备推送了"): apps before 2.8.3 read `appcast.xml`, which
+//    stays frozen at one notice that sends them to laminate.one/filmlab (`tools/legacy-appcast.xml`), so a later
+//    release never reaches an app that cannot install it.
 //  - **When**: a few seconds after a plain launch, at most once a day; and from 检查更新 (Settings › 关于, the
 //    FilmLab menu). A launch check that fails says nothing.
 //  - **Trust**: the archive's bytes must carry a valid Ed25519 signature (`sparkle:edSignature`, the same check
@@ -37,12 +40,13 @@ struct FilmLabUpdateItem: Equatable, Sendable {
 
 enum FilmLabUpdateConfig {
     static let mirror = URL(string: "https://filmlab-releases.oss-cn-hongkong.aliyuncs.com")!
-    static let mirrorFeed = mirror.appendingPathComponent("appcast.xml")
+    /// `updates.xml`, read by 2.8.3 and later; `appcast.xml` is the frozen notice for older apps (see the top).
+    static let mirrorFeed = mirror.appendingPathComponent("updates.xml")
     /// Where people download FilmLab by hand: a failed install's button, and an informational item's default.
     static let downloadPage = URL(string: "https://laminate.one/filmlab")!
     /// GitHub's latest release, whose download folder holds each version's zip (`archiveSources`).
     static let githubReleases = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest")!
-    static let feed = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml")!
+    static let feed = URL(string: "https://github.com/xiaoxu777/FilmLab/releases/latest/download/updates.xml")!
 
     /// Check copies (`com.filmlab.mac.check.*`) may be pointed at a local appcast and a test key; nothing else may.
     nonisolated static var isCheckCopy: Bool {

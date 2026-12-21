@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>FilmLab</title>
+    <link>https://github.com/xiaoxu777/FilmLab</link>
+    <item>
+      <title>FilmLab 2.8.3</title>
+      <pubDate>Mon, 21 Dec 2026 21:57:31 GMT</pubDate>
+      <sparkle:version>9</sparkle:version>
+      <sparkle:shortVersionString>2.8.3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0.0</sparkle:minimumSystemVersion>
+      <description sparkle:format="plain-text"><![CDATA[这次更新需要手动安装：请用浏览器打开 laminate.one/filmlab，下载最新版 FilmLab
+请不要点「更新并重新打开」，这个版本在旧版 FilmLab 里装不上，直接去网站下载即可
+装好新版后，之后的更新会恢复自动安装
+This update must be installed by hand: open laminate.one/filmlab in a browser and download the latest FilmLab]]></description>
+      <enclosure url="https://github.com/xiaoxu777/FilmLab/releases/download/filmlab-v2.8.3/FilmLab-2.8.3.zip" length="55257285" type="application/octet-stream" sparkle:edSignature="Nlwmf89HGu9HThf+w7Z9vOziS6fbiXJWOWqGB79hOrIDyf4/x7cLsYScitOaIa16COwGRmSbDnZAIL4cD4RDAA=="/>
+    </item>
+  </channel>
+</rss>

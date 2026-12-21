@@ -5,7 +5,6 @@
     "date": "2026-12-20",
     "notes": {
       "zh-Hans": [
-        "从 2.8.2 或更早版本升级：这次请到 laminate.one/filmlab 下载安装，之后的更新会恢复自动安装",
         "选胶片时，正在生成的卡片不再发黑",
         "冲洗页里加的漏光，和个性化、导出时的样子一致了",
         "在个性化里换画幅时，会提醒漏光的位置和大小随之变化",
@@ -14,7 +13,6 @@
         "更新装不上时，可以一键打开下载页"
       ],
       "zh-Hant": [
-        "從 2.8.2 或更早版本升級：這次請到 laminate.one/filmlab 下載安裝，之後的更新會恢復自動安裝",
         "選膠片時，正在生成的卡片不再發黑",
         "沖洗頁裡加的漏光，和個人化、輸出時的樣子一致了",
         "在個人化裡換畫幅時，會提醒漏光的位置和大小隨之變化",
@@ -23,7 +21,6 @@
         "更新裝不上時，可以一鍵打開下載頁"
       ],
       "en": [
-        "Updating from 2.8.2 or earlier: please download this version from laminate.one/filmlab; later updates install automatically again.",
         "Film cards no longer turn dark while they are being made.",
         "A light leak added in Develop now looks the same in Personalize and in the export.",
         "Changing the format in Personalize now tells you the light leak moves and changes size.",
@@ -32,7 +29,6 @@
         "When an update cannot install, one click opens the download page."
       ],
       "ja": [
-        "2.8.2 以前からのアップデート：今回は laminate.one/filmlab からダウンロードしてインストールしてください。次回から自動インストールに戻ります。",
         "フィルムを選ぶとき、作成中のカードが暗くならなくなりました。",
         "現像で加えた光漏れが、パーソナライズや書き出しと同じ見た目になりました。",
         "パーソナライズで判型を変えると、光漏れの位置と大きさが変わることをお知らせします。",

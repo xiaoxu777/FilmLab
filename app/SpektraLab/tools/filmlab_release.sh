@@ -1,7 +1,7 @@
 #!/bin/zsh
 # filmlab_release.sh — make one FilmLab release on this Mac: the app at a version, signed (Developer ID when the
 # keychain has it), notarized and stapled (when the FilmLab-notary profile exists), the DMG, the update zip, its
-# EdDSA signature and the appcast. Everything lands in build/release/<version>/. It PUBLISHES NOTHING: no GitHub
+# EdDSA signature and the feeds. Everything lands in build/release/<version>/. It PUBLISHES NOTHING: no GitHub
 # release, no push, no upload. At the end it prints the command the owner may run to publish.
 #
 #   zsh tools/filmlab_release.sh <version> <build> <notes.txt>
@@ -21,6 +21,14 @@
 #     FL_SKIP_BUILD=1       package the last built product (same version, build and notes; a real release records them)
 #     FL_APP=<app>          package this app instead of building (same checks as FL_SKIP_BUILD)
 #     FL_SKIP_DMG=1         no DMG (a local test of the update archive only)
+#
+#   Two feeds (2026-12-21, the owner: "这个版本后的更新就不要往老设备推送了"):
+#     updates.xml  this release, read by 2.8.3 and later (FilmLabUpdateConfig.mirrorFeed / .feed).
+#     appcast.xml  what apps before 2.8.3 read, frozen at one notice that sends them to laminate.one/filmlab
+#                  (their key is gone, so they cannot install any later release in place). It is
+#                  tools/legacy-appcast.xml, made once by the 2.8.3 release from tools/legacy-update-notice.txt with
+#                  that release's zip on GitHub; every release attaches it unchanged, since 2.6.0-2.8.1 read the latest
+#                  GitHub release's appcast.xml.
 set -euo pipefail
 HERE=${0:A:h:h}
 cd "$HERE"
@@ -173,8 +181,10 @@ LENGTH=$(stat -f %z "$ZIP")
 MINSYS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO" 2>/dev/null || echo 14.0)
 [[ "$MINSYS" == *.*.* ]] || MINSYS="$MINSYS.0"
 
-# 5. The appcast (Sparkle's format): this release as its one item.
-python3 - "$OUT/appcast.xml" "$VERSION" "$BUILD" "$BASE/FilmLab-$VERSION.zip" "$LENGTH" "$SIG" "$MINSYS" "$NOTES" <<'PY'
+# 5. The feeds (Sparkle's format), one item each: updates.xml for this release; appcast.xml, the frozen notice for
+#    apps before 2.8.3 (the header says why).
+write_feed() {
+python3 - "$1" "$VERSION" "$BUILD" "$2" "$LENGTH" "$SIG" "$MINSYS" "$3" <<'PY'
 import sys, html, email.utils
 out, version, build, url, length, sig, minsys, notes = sys.argv[1:]
 lines = [l.strip() for l in open(notes, encoding='utf-8').read().splitlines() if l.strip()]
@@ -198,6 +208,19 @@ xml = f'''<?xml version="1.0" encoding="utf-8"?>
 '''
 open(out, 'w', encoding='utf-8').write(xml)
 PY
+}
+write_feed "$OUT/updates.xml" "$BASE/FilmLab-$VERSION.zip" "$NOTES"
+LEGACY="$HERE/tools/legacy-appcast.xml"
+if [[ -f "$LEGACY" ]]; then
+  cp "$LEGACY" "$OUT/appcast.xml"
+else
+  write_feed "$OUT/appcast.xml" "https://github.com/xiaoxu777/FilmLab/releases/download/$TAG/FilmLab-$VERSION.zip" \
+    "$HERE/tools/legacy-update-notice.txt"
+  if [[ $FL_SIGNED_WITH == developer-id && $NOTARIZED == yes && -z "${FL_DOWNLOAD_BASE:-}" ]]; then
+    cp "$OUT/appcast.xml" "$LEGACY"
+    echo "Made ${LEGACY#$HERE/}, the notice apps before 2.8.3 read: commit it with this release." >&2
+  fi
+fi
 
 # 6. The DMG (filmlab_dmg.sh signs, notarizes and staples it the same way).
 if [[ ${FL_SKIP_DMG:-0} != 1 ]]; then
@@ -217,7 +240,7 @@ for asset in "${assets[@]}"; do
   verify_args+=(--remote-name "$MIRROR_RELEASE/$asset")
   release_args+=("$OUT/$asset")
 done
-release_args+=("$OUT/appcast.xml")
+release_args+=("$OUT/updates.xml" "$OUT/appcast.xml")
 cat <<EOF
 
 To publish (the owner, when ready; this script never does it):
@@ -228,11 +251,12 @@ To publish (the owner, when ready; this script never does it):
      printf '%s\n' ${(q)checksums} | /usr/bin/shasum -a 256 -c - )
 3. Create the GitHub release:
    gh release create $TAG -R xiaoxu777/FilmLab --title "FilmLab $VERSION" --notes-file ${(q)NOTES} ${(j: :)${(@q)release_args}}
-4. In the OSS web console, upload appcast.xml to the mirror root last, with Cache-Control: no-cache.
-   $MIRROR/appcast.xml
-5. Check that GitHub's feed serves $VERSION ($BUILD); its cache can keep the old feed for an hour or so:
-   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml | grep -E 'sparkle:(version|shortVersionString)'
+4. In the OSS web console, upload updates.xml and appcast.xml to the mirror root last, with Cache-Control: no-cache.
+   $MIRROR/updates.xml   (2.8.3 and later)
+   $MIRROR/appcast.xml   (the frozen notice for older apps; the same file every release)
+5. Check that GitHub's feeds serve them; its cache can keep an old feed for an hour or so:
+   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/updates.xml | grep -E 'sparkle:(version|shortVersionString)'
+   curl -sL https://github.com/xiaoxu777/FilmLab/releases/latest/download/appcast.xml | grep laminate.one
 6. Only then, in the OSS web console, delete the older releases/filmlab-v* folders from the mirror.
-   Keep releases/$TAG/, appcast.xml and every other project's folders. GitHub releases stay.
-   (2.8.1 and older have no fallback: a copy still served the old cached feed would ask the mirror for a deleted zip.)
+   Keep releases/$TAG/, updates.xml, appcast.xml and every other project's folders. GitHub releases stay.
 EOF

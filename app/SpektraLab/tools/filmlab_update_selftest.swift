@@ -371,7 +371,13 @@ struct FilmLabUpdateSelfTest {
         let key = Curve25519.Signing.PrivateKey()
         let signature = try key.signature(for: bytes).base64EncodedString()
         let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
-        let mirrorFeed = URL(string: "https://filmlab-releases.oss-cn-hongkong.aliyuncs.com/appcast.xml")!
+        let mirrorFeed = URL(string: "https://filmlab-releases.oss-cn-hongkong.aliyuncs.com/updates.xml")!
+        // 2.8.3 and later read updates.xml; appcast.xml is the frozen notice that apps before 2.8.3 read.
+        expect(FilmLabUpdateConfig.mirrorFeed == mirrorFeed, "the mirror feed is updates.xml")
+        expect(FilmLabUpdateConfig.feed.absoluteString == "https://github.com/xiaoxu777/FilmLab/releases/latest/download/updates.xml",
+               "the GitHub feed is the latest release's updates.xml")
+        expect(![FilmLabUpdateConfig.mirrorFeed, FilmLabUpdateConfig.feed].contains { $0.lastPathComponent == "appcast.xml" },
+               "no feed is appcast.xml, the notice older apps read")
         let githubFeed = FilmLabUpdateConfig.feed
         let customFeed = URL(string: "https://check.invalid/appcast.xml")!
         func appcast(_ build: String) -> Data {
