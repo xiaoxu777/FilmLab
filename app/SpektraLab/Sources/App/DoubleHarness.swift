@@ -18,7 +18,11 @@
 //  6. **R2**: a Balance drag on the page's session asks the live tier while the finger is down, and undoes in one
 //     step; **R3**: the whole's white balance writes no photograph, an exposure's writes its own; **R10**: an
 //     emptied layer refuses the export, and says why;
-//  7. **removal**: the double goes, its photographs stay, its recipe and row with it.
+//  7. **its photographs edited after it was made** (`edited`, 2026-12-27; alone after step 1 with
+//     `--double-check-edited`): the bottom photograph cropped, turned and given a film edge of another format by
+//     itself, and the double then opened, developed by the queue and exported — each a picture of the shape its
+//     photograph now has. It used to be refused every time: the job was priced by the size the double was made at;
+//  8. **removal**: the double goes, its photographs stay, its recipe and row with it.
 //
 //  Each step is a line of `double-check.json` in `--out` (default `~/Desktop/double-check` of the run's home), with
 //  the pictures it made; the script reads it and fails on a step that did otherwise.
@@ -139,6 +143,11 @@ enum DoubleHarness {
         }
         step("a row of the Mac library", placed.map { $0.path == recipe.path } == true,
              placed.map { "row \($0.image) in \($0.source), by reference to \(URL(fileURLWithPath: $0.path).lastPathComponent)" } ?? "no row recorded in 10 s")
+
+        if arguments.contains("--double-check-edited") {
+            guard await developed(model, id) else { return step("developed", false, "the queue's develop did not land") }
+            return await edited(model, id, out: out, step: step)
+        }
 
         // 2. the wire
         let wire = model.darkroom.wire(double.mirrored(frames), item: item, frames: frames, look: item.edit, longEdge: 1600)
@@ -306,6 +315,9 @@ enum DoubleHarness {
             step("measured from rest", measures.count == 8, "\(measures.count) jobs (measure.txt)")
         }
 
+        // 7. its photographs edited after it was made
+        await edited(model, id, out: out, step: step)
+
         // The cost re-fit's numbers: every composed job of the walk, its seed against its measured peak.
         var fit: [String] = []
         for j in recorder.order.compactMap({ recorder.jobs[$0] }) {
@@ -319,13 +331,138 @@ enum DoubleHarness {
         try? fit.joined(separator: "\n").write(to: out.appendingPathComponent("cost.txt"), atomically: true, encoding: .utf8)
         step("cost measured", !fit.isEmpty, "\(fit.count) composed jobs measured (cost.txt)")
 
-        // 7. removal: the double goes, its photographs stay
+        // 8. removal: the double goes, its photographs stay
         model.remove([id])
         try? await Task.sleep(for: .seconds(1.5))
         let left = chosen.allSatisfy { model.library.frame($0.id) != nil }
         let rowLeft = CatalogSourcesStore.readDoubleRecord().placed[id.uuidString] != nil
         step("removed", model.library.frame(id) == nil && left && !FileManager.default.fileExists(atPath: recipe.path) && !rowLeft,
              "photographs \(left ? "stay" : "gone"), recipe \(FileManager.default.fileExists(atPath: recipe.path) ? "still there" : "gone"), row \(rowLeft ? "still recorded" : "forgotten")")
+    }
+
+    // MARK: - its photographs edited after it was made
+
+    /// The bottom photograph sets the double's shape, and its cut is read again from it at every develop
+    /// (`DoubleExposure.mirrored`). So each way of cutting it by itself, with no page open on the double, and then what
+    /// a person does with the double: its page opened, its develop asked from the grid, its export. Each is a picture,
+    /// of the shape the photograph now has; the item's size and its guide are of that shape too; and none of it is a
+    /// step of the double's history. Then the same under an open page.
+    private static func edited(_ model: AppServices, _ id: LibraryFrame.ID, out: URL, step: (String, Bool, String) -> Void) async {
+        guard let bottom = model.library.frame(id)?.double?[.bottom]?.frame, let was = model.library.frame(bottom)?.edit else {
+            return step("its photograph edited", false, "no bottom photograph")
+        }
+        // The shape the photograph is framed in, worked out from it alone.
+        func shape() -> Double {
+            guard let f = model.library.frame(bottom) else { return 0 }
+            let own = f.pictureGeometry.outputSize(for: CGSize(width: f.developSize.width, height: f.developSize.height))
+            return Double(own.width / max(own.height, 1))
+        }
+        func same(_ size: PixelSize?) -> Bool {
+            guard let size, size.width > 0, size.height > 0 else { return false }
+            return abs(Double(size.width) / Double(size.height) / shape() - 1) < 0.01
+        }
+        func text(_ size: PixelSize?) -> String { size.map { "\($0.width)x\($0.height)" } ?? "none" }
+        func item() -> LibraryFrame? { model.library.frame(id) }
+        func guide() -> PixelSize? {
+            guard let url = item()?.picture.fileURL, let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            return PixelSize(width: image.width, height: image.height)
+        }
+        /// What the photograph is given, from as it was.
+        func cut(_ change: (inout FrameEdit) -> Void) {
+            model.library.update(bottom) { $0.edit = was; change(&$0.edit) }
+        }
+        /// The page's picture, or nil once the queue has had nothing of the double's for two seconds.
+        func picture(_ session: OpenFrameSession, after stamp: String?) async -> PixelSize? {
+            var quiet = 0
+            for _ in 0..<200 {
+                if let d = session.developed, d.stamp != stamp { return d.size }
+                quiet = model.scheduler.snapshot(frameID: id) == nil ? quiet + 1 : 0
+                if quiet > 20 { return nil }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            return nil
+        }
+        /// How the queue's last job of the double ended (`JobRecord.outcome`): why there is no picture.
+        func ended() -> String {
+            recorder.order.last { recorder.jobs[$0]?.job.frameID == id }.flatMap { recorder.jobs[$0]?.record?.outcome } ?? "no job"
+        }
+        // Another shape each time, so the size kept from the one before is never the right one. `nearlySquare` and the
+        // 6x6 edge are the ones that were refused: more pixels than the double was made with (a strip has fewer, and was
+        // developed at the wrong price).
+        let across = CropRect(x: 0.05, y: 0.3, width: 0.9, height: 0.3)
+        let nearlySquare = shape() >= 1 ? CropRect(x: 0.1, y: 0, width: 0.75, height: 1) : CropRect(x: 0, y: 0.1, width: 1, height: 0.75)
+        func edge(_ e: inout FrameEdit) { e.filmEdge.take(format: .f6x6, stockID: e.params.filmStock); e.filmEdge.active = true }
+        let cuts: [(String, (inout FrameEdit) -> Void)] = [
+            ("cropped", { $0.geometry.crop = across }),
+            ("turned", { $0.geometry.quarterTurns = 1 }),
+            ("given a 6x6 film edge", { edge(&$0) }),
+            ("put back as it was", { _ in }),
+        ]
+        // The film's long edge is the frame's shape to say: the library's edit and the page's are on the same film.
+        func onItsFilm(_ page: FrameEdit?) -> Bool {
+            guard let f = item() else { return false }
+            return f.edit == f.edit.held(to: f.originalSize) && (page?.params.filmFormatMM ?? f.edit.params.filmFormatMM) == f.edit.params.filmFormatMM
+        }
+        func film() -> String { String(format: "%.1f mm", item()?.edit.params.filmFormatMM ?? 0) }
+        // A step of the double's own first: with none kept, its history has nothing to find another edit against.
+        do {
+            let session = model.session(for: id)
+            session.enter()
+            session.open()
+            _ = await picture(session, after: nil)
+            for _ in 0..<50 where session.historyLoading { try? await Task.sleep(for: .milliseconds(100)) }
+            session.began(.shoot)
+            session.change { $0.params.exposureCompensationEV += 0.3 }
+            session.ended()
+            for _ in 0..<100 where !model.scheduler.snapshots.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            session.leave()
+            try? await Task.sleep(for: .seconds(1))
+        }
+        for (name, change) in cuts {
+            cut(change)
+            // The page's session is taken on the main thread, and a double laid again draws its guide there.
+            let from = ContinuousClock.now
+            let session = model.session(for: id)
+            let taken = Int((ContinuousClock.now - from) / .milliseconds(1))
+            session.enter()
+            session.open()
+            let size = await picture(session, after: nil)
+            for _ in 0..<50 where session.historyLoading { try? await Task.sleep(for: .milliseconds(100)) }
+            let stepped = session.historyReconciled == .addedElsewhere
+            step("its photograph \(name), its page opened", same(size) && same(item()?.originalSize) && same(guide()) && onItsFilm(session.edit) && !stepped,
+                 "the photograph \(String(format: "%.3f", shape())); the page's picture \(text(size)), the double's own size \(text(item()?.originalSize)), its guide \(text(guide())), its film \(film())\(onItsFilm(session.edit) ? "" : " and not the shape's")\(stepped ? "; a step of history nobody made" : ""); the last job: \(ended()); the page's session in \(taken) ms")
+            session.leave()
+            for _ in 0..<100 where !model.scheduler.snapshots.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+        }
+
+        // From the grid: the queue's own develop.
+        cut { $0.geometry.crop = nearlySquare }
+        model.develop(id)
+        _ = await developed(model, id)
+        let kept = item()?.developed?.size
+        step("its photograph cropped, developed by the queue", same(kept) && item()?.develop == .developed && onItsFilm(nil), "kept \(text(kept)), its film \(film()), \(item()?.develop as Any); the last job: \(ended())")
+
+        // Exported with no page of it open.
+        cut { edge(&$0) }
+        let file = await exported(model, id, longEdge: 960, as: out.appendingPathComponent("edited-export.png"))
+        let made = file.map { PixelSize(width: $0.width, height: $0.height) }
+        step("its photograph given a 6x6 film edge, exported", same(made) && onItsFilm(nil), "the photograph \(String(format: "%.3f", shape())), the file \(text(made)), its film \(film()); the last job: \(ended())")
+
+        // Under its open page (a paste onto the photograph from the browser beside it): the page's next control.
+        cut { _ in }
+        let session = model.session(for: id)
+        session.enter()
+        session.open()
+        let first = await picture(session, after: nil), stamp = session.developed?.stamp
+        cut { $0.geometry.crop = nearlySquare }
+        session.began(.shoot)
+        session.change { $0.params.exposureCompensationEV += 0.5 }
+        session.ended()
+        let next = await picture(session, after: stamp)
+        step("its photograph cropped under its open page, then a control", first != nil && same(next) && onItsFilm(session.edit), "first \(text(first)), then \(text(next)), its film \(film()); the last job: \(ended())")
+        session.leave()
+        cut { _ in }
     }
 
     // MARK: - waiting

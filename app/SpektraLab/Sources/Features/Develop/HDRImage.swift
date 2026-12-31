@@ -284,7 +284,9 @@ struct HDRImage: View {
             if let rendition {
                 fitted(Image(decorative: rendition, scale: 1).resizable()).allowedDynamicRange(.high)
             } else {
-                fitted(Image(decorative: image, scale: 1).resizable())
+                // The SDR picture by its twin for the screen (`DisplayPicture`); the rendition above is made of the
+                // 16-bit picture, as it always was.
+                fitted(Image(decorative: DisplayPicture.of(image) ?? image, scale: 1).resizable())
             }
         }
         // The heavy part, once a picture and a look: never for a screen or a headroom.

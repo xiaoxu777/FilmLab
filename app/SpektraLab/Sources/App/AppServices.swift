@@ -100,7 +100,14 @@ final class AppServices {
         #endif
         self.isSnapshot = isSnapshot
         self.defaults = defaults
-        scheduler = RenderQueue(engine: darkroom.engine, defaults: persists ? defaults : nil)
+        // What the jobs teach the cost model is kept in a file of the app's own, not the defaults (`CostModel.load(file:
+        // else:)`): a write to the defaults is a pass over the whole window. A check's suite keeps its own as before.
+        var costs = persists && defaults === UserDefaults.standard ? ImportService.root.appendingPathComponent("scheduler-costs.json") : nil
+        #if targetEnvironment(macCatalyst)
+        // A check copy's `--filmlab-perf-off costsfile`: kept in the defaults, as before.
+        if FilmLabPerfSwitch.off("costsfile") { costs = nil }
+        #endif
+        scheduler = RenderQueue(engine: darkroom.engine, defaults: persists ? defaults : nil, costs: costs)
         // The window's profile of the budget where the app runs on one (`BudgetTuning.window`).
         scheduler.tuning = .forThisDevice
         // Nothing develops while a camera session runs (the owner, 2026-10-08). The app
@@ -141,6 +148,7 @@ final class AppServices {
         // thread. A test or a snapshot library keeps none: no database lens is resolved there.
         LensResolver.configure(database: keepsHistory ? LensDatabase(url: LensDatabase.file(in: ImportService.root)) : nil)
         exporter.film = { [weak self] frame in self?.exportFilm(frame) }
+        library.cropFollows = { [weak self] frame, after in self?.cropFollowing(frame, from: frame.edit, to: after) ?? after }
         // 水印: how many photographs place a mark (Settings' delete asks), and the library's names as the model reads
         // them (Copy Settings' row, a paste leaving out a mark that is gone, the history's steps).
         watermarks.usageCount = { [weak library] id in
@@ -154,8 +162,13 @@ final class AppServices {
         LensLibrary.shared.changed = { [weak self] in self?.lensDatabaseChanged() }
         exporter.finishedLayers = { [weak self] frame in self?.finishedLayers(frame) }
         exporter.cropIsFrame = { [settings] in settings.cropRemapsFrame }
+        exporter.settleEdits = { [weak self] in self?.settleEdits() }
+        exporter.laysDouble = { [weak self] id in self?.layDoubleAgain(id) }
         exporter.creditBox = { [weak self] frame in self?.creditMarkBox(frame) ?? CGRect(x: 0, y: 0, width: 1, height: 1) }
         exporter.creditTone = { [weak self] frame, mark, pixels, long in self?.creditMarkTone(frame, mark: mark, pixels: pixels, fileLong: long) }
+        exporter.captionTone = { [weak self] frame, caption, mark, pixels, band, long in
+            self?.cameraCaptionTone(frame, caption: caption, mark: mark, pixels: pixels, band: band, fileLong: long)
+        }
         exporter.variantNumber = { [weak self] id in self?.macLibrary.variantNumber(of: id) }
         darkroom.originals = originals
         // The page's zoom renders a frame as its export at Full would (`FullRender`), so that export is made of it.
@@ -581,6 +594,60 @@ final class AppServices {
         return (picture, film)
     }
 
+    /// **Where a picture developed without its film edge lies on the finished one** (`HeldEdgePlace`): `edit` with its edge,
+    /// `bare` the cut the picture without it is of. The same layout the export's canvas is (`filmEdge(for:edit:)`, kept).
+    /// Nil without a film edge on film, for a pair, and where the layout is not to be had.
+    func heldEdgePlace(_ frame: LibraryFrame, edit: FrameEdit, bare: Geometry) -> HeldEdgePlace? {
+        guard !frame.isPair, edit.appliesFilm, edit.filmEdge.effective, let film = filmEdge(for: frame, edit: edit) else { return nil }
+        let g = film.geometry, (box, tilt, centre) = g.pictureBox
+        return HeldEdgePlace(film: MaskFrame.FilmBox(canvasMM: g.canvasMM, box: box, tilt: tilt, centre: centre), framing: film.framing,
+                             bare: bare, source: CGSize(width: frame.originalSize.width, height: frame.originalSize.height))
+    }
+
+    /// What a frame's finished picture is made of, as far as Edit's crop can tell (`HeldEdgePlace.follow`): the film's
+    /// canvas with the gate on it and the cut that is in the gate, or the photograph's own cut. Nil for a pair, and under a
+    /// film edge whose layout is not to be had.
+    func finishedLayout(_ frame: LibraryFrame, edit: FrameEdit) -> FinishedLayout? {
+        guard !frame.isPair else { return nil }
+        let source = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
+        guard edit.filmEdge.effective, edit.appliesFilm || frame.allowsEdgeOnly else { return FinishedLayout(film: nil, framing: edit.geometry, source: source) }
+        guard let film = filmEdge(for: frame, edit: edit) else { return nil }
+        let g = film.geometry, (box, tilt, centre) = g.pictureBox
+        return FinishedLayout(film: MaskFrame.FilmBox(canvasMM: g.canvasMM, box: box, tilt: tilt, centre: centre), framing: film.framing, source: source)
+    }
+
+    /// **Edit's crop goes with the photograph** where a change switched the film edge or took another film (the owner,
+    /// 2026-12-27: 「跟着照片走」): `after` with the crop where the same part of the photograph is on its finished picture
+    /// (`HeldEdgePlace.follow`). As it is where there is no crop, where the change set the crop itself, and where what is in
+    /// the gate was moved and nothing else (the photograph's own crop, 调整取景): that moves the photograph under the crop, and
+    /// is meant to.
+    func cropFollowing(_ frame: LibraryFrame, from before: FrameEdit, to after: FrameEdit) -> FrameEdit {
+        guard HeldEdgePlace.cuts(after.printCrop), before.printCrop == after.printCrop, before.geometry == after.geometry,
+              FollowedCrops.edgeMoved(from: before, to: after),
+              let a = finishedLayout(frame, edit: before), let b = finishedLayout(frame, edit: after), a != b else { return after }
+        var e = after
+        e.printCrop = FollowedCrops.shared.follow(after.printCrop, of: frame, from: a, to: b)
+        return e
+    }
+
+    /// Edit's crop on the picture a page still has, made of `made`, while the develop of `edit` is on its way: where it lay
+    /// before the edge was switched. Nil where the two are of one finished picture.
+    func cropOnPicture(_ frame: LibraryFrame, edit: FrameEdit, made: FrameEdit) -> Geometry? {
+        guard edit.geometry == made.geometry, FollowedCrops.edgeMoved(from: made, to: edit),
+              let a = finishedLayout(frame, edit: edit), let b = finishedLayout(frame, edit: made), a != b else { return nil }
+        return FollowedCrops.shared.laid(edit.printCrop, of: frame.id, from: a, on: b) ?? HeldEdgePlace.follow(edit.printCrop, from: a, to: b)
+    }
+
+    /// A frame's edit as a page without the film edge will lay it out, before that page is there: what an opening picture
+    /// lands on (`FilmLabMotionFlight`). The page's own is `OpenFrameSession.canvasEdit`.
+    func bareCanvasEdit(_ frame: LibraryFrame, edit: FrameEdit) -> FrameEdit {
+        var e = OpenFrameSession.shownEdit(edit, of: frame, showsFilmEdge: false)
+        if HeldEdgePlace.cuts(edit.printCrop), let place = heldEdgePlace(frame, edit: edit, bare: e.geometry) {
+            e.printCrop = place.onBare(edit.printCrop)
+        }
+        return e
+    }
+
     /// **The finished canvas → S for a frame and an edit** (`MaskFrame.finished`): the matrix Edit's pass is handed
     /// (`finishedLayers`), and the one the page's mask tools compose with the view's own place (`MaskStage`, through
     /// `MaskFrame.view`). One function, so the overlay and the pass cannot disagree. Nil for a piece made of frames, and
@@ -630,6 +697,23 @@ final class AppServices {
               let placed = ExportCreditMark.place(mark, picture: CGRect(origin: .zero, size: pixels), fileLong: fileLong) else { return nil }
         let m = CGFloat(placed.plan.module)
         let r = placed.rect.insetBy(dx: -m, dy: -m)
+        let sx = CGFloat(image.width) / pixels.width, sy = CGFloat(image.height) / pixels.height
+        let light = ExportCreditMark.light(of: image, in: CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy))
+        return ExportCreditMark.Tone(light: light)
+    }
+
+    /// The ink 导出's 相机信息 takes on a frame's photograph, read as the mark's is (`creditMarkTone`): from the frame's
+    /// picture under where the words go, beside the mark. Nil on the paper (the paper decides) and where no picture is held.
+    func cameraCaptionTone(_ frame: LibraryFrame, edit: FrameEdit? = nil, caption: ExportCameraCaption.Caption,
+                           mark: ExportCreditMark.Mark?, pixels: CGSize, band: CGRect?, fileLong: Double) -> ExportCreditMark.Tone? {
+        guard pixels.width > 0, pixels.height > 0,
+              let made = openSession(frame.id)?.developed ?? frame.shownDevelop,
+              let image = ThumbnailStore.shared.cachedAny(made.picture)?.cgImage else { return nil }
+        let laid = ExportCameraCaption.arrange(mark: mark, caption: caption, picture: CGRect(origin: .zero, size: pixels), band: band,
+                                               fileLong: fileLong)
+        guard let placed = laid.caption, !placed.onBand else { return nil }
+        let cap = CGFloat(placed.plan.cap)
+        let r = placed.rect.insetBy(dx: -cap, dy: -cap / 2)
         let sx = CGFloat(image.width) / pixels.width, sy = CGFloat(image.height) / pixels.height
         let light = ExportCreditMark.light(of: image, in: CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy))
         return ExportCreditMark.Tone(light: light)
@@ -693,10 +777,19 @@ final class AppServices {
     /// picture after it; the owner's "the film edge is never truly rendered").
     func session(for frameID: LibraryFrame.ID) -> OpenFrameSession {
         if let held = heldSession(frameID) { return held }
+        // Before the page reads the frame: a double whose photographs were cut again since is another shape.
+        layDoubleAgain(frameID)
         let session = OpenFrameSession(frameID: frameID, library: library, scheduler: scheduler, settings: settings,
                                      darkroom: darkroom)
         // Edit's 成片 layers, with the finished canvas's matrix (PRD-E): the page's pass and its histogram carry them.
         session.finishedLayers = { [weak self] frame, edit in self?.finishedLayers(frame, edit: edit) }
+        // Where its picture without the film edge lies on the finished one: Edit's crop on 冲洗 and 二级调色.
+        session.heldEdge = { [weak self] frame, edit, bare in self?.heldEdgePlace(frame, edit: edit, bare: bare) }
+        // The film edge switched, or another film taken: Edit's crop goes with the photograph.
+        session.cropFollows = { [weak self] frame, before, after in self?.cropFollowing(frame, from: before, to: after) ?? after }
+        session.cropOnPicture = { [weak self] frame, edit, made in self?.cropOnPicture(frame, edit: edit, made: made) }
+        // A double's photograph cut again under its open page: the frame is sized again before the next develop is priced.
+        session.laysAgain = { [weak self] in self?.layDoubleAgain(frameID) ?? false }
         // A layer act waits while an export batch reads this frame (AGENTS.md trap 34), as Go to This Step does.
         session.exportHolds = { [weak self] in self?.historyRefusal(frameID) != nil }
         // The page leaves a picture that is not of the edit as it stands: this one frame's develop, asked.
@@ -736,6 +829,7 @@ final class AppServices {
     /// Everything unsaved written now: `library.json` (its save waits a second after a change) and the history's line
     /// run out, capped (`EditHistoryLine.drainAtQuit`). On entering the background, which a quit passes through.
     func settleForQuit() {
+        settleEdits()
         library.flush()
         history.drainAtQuit(within: 0.5)
     }
@@ -858,6 +952,13 @@ final class AppServices {
     /// own extensions (`PairKeeping.swift`).
     func openSession(_ frameID: LibraryFrame.ID) -> OpenFrameSession? { heldSession(frameID) }
 
+    /// Every open page's edit in the library as the page has it (`OpenFrameSession.settleEdit`): a tap of 个性化's is
+    /// the library's only once its page rests, and what reads the library's frames whole — an export, a quit — asks
+    /// here first.
+    func settleEdits() {
+        for kept in sessions.values { kept.session?.settleEdit() }
+    }
+
     /// The session a page has open on this frame, if one has.
     private func heldSession(_ frameID: LibraryFrame.ID) -> OpenFrameSession? {
         guard let session = sessions[frameID]?.session, session.isHeld else { return nil }
@@ -888,6 +989,7 @@ final class AppServices {
             guard let before = library.frame(frameID)?.edit, let was = historyRevision(frameID) else { return }
             var after = before
             mutate(&after)
+            if let frame = library.frame(frameID) { after = cropFollowing(frame, from: before, to: after) }
             guard after != before else { return }
             library.update(frameID) { $0.edit = after }
             recordStep(frameID, before: was, origin: origin, label: label)
@@ -1047,7 +1149,8 @@ final class AppServices {
     /// nothing to develop it from and nothing was queued.
     @discardableResult
     private func queueDevelop(_ original: LibraryFrame, kind: JobKind, previewLongEdge: Int? = nil) -> UUID? {
-        var frame = original
+        // Priced by the frame as its photographs are cut now (a double exposure's, `layDoubleAgain`).
+        var frame = layDoubleAgain(original.id) ? library.frame(original.id) ?? original : original
         // A grid-only develop is temporary input sizing, never a change to the frame's full canvas.
         if let edge = previewLongEdge { frame.previewSize = frame.previewSize.scaled(toLongEdge: edge) }
         let job = RenderJob(frameID: frame.id, kind: kind, tier: .preview, canvas: frame.canvas(frame.edit),
@@ -1232,6 +1335,7 @@ final class AppServices {
             if let s = kept.session, s.isHeld, let n = s.fullView.pinnedName { names.insert(n) }
         }
         names.formUnion(renderCache.pinned)
+        names.formUnion(FullView.comparePinned())                       // 胶片对比's candidates at full size
         #endif
         if let exporting = exporter.reading {
             names.formUnion(originals.copies.fulls.keys.filter { WorkingCopies.proxyFrame($0) == exporting })

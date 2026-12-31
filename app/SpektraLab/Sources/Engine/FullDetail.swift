@@ -104,11 +104,19 @@ final class FullView {
     @ObservationIgnored private var again: Task<Void, Never>?
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "fullview")
 
-    init(frameID: LibraryFrame.ID, library: FrameCatalog, scheduler: RenderQueue, darkroom: EngineRouter?) {
+    /// Another edit of the frame than its own, rendered at full size: 胶片对比's candidates
+    /// (`OpenFrameSession.fullView(of:)`, `StockCompareFull`). Nil, the frame's own edit.
+    @ObservationIgnored private let edit: FrameEdit?
+    /// The full renders 胶片对比 shows or makes, by their files' names: the renders' limit never takes them
+    /// (`AppServices.fullRendersInUse`), as it never takes a page's (`pinnedName`).
+    @ObservationIgnored static var comparePinned: @MainActor () -> Set<String> = { [] }
+
+    init(frameID: LibraryFrame.ID, library: FrameCatalog, scheduler: RenderQueue, darkroom: EngineRouter?, edit: FrameEdit? = nil) {
         self.frameID = frameID
         self.library = library
         self.scheduler = scheduler
         self.darkroom = darkroom
+        self.edit = edit
         // A page opened on the frame asks again for a render that failed before (`FullRenderJobs.failures`).
         FullRenderJobs.forgetFailures(of: frameID)
     }
@@ -125,11 +133,23 @@ final class FullView {
     var pinnedName: String? { kept?.ask.url.lastPathComponent ?? jobName }
     @ObservationIgnored private var jobName: String?
 
+    /// The frame as this render is of it: the library's, with `edit` where it is another edit's.
+    private func subject() -> LibraryFrame? {
+        guard var frame = library.frame(frameID) else { return nil }
+        if let edit { frame.edit = edit }
+        return frame
+    }
+
+    /// The finished picture's size, once the render is here: 胶片对比 lays a detail only over a picture of its shape.
+    var finishedSize: PixelSize? {
+        kept.map { PixelSize(width: $0.reader.header.finished.width, height: $0.reader.header.finished.height) }
+    }
+
     /// The canvas is zoomed past its preview: the full render is found, or
     /// asked for. Again and again as the canvas settles: asked once a render.
     func want() {
         zoomed = true
-        guard let darkroom, let frame = library.frame(frameID), let made = FullRenderJobs.made(frame, darkroom: darkroom) else {
+        guard let darkroom, let frame = subject(), let made = FullRenderJobs.made(frame, darkroom: darkroom) else {
             state = .off
             return
         }
@@ -297,7 +317,7 @@ final class FullView {
         // A low-tier Mac holds no source decode for the zoom: its tiles stay the engine's picture (a small colour
         // difference from the fit view and the file, on saturated colours only).
         guard DevicePolicy.current.tier != .low else { return nil }
-        guard let frame = library.frame(frameID), frame.usesEdgeOnly(frame.edit), frame.edit.geometry.isIdentity,
+        guard let frame = subject(), frame.usesEdgeOnly(frame.edit), frame.edit.geometry.isIdentity,
               !Layer2Local.acts(tile.adjustments, tile.layers) else { return nil }
         if let edgeSource, edgeSource.ask == render { return edgeSource.task }
         if let other = Self.edgeHolder, other !== self { other.edgeSource?.task.cancel(); other.edgeSource = nil }
@@ -360,6 +380,8 @@ final class FullDetail: @unchecked Sendable {
 
     @MainActor private static var made: FullDetail?
     @MainActor private static var making: Task<FullDetail, Error>?
+    /// What the pass is made of, handed to the task that makes it.
+    private struct Parts: @unchecked Sendable { let device: MTLDevice; let data: SpkEngine.OutputTransformData }
 
     /// The pass, made once: its kernel compiled with safe math, and the
     /// engine's numbers for Display P3 asked of the engine.
@@ -370,7 +392,15 @@ final class FullDetail: @unchecked Sendable {
             guard let device = darkroom.device, let data = try await darkroom.pageTransform() else {
                 throw EngineError.failed("no engine for the full render's detail")
             }
-            return try FullDetail(device: device, data: data)
+            // Made off the main actor (2026-12-22, an M1 Max, by `sample`): its two kernels are compiled from source and
+            // their pipelines made here, ~0.4 s in all, and made on the main actor the page stood still for that long
+            // the first time a picture was zoomed past its preview. Still one for the app, still awaited here.
+            let parts = Parts(device: device, data: data)
+            #if targetEnvironment(macCatalyst)
+            // A check copy's `--filmlab-perf-off fulldetail`: made here, as it was.
+            if FilmLabPerfSwitch.off("fulldetail") { return try FullDetail(device: device, data: data) }
+            #endif
+            return try await Task.detached(priority: .userInitiated) { try FullDetail(device: parts.device, data: parts.data) }.value
         }
         making = task
         do {
@@ -384,7 +414,11 @@ final class FullDetail: @unchecked Sendable {
         }
     }
 
+    /// Whether the pass was made on the main thread: a check's read (`tools/drag_follow_check.sh`), nil before it is made.
+    nonisolated(unsafe) static var madeOnMain: Bool?
+
     init(device: MTLDevice, data: SpkEngine.OutputTransformData) throws {
+        Self.madeOnMain = Thread.isMainThread
         self.device = device
         guard let queue = device.makeCommandQueue() else { throw EngineError.failed("no command queue for the detail") }
         self.queue = queue

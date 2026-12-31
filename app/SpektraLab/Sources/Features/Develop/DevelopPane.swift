@@ -58,11 +58,11 @@ struct DevelopOpening {
 
     /// Register the stock strip before open so the canvas decode also feeds its cards.
     @MainActor func enter(_ id: LibraryFrame.ID, model: AppServices) -> (StockStrip, OpenFrameSession) {
-        let strip = model.stockPreviews.strip(for: id)
+        let strip = model.stockPreviews.take(for: id)
         let session = model.session(for: id)
         DevelopWorkspace.prepareOpening(session, opening: self)
         session.enter()
-        if let layer { session.pick(layer) }
+        if let layer { session.pick(row: LayerPick(layer)) }
         return (strip, session)
     }
 
@@ -265,7 +265,7 @@ extension OpenFrameSession {
     /// A control's binding: it reads the session's edit and writes through
     /// `change`, so the session sees every value the finger passes.
     func binding<T: Equatable>(_ path: WritableKeyPath<FrameEdit, T>) -> Binding<T> {
-        Binding(get: { self.edit[keyPath: path] }, set: { v in self.change { $0[keyPath: path] = v } })
+        Binding(get: { self.edit[keyPath: path] }, set: { v in self.change(underControl: true) { $0[keyPath: path] = v } })
     }
 
     /// A ruler's `onEditingChanged`: the finger landing on a control of

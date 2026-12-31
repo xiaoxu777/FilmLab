@@ -21,6 +21,7 @@ Each gauge, read back off its own render (flat grey, white holes, halation and g
     (the owner's scan: 5.9 % and 7.3 %), the frame line between them 0.07-0.15 mm (the scan: 0.09-0.10), and the
     strip is the same picture pixel for pixel, one advance along;
   * 16 mm portrait: the film runs across the picture;
+  * 65_15perf: Kodak's edge print (§24.1) in the margins, by the frame's number; on every other gauge
   * nothing printed: an edge text, a frame number, a date in the frame, the rebate or the perforations, and a Fujifilm
     negative's stock change nothing on the rebate;
   * `pair` and `ks65` refused, a `spot`, `band` and `edge` leak drawn, a `wash` drawn with the film edge off; `filed`
@@ -335,14 +336,52 @@ def sixteen(e):
           f"{gp['canvas_w'] * gp['mm_per_px']:.3f} x {gp['canvas_h'] * gp['mm_per_px']:.3f} mm")
 
 
+def keykode(e, key, img, base, plain):
+    """API-SPEC §24.1: Kodak's edge print on 65 mm. In the margins outside the holes and nowhere else; the same for
+    the same seeds; the frame's number moves it along its 120 perforations; a frame that carries the key number has
+    more print than one that carries the markers alone."""
+    perfs = 15
+    check(np.array_equal(render(e, img, base), plain), f"{key}: the edge print is the same for the same seeds")
+
+    def margins(params):
+        rgba, geo = render(e, img, dict(params, overscan_holes="black"), geometry=True)
+        s, t = film_coords(geo, rgba.shape)
+        v = v8(rgba).astype(np.float64).sum(axis=-1)
+        lo, hi = t.min(), t.max()
+        return v, (t - lo < 2.6) | (hi - t < 2.6), geo
+    numbers = [n for n in range(1, 1 + 120 // perfs)]
+    lit = {}
+    for n in numbers:
+        v, edge, _ = margins(dict(base, overscan_frame_number=n))
+        lit[n] = float((v[edge] > 60).mean())
+    most, least = max(lit, key=lit.get), min(lit, key=lit.get)
+    check(lit[least] > 0.0005, f"{key}: every frame carries a frame-reference marker",
+          f"least print on frame {least}: {lit[least]:.4f} of the margins")
+    check(lit[most] > 3 * lit[least], f"{key}: a frame with the key number carries more print than the markers alone",
+          f"frame {most}: {lit[most]:.4f}, frame {least}: {lit[least]:.4f} of the margins")
+    a = render(e, img, dict(base, overscan_frame_number=most, overscan_holes="black"))
+    b = render(e, img, dict(base, overscan_frame_number=most, overscan_holes="black", film_stock="kodak_vision3_500t"))
+    check(not np.array_equal(a, b), f"{key}: Vision3 500T prints its own film code")
+    # nothing outside the margins: the print is the film's edge's alone
+    v, edge, geo = margins(dict(base, overscan_frame_number=most))
+    w, _, _ = margins(dict(base, overscan_frame_number=least))
+    inner = ~edge
+    diff = np.abs(v[inner] - w[inner])
+    check(float(np.percentile(diff, 99.9)) < 6, f"{key}: the print stays in the margins outside the holes",
+          f"99.9th percentile of the change inside them {np.percentile(diff, 99.9):.1f} (8-bit, three channels)")
+
+
 @guarded("nothing printed")
 def nothing_printed(e, key):
     img = frame_for(key)
     base = {"overscan_active": True, "overscan_format": key, "overscan_camera_seed": 7, "overscan_frame_seed": 1}
     plain = render(e, img, base)
+    if key == "65_15perf":
+        keykode(e, key, img, base, plain)
     for what, extra in (
-            ("an edge text, a frame number and a strong factory print",
-             {"overscan_edge_text": "KODAK 5219 EXR", "overscan_frame_number": 12}),
+            *(() if key == "65_15perf" else
+              (("an edge text, a frame number and a strong factory print",
+                {"overscan_edge_text": "KODAK 5219 EXR", "overscan_frame_number": 12}),)),
             ("a date in the frame", {"date_imprint_active": True, "date_imprint_text": "'26 11 12"}),
             ("a date and data in the rebate", {"date_imprint_active": True, "date_imprint_text": "'26 11 12",
                                                "date_imprint_placement": "rebate", "date_imprint_data_text": "F8 1/125"}),

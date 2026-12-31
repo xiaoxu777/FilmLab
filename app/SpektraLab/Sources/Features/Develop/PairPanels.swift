@@ -218,7 +218,7 @@ private extension View {
             PairFramePicker(title: pair[pick.side] == nil ? L("Add Frame") : L("Replace Frame"), subtitle: pair.title(.init(pick.side)),
                             used: Set(HalfFramePair.Side.allCases.compactMap { pair[$0]?.frame }),
                             close: { picking.wrappedValue = nil }) { chosen in
-                if let chosenFrame = model.library.frame(chosen), !chosenFrame.isPair {
+                if let chosenFrame = model.library.frame(chosen), chosenFrame.mayCombine {
                     model.changePair(pairID) { piece, look in
                         piece.fill(pick.side, with: PairStart.hole(for: chosenFrame), look: &look.params)
                     }

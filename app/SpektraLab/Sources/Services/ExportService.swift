@@ -75,6 +75,9 @@ final class ExportService {
         /// 导出's FilmLab mark as it was when the batch started (`FilmLabCreditMarkSettings`): a switch moved while the
         /// batch runs is the next batch's. Each frame's photograph box is added as its order is made (`creditBox`).
         var creditMark: ExportCreditMark.Mark? = nil
+        /// 导出's 相机信息 as it was when the batch started (`FilmLabCameraCaptionSettings`); each frame's words are made
+        /// as its order is.
+        var cameraCaption: FilmLabCameraCaptionSettings.Setting? = nil
         var items: [Item]
         var platformPad: ExportPlatformPad? = nil
         var index = 0
@@ -122,12 +125,20 @@ final class ExportService {
     /// film's size the plan follows the cut from is the one the develop page was sent
     /// (`FrameEdit.wireFilmFormatMM`), so an export is at the page's pitch.
     @ObservationIgnored var cropIsFrame: () -> Bool = { false }
+    /// The open pages' edits written to the library before a batch reads its frames (`AppServices.settleEdits`).
+    @ObservationIgnored var settleEdits: () -> Void = {}
+    /// A double exposure sized again as its photographs are cut now, before its file is planned
+    /// (`AppServices.layDoubleAgain`). Nothing for any other frame.
+    @ObservationIgnored var laysDouble: (LibraryFrame.ID) -> Void = { _ in }
     /// The photograph's box on a frame's finished picture (unit, y down: the gate under a film edge), where the FilmLab
     /// mark goes; set by the app's model (`AppServices.creditMarkBox`). The whole picture where it is not known.
     @ObservationIgnored var creditBox: (LibraryFrame) -> CGRect = { _ in CGRect(x: 0, y: 0, width: 1, height: 1) }
     /// The ink the mark takes on a frame's photograph, as the page decided it (`AppServices.creditMarkTone`): the
     /// mark, the finished picture's pixels in the file, and the file's long side. Nil: the file reads its own corner.
     @ObservationIgnored var creditTone: (LibraryFrame, ExportCreditMark.Mark, CGSize, Double) -> ExportCreditMark.Tone? = { _, _, _, _ in nil }
+    /// The same for 相机信息's words on the photograph (`AppServices.cameraCaptionTone`).
+    @ObservationIgnored var captionTone: (LibraryFrame, ExportCameraCaption.Caption, ExportCreditMark.Mark?, CGSize, CGRect?, Double)
+        -> ExportCreditMark.Tone? = { _, _, _, _, _, _ in nil }
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "export")
 
     // A Mac placement can be awaiting a copy after rendering has finished. Keep its batch and
@@ -273,6 +284,8 @@ final class ExportService {
 
     func start(_ frameIDs: [LibraryFrame.ID], recipe: ExportRecipe, platformPad: ExportPlatformPad? = nil) {
         guard !frameIDs.isEmpty else { return }
+        // A page's last tap may not be the library's yet (`OpenFrameSession.commit`): the batch is of the page's edit.
+        settleEdits()
         let recipe = FilmLabFrameBorderSettings.shared.capture(recipe)
         stop()
         discardFiles()
@@ -280,6 +293,7 @@ final class ExportService {
         // One date for the batch: a batch that runs past midnight names its files alike (issue #111).
         let today = Date()
         let items: [Item] = frameIDs.compactMap { id in
+            laysDouble(id)
             guard let f = library.frame(id) else { return nil }
             let made = prepared(f, recipe, platformPad: platformPad)
             // An original that cannot be read exports at the preview size, named as such.
@@ -291,7 +305,8 @@ final class ExportService {
                         cappedFrom: made.plan.isCapped ? f.originalSize : nil, limit: made.plan.isCapped ? .device : nil)
         }
         guard !items.isEmpty else { return }
-        batch = Batch(recipe: recipe, creditMark: FilmLabCreditMarkSettings.shared.current, items: items, platformPad: platformPad,
+        batch = Batch(recipe: recipe, creditMark: FilmLabCreditMarkSettings.shared.current,
+                      cameraCaption: FilmLabCameraCaptionSettings.shared.current, items: items, platformPad: platformPad,
                       folder: wroteFiles ? Self.folder.appendingPathComponent(UUID().uuidString, isDirectory: true) : nil)
         worker = Task { [weak self] in await self?.run() }
     }
@@ -450,6 +465,9 @@ final class ExportService {
 
     private func prepare(_ i: Int, recipe: ExportRecipe, folder: URL?) async -> Flight? {
         guard !Task.isCancelled, let item = batch?.items[i] else { return nil }
+        // The frame as its page has it now, a tap made since the batch began with it (`start`).
+        settleEdits()
+        laysDouble(item.id)
         guard var frame = library.frame(item.id) else {
             set(i, .notSaved("Nothing to develop it from")); return nil
         }
@@ -547,6 +565,20 @@ final class ExportService {
                                         let file = made.borderLayout?.output ?? made.plan.output
                                         m.tone = creditTone(frame, m, picture, Double(max(file.width, file.height)))
                                         return m
+                                    },
+                                    cameraCaption: batch?.cameraCaption.flatMap { setting in
+                                        guard var c = FilmLabCameraCaptionSettings.caption(for: frame, edit: frame.edit, setting: setting)
+                                        else { return nil }
+                                        c.box = creditBox(frame)
+                                        let picture = made.borderLayout?.pictureOutput.size
+                                            ?? CGSize(width: made.plan.output.width, height: made.plan.output.height)
+                                        let file = made.borderLayout?.output ?? made.plan.output
+                                        let band = made.borderLayout.flatMap { l in
+                                            l.bandOutput.map { $0.offsetBy(dx: -l.pictureOutput.minX, dy: -l.pictureOutput.minY) }
+                                        }
+                                        let mark = batch?.creditMark.map { mark -> ExportCreditMark.Mark in var m = mark; m.box = c.box; return m }
+                                        c.tone = captionTone(frame, c, mark, picture, band, Double(max(file.width, file.height)))
+                                        return c
                                     },
                                     hdrLayout: recipe.hdrLayoutInEffect)
             if allowsPipeline(frame), !made.fromPreview {

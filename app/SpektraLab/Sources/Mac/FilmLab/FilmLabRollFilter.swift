@@ -157,6 +157,13 @@ final class FilmLabRollFilterState {
             f.matches($0, library: library) && (label == nil || $0.colorLabel == label) && !(hides && flags.flag($0) == .reject)
         }
     }
+
+    /// The filter in front as `MacFilterScroll` reads it, for rows of `revision`: nil when no roll filter narrowed
+    /// them (`visibleRows` hands 全部 the store's own revision, whose `filter` is 0; so does the grid that has the
+    /// window). A view scrolls when this changes, so the shorter list is not left above the scroll view's offset.
+    func scrollScope(_ revision: MacLibraryRowsRevision) -> MacFilterScroll.Scope? {
+        revision.filter == 0 ? nil : .init(filter: current.rawValue, label: label?.rawValue, hideRejected: hideRejected)
+    }
 }
 
 /// The sidebar's 这一卷 block: one row per filter, its count at the trailing edge, the one in front on the card.

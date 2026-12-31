@@ -12,9 +12,10 @@
 # never developed (read run.log before believing it).
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
 [[ $# -ge 2 ]] || { echo "usage: tools/layers_check.sh FIRST SECOND [--out DIR] [--app PATH]"; exit 2; }
 first=$1; second=$2; shift 2
-out="$here/build/layers-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"
+out="$here/build/layers-check"; app=$(check_app_built "$here")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
@@ -22,18 +23,21 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown: $1"; exit 2 ;;
   esac
 done
+# A photograph that is not here is a check that cannot run, not one that failed: exit 3, gate.py's NOT RUN. (gate.py's
+# $raw1 and $raw2 are "/no-raw-dataset" where it finds no RAWs; `cp` used to fail on them under `set -e`, exit 1.)
+[[ -f "$first" && -f "$second" ]] || { echo "layers-check: NOT RUN: no photograph at $first or $second"; exit 3; }
 home=$(mktemp -d "${TMPDIR:-/tmp}/layers-check-home.XXXXXX")
 mkdir -p "$out" "$home/Desktop" "$home/in"
 cp "$first" "$home/in/1-$(basename "$first")"
 cp "$second" "$home/in/2-$(basename "$second")"
 # The app starts a check only for an absolute folder: a relative one is made absolute here (2026-11-14).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
 # A copy with a bundle identifier of this run's own: the build's preferences are never reachable (tools/check_app.sh).
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 start=$(date +%s)
-CFFIXED_USER_HOME="$home" "$bin" --library real --import "$home/in" --layers-check --out "$out" > "$out/run.log" 2>&1 && status=0 || status=$?
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --import "$home/in" --layers-check --out "$out" > "$out/run.log" 2>&1 && status=0 || status=$?
 echo "ran $(( $(date +%s) - start )) s, exit $status"
 grep "^layers-check:" "$out/run.log" || true
 rm -rf "$home"

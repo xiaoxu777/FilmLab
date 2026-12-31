@@ -20,7 +20,8 @@
 # overlay's geometry on the flat frame. gate_components.json's `parts` names the paths that bring each back.
 # --untimed: the whole check (captures, both languages) without the two timing rows: `gate.py full`, the nightly.
 #
-# RAW: default the first NEF of the main checkout's research/natural_shadow/dataset (45 MP); --raw24 a second, for the
+# RAW: default the first NEF of the main checkout's research/natural_shadow/dataset (45 MP), else the first ARW of
+# FilmLab-samples/owner/sony-a7r5 beside it (61 MP; a Mac without the dataset); none: exit 3, NOT RUN. --raw24 a second, for the
 # tools' cost on a 24 MP frame (default its first ILCE-7M3 ARW, 6000 × 4000). --self-test runs run 1 once per
 # broken mapping (`--masks-check-break`: neutral, identity, meter, panel, stage, digital, and M1b's geometry-crop,
 # -printcrop, -straighten, -turn, -flip, -film, which run the tools' geometry case alone; M1c's geometry-halftexel, the
@@ -28,7 +29,7 @@
 # finding's cases alone with one rule of MaskFinding broken) and passes when every one is red.
 #
 # M1c (Sources/Mac/Layers/MacMaskFindCheck.swift, MacMaskFlatCheck.swift): 主体 · 背景 · 人 with Apple's Vision on this Mac,
-# 组合蒙版, 完善蒙版…, the geometry mark, the found masks' files, Clone Variant from the Image menu, a flat grey frame
+# 组合蒙版, 完善蒙版…, the geometry mark, the found masks' files, Clone Variant, a flat grey frame
 # (tools/flat_frame.py, e-flat.png in the import) for the overlay's edge; captures for drawings 08, 09, 10, 14, 16. Exit 0 when run 1 and run 2 pass. Run 1 on a 45 MP RAW takes minutes; under one means nothing developed.
 #
 # M1b (Sources/Mac/Layers/MacMaskToolsCheck.swift): run 1 prints "KEYS READY <pid>" and this presses B ] [ ⇧] ⇧[ E Esc
@@ -37,7 +38,8 @@
 # the window for drawings 04-07 too.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/masks-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"; keep=0; selftest=0; raw=""; raw24=""
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/masks-check"; app=$(check_app_built "$here"); keep=0; selftest=0; raw=""; raw24=""
 mode=whole; skip=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,16 +58,19 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder; a relative one used to leave it idle for ever (33 minutes, 2.4.0).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
 # A copy with a bundle identifier of this run's own: the build's preferences are never reachable (tools/check_app.sh).
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 if [[ -z "$raw" ]]; then
   raw=$(ls "$here/../../../../research/natural_shadow/dataset/"*NEF 2>/dev/null | head -1 || true)
   # In a worktree the dataset is the main checkout's (git's common directory is its .git).
   [[ -n "$raw" ]] || raw=$(ls "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/../research/natural_shadow/dataset/"*NEF 2>/dev/null | head -1 || true)
+  # Without the dataset (the M1 Max, 2026-12-22): the owner's Sony samples beside the main checkout (FilmLab-samples/owner/sony-a7r5, as leak_check.sh finds them).
+  [[ -n "$raw" ]] || raw=$(ls "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/../../FilmLab-samples/owner/sony-a7r5/"*.ARW 2>/dev/null | head -1 || true)
 fi
-[[ -f "$raw" ]] || { echo "no RAW to check on (give one)"; exit 2; }
+# Exit 3, which gate.py reports as NOT RUN (an incomplete tier), never as this check failing.
+[[ -f "$raw" ]] || { echo "masks-check: NOT RUN: no RAW to check on (give one)"; exit 3; }
 if [[ -z "$raw24" ]]; then
   raw24=$(ls "$(dirname "$raw")"/*ILCE-7M3*.ARW 2>/dev/null | head -1 || true)
 fi
@@ -108,7 +113,7 @@ front() {
 # A run of the app; its CAPTURE and MENU OPEN lines answered by the window server's capture of its windows.
 launch() {
   local log=$1; shift
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" "$@" > "$log" 2>&1 &
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" "$@" > "$log" 2>&1 &
   local pid=$!
   ( tail -n +1 -F "$log" 2>/dev/null | while IFS= read -r line; do
       case "$line" in

@@ -10,10 +10,10 @@ struct AppearanceStyle {
 
 struct AppearanceSettings: View {
     let style: AppearanceStyle
-    @AppStorage(AppAppearance.key) private var mode = AppAppearance.standard.rawValue
-    @AppStorage(InterfaceScale.key) private var scale = InterfaceScale.standard.rawValue
-    @AppStorage(AppBackground.darkKey) private var darkGround = ""
-    @AppStorage(AppBackground.lightKey) private var lightGround = ""
+    @KeptSetting(AppAppearance.key) private var mode = AppAppearance.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var scale = InterfaceScale.standard.rawValue
+    @KeptSetting(AppBackground.darkKey) private var darkGround = ""
+    @KeptSetting(AppBackground.lightKey) private var lightGround = ""
     @Environment(\.colorScheme) private var scheme
     private var light: Bool { scheme == .light }
     private var ground: UInt32 {
@@ -94,8 +94,8 @@ struct AppearanceSettings: View {
 private struct AppearanceThumbnail: View {
     let choice: AppAppearance
     let pt: (CGFloat) -> CGFloat
-    @AppStorage(AppBackground.darkKey) private var darkGround = ""
-    @AppStorage(AppBackground.lightKey) private var lightGround = ""
+    @KeptSetting(AppBackground.darkKey) private var darkGround = ""
+    @KeptSetting(AppBackground.lightKey) private var lightGround = ""
 
     var body: some View {
         _ = (darkGround, lightGround)       // read, so the cards follow a chosen ground

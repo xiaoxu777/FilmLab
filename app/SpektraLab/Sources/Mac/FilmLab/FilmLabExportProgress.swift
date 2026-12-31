@@ -56,6 +56,22 @@ enum FilmLabExportBeat {
     static let fade = 0.30
     static let hold = 3.0
     static let home = 0.45
+    /// The enlarger's lamp: it comes on as the group settles, and no sheet leaves before it has been seen lit
+    /// (`exposed`: a single print saved before the room was dark used to leave at `settled`, the very frame the
+    /// apparatus reached full opacity and began its end ramp, so the light never showed at all).
+    static let lampOn = 0.62
+    static let lampRamp = 0.42
+    static let exposed = lampOn + lampRamp + 0.20
+    /// How far the lamp goes down while a finished sheet leaves, and for how much of that sheet's flight.
+    static let lampDip = 0.62
+
+    /// The lamp while a sheet that left `age` seconds ago is on its way (`duration`: its whole flight): down as it
+    /// lifts, low while it clears the stack, up again on the sheet under it before the flight is forgotten. 0…1.
+    static func lampAway(_ age: Double, of duration: Double) -> Double {
+        guard duration > 0, age >= 0 else { return 0 }
+        let x = age / duration
+        return ease(x, 0.19) * (1 - ease(x - 0.36, 0.56))
+    }
 
     static func unit(_ age: Double, _ duration: Double) -> Double { min(1, max(0, age / duration)) }
     static func ease(_ age: Double, _ duration: Double) -> Double {

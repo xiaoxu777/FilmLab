@@ -384,8 +384,8 @@ struct LightTablePane: View {
     // `MacLightTableAddPage`; what each control does is this page's own (`macActions`), the window's functions.
 
     /// How the pointer moves a film, and whether the rail is out: a person's own, kept for the next visit.
-    @AppStorage("lighttable.mac.tool") private var macToolRaw = MacLightTableTool.drag.rawValue
-    @AppStorage("lighttable.mac.rail") private var macRail = true
+    @KeptSetting("lighttable.mac.tool") private var macToolRaw = MacLightTableTool.drag.rawValue
+    @KeptSetting("lighttable.mac.rail") private var macRail = true
     #if DEBUG
     @State private var legacySheet = false
     #endif
@@ -393,7 +393,7 @@ struct LightTablePane: View {
 
     /// The interface scale the develop page is drawn at (`InterfaceScale`): the floating panels are drawn in its
     /// points, so their discs are the develop bar's at every scale.
-    @AppStorage(InterfaceScale.key) private var interfaceScaleRaw = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var interfaceScaleRaw = InterfaceScale.standard.rawValue
 
     /// The table fills the window, edge to edge and under the title bar; the controls float over it on panels
     /// (2026-10-26, the owner: "all control assets floating over the base canvas"): the title panel top left,

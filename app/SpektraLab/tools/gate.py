@@ -64,12 +64,19 @@ def load(name):
 
 
 def dataset():
-    """The main checkout's RAWs (a worktree has none of its own: git's common directory is the main checkout's .git)."""
+    """The main checkout's RAWs (a worktree has none of its own: git's common directory is the main checkout's .git):
+    research/natural_shadow/dataset's NEFs, else the owner's Sony samples beside the checkout
+    (FilmLab-samples/owner/sony-a7r5, where leak_check.sh and credit_mark_check.sh find theirs; the M1 Max has no
+    dataset, 2026-12-22). None: `$raw1` is "/no-raw-dataset", and the checks given it exit 3, NOT RUN."""
     common = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             capture_output=True, text=True).stdout.strip()
-    for root in [REPO, Path(common).parent if common else None]:
+    roots = [REPO, Path(common).parent if common else None]
+    for root in roots:
         if root and (root / "research" / "natural_shadow" / "dataset").is_dir():
             return sorted((root / "research" / "natural_shadow" / "dataset").glob("*.NEF"))
+    for root in roots:
+        if root and (root.parent / "FilmLab-samples" / "owner" / "sony-a7r5").is_dir():
+            return sorted((root.parent / "FilmLab-samples" / "owner" / "sony-a7r5").glob("*.ARW"))
     return []
 
 
@@ -568,7 +575,7 @@ def self_test(steps, table):
     expect({"masks", "layers"} <= k, f"--dependents: and the components that depend on masks ({sorted(k)})")
     c, k, _, up, scope = picks("Sources/Engine/Layer2Kernel.swift")
     kernel = {s["id"] for s in steps if "$src/Engine/Layer2Kernel.swift" in s.get("build", [])}
-    expect(scope == "component" and k == {"edit_refresh", "hdr_choice", "finished_layers", "leak"} and kernel <= c and len(kernel) > 3,
+    expect(scope == "component" and k == {"edit_refresh", "hdr_choice", "finished_layers", "edge_crop", "leak", "drag_follow"} and kernel <= c and len(kernel) > 3,
            f"Layer2Kernel.swift (develop): develop's checks, and all {len(kernel)} self-tests that compile it, wherever they are")
     c, k, _, up, scope = picks("Sources/Engine/EngineWire.swift")
     expect(scope == "cross", "EngineWire.swift (the wire) is cross-component")

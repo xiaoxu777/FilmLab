@@ -214,6 +214,26 @@ import SQLite3
         metered.pair?.left?.meteredFor = "key"
         let pa = try! await store.open(pm, current: metered, radius: 8, at: t0)
         expect(pa.reconciled == .agreed, "\(kind) guard: a pair's meter reading is not a change")
+        // A double exposure whose photograph was cropped by itself (2026-12-27): another shape, and the film's long edge
+        // with it. No hand set it. Another frame of film is a hand's; so is the number under Custom, and a photograph's.
+        let dx = UUID()
+        await steps(dx, [double(balance: 0, kelvin: 5000), double(balance: 0.4, kelvin: 5000)])
+        var reshaped = double(balance: 0.4, kelvin: 5000)
+        reshaped.edit.params.filmFormatMM = 24
+        let dr = try! await store.open(dx, current: reshaped, radius: 8, at: t0)
+        expect(dr.reconciled == .agreed, "\(kind) guard: a double of another shape, on the same film, is not a change (\(dr.reconciled))")
+        expect(try! await store.state(dx, seq: 1)?.edit.params.filmFormatMM == 24, "\(kind) guard: and the state is kept as it is now")
+        var other = reshaped
+        other.edit.params.take(size: FilmFrame.presets.first { $0.id != other.edit.params.filmFrame }!, photo: PixelSize(width: 1, height: 1))
+        expect(!other.isSameEdit(as: reshaped), "\(kind) guard: another frame of film on a double is a change")
+        var typed = reshaped, longer = reshaped
+        typed.edit.params.take(customSide: .long, lengthMM: 50, photo: PixelSize(width: 3, height: 2))
+        longer.edit.params.take(customSide: .long, lengthMM: 50, photo: PixelSize(width: 3, height: 2))
+        longer.edit.params.filmFormatMM = 60
+        expect(!typed.isSameEdit(as: longer), "\(kind) guard: nor is a Custom length taken for the shape's")
+        var single = photo(ev: 1)
+        single.edit.params.filmFormatMM = 24
+        expect(!single.isSameEdit(as: photo(ev: 1)), "\(kind) guard: a photograph's own is compared as it always was")
         // But a white balance set by hand is (the control under As Shot is not a report).
         var hand = photo(ev: 1)
         hand.edit.decode.whiteBalance = .custom

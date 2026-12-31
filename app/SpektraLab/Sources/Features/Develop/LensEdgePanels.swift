@@ -119,18 +119,20 @@ struct LeakSection: View {
     /// step of Undo each, a slider's drag one step.
     private var edgeBurn: some View {
         VStack(alignment: .leading, spacing: 8) {
+            let edgeOn = Binding(get: { edit.leak.edgeOn }, set: { on in
+                let v = on ? LeakSettings.edgeRest : 0
+                guard v != edit.leak.edge else { return }
+                session.change { $0.leak.edge = v }
+            })
             HStack(spacing: 8) {
                 Text(L("Edge Burn", as: "a light leak")).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
                 Spacer(minLength: 8)
-                SpkToggle(isOn: Binding(get: { edit.leak.edgeOn }, set: { on in
-                    let v = on ? LeakSettings.edgeRest : 0
-                    guard v != edit.leak.edge else { return }
-                    session.change { $0.leak.edge = v }
-                }), size: .compact)
+                SpkToggle(isOn: edgeOn, size: .compact)
                 .accessibilityLabel(L("Edge Burn", as: "a light leak"))
                 .accessibilityIdentifier("v5.develop.leak.edge")
             }
             .frame(minHeight: 26)
+            .switchRow(edgeOn)
             ValueSlider(title: L("Strength", as: "a light leak"),
                         value: Binding(get: { edit.leak.edge }, set: { v in session.change { $0.leak.edge = v } }),
                         range: LeakSettings.edgeRange, rest: LeakSettings.edgeRest, text: { String(format: "%.2f", $0) },

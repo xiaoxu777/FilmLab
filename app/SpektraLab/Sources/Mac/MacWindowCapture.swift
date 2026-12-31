@@ -48,6 +48,13 @@ enum MacWindowCapture {
     }
     private static var named: String?
 
+    /// One view as it is drawn now, beside the window's captures: a popover's, which no window of the app's has.
+    static func write(_ view: UIView, named name: String) {
+        guard let directory else { return }
+        let image = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in view.drawHierarchy(in: view.bounds, afterScreenUpdates: true) }
+        try? image.pngData()?.write(to: directory.appendingPathComponent(name + ".png"))
+    }
+
     static func capture() {
         guard let directory else { return }
         count += 1

@@ -390,6 +390,16 @@ import Foundation
         b.edit.filmEdge.fog = 0.3
         l = HistoryLabels.develop(from: a, to: b)
         expect(l == HistoryLabel("Film Edge") && l.more == nil, "two of one group: the group (\(l.text))")
+        // Edit's crop goes with the photograph when the edge is switched (`HeldEdgePlace.follow`): no step of its own.
+        b = a
+        b.edit.filmEdge.active.toggle()
+        let alone = HistoryLabels.develop(from: a, to: b)
+        b.edit.printCrop.crop = CropRect(x: 0.2, y: 0.3, width: 0.4, height: 0.4)
+        l = HistoryLabels.develop(from: a, to: b)
+        expect(l == alone && l.more == nil, "the film edge switched with a crop: the edge's step alone (\(l.text))")
+        b.edit.filmEdge = a.edit.filmEdge
+        l = HistoryLabels.develop(from: a, to: b)
+        expect(l != alone && l != .adjustment, "the crop alone: its own (\(l.text))")
         b = a
         b.edit.adjustments.exposure = 1
         b.edit.params.printBrightnessStops = 0.5

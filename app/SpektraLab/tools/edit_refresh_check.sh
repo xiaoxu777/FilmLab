@@ -13,7 +13,8 @@
 # A run that prints nothing new for 120 s is killed and red.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/edit-refresh-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"; keep=0; selftest=0
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/edit-refresh-check"; app=$(check_app_built "$here"); keep=0; selftest=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
@@ -25,9 +26,9 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder: a relative one is made absolute here.
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 
 home=""; suite=""; pid=""; fronter=""
 cleanup_run() {
@@ -60,7 +61,7 @@ run() {
   mkdir -p "$home/in" "$dir"
   cp "$here/SampleSources/overscan/plain_bund.jpg" "$home/in/a-plain_bund.jpg"
   local log="$dir/run.log"
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --hdr-headroom 16 --import "$home/in" \
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --hdr-headroom 16 --import "$home/in" \
     --edit-refresh-check "$dir" "$@" > "$log" 2>&1 &
   pid=$!
   local fronted=0 size=0 quiet=0

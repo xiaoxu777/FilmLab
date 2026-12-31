@@ -134,7 +134,8 @@ struct FilmLabKeptStockPanel<Content: View>: View, Equatable {
         /// A first drawing or a different photograph is immediately there, even if its remembered mode differs.
         func modeArrival(shown: Bool, mode: WorkspaceMode, frameID: LibraryFrame.ID) -> Bool {
             if last?.shown != shown || last?.mode != mode || last?.frameID != frameID {
-                arriving = shown && last?.shown == false && last?.mode != mode && last?.frameID == frameID
+                // Back from the 蒙版 page is an arrival in the same mode.
+                arriving = shown && last?.shown == false && (last?.mode != mode || FilmLabModeMotion.stepping) && last?.frameID == frameID
                 if shown && last?.shown == false && drawing != nil && last?.frameID == frameID { returnVisit += 1 }
                 last = (shown, mode, frameID)
             }
@@ -318,6 +319,10 @@ final class StockPanelMemo {
     }
 }
 
+/// How many times a stock panel has come onto a page, for a check (`drag_follow_check`'s switch rule): a change of
+/// photograph on a kept page mounts none.
+@MainActor enum StockPanelMounts { static var count = 0 }
+
 struct StockPreviewPanel: View {
     let session: OpenFrameSession
     let strip: StockStrip
@@ -413,7 +418,7 @@ struct StockPreviewPanel: View {
     private var panel: some View {
         if !panelHidden { activity.lastEdit = session.edit; activity.hadPair = session.pair != nil }
         return Group {
-            if room != nil, foldable { gridColumn } else { rowsColumn }
+            if displayEdit.filmLocked { FilmLabJPEGNote() } else if room != nil, foldable { gridColumn } else { rowsColumn }
         }
         .onChange(of: panelHidden ? nil : session.edit, initial: true) { _, edit in
             guard mounted, !activity.hidden, let edit, strip.edit != edit else { return }
@@ -432,7 +437,7 @@ struct StockPreviewPanel: View {
         // SwiftUI may retain this panel and its unchanged geometry when a
         // different step covers it. Keep the viewport, but release the card
         // references/jobs; on return no preference change is guaranteed.
-        .onAppear { mounted = true; show() }
+        .onAppear { mounted = true; StockPanelMounts.count += 1; show() }
         .onDisappear { mounted = false; release() }
         .onChange(of: panelVisit) { _, _ in show() }
         // Another frame on the kept page (2.4.0 A2b): its strip, given the edit and asked for the cards on screen; the
@@ -513,6 +518,9 @@ struct StockPreviewPanel: View {
             VStack(spacing: 0) {
             FilmLabSectionHeader(title: L("Film"), folded: filmFolded, id: "film", value: chosenText(0),
                                 toggleFold: { prefs.filmRowCollapsed.toggle() }) {
+                // 胶片对比 (`StockCompareStage.swift`): a photograph's films; a pair's and a double's too, as their cards.
+                StockCompareSetsMenu(session: session).rowEnabled(appliesFilm)
+                StockCompareButton(session: session).rowEnabled(appliesFilm)
                 if let crop { cropButton(crop).rowEnabled(appliesFilm) }
             }
             .filmLabColumnTag("stock.firstSection")
@@ -574,9 +582,8 @@ struct StockPreviewPanel: View {
     /// The owner, 2026-10-21: "a on / off switch under film exposure called 'apply film emulation'".
     /// In the foldable column a 32 pt row under the hairline, its switch small (2026-11-11, Edit's size).
     @ViewBuilder private var filmSwitch: some View {
-        let toggle = SpkToggle(isOn: Binding(get: { appliesFilm },
-                                             set: { on in session.change { $0.setAppliesFilm(on) } }),
-                               size: foldable ? .compact : .regular)
+        let applies = Binding(get: { appliesFilm }, set: { on in session.change { $0.setAppliesFilm(on) } })
+        let toggle = SpkToggle(isOn: applies, size: foldable ? .compact : .regular)
             .accessibilityLabel(L("Apply Film Emulation"))
             .accessibilityIdentifier("v5.develop.apply-film")
         if foldable {
@@ -589,6 +596,8 @@ struct StockPreviewPanel: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: FoldHeader<EmptyView, EmptyView>.height)
+                // The row's one thing to do, wherever it is clicked (`View.switchRow`).
+                .switchRow(applies)
             }
             .filmLabAdjustmentCard()
         } else {
@@ -599,6 +608,7 @@ struct StockPreviewPanel: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 44)
+            .switchRow(applies)
         }
     }
 
@@ -987,7 +997,7 @@ struct StockCardImage: View {
                     // Fade the whole loading face to reveal the real image underneath.
                     swatch.overlay {
                         if let placeholder {
-                            Image(uiImage: placeholder).resizable().scaledToFill()
+                            Image(uiImage: DisplayPicture.drawn(placeholder)).resizable().scaledToFill()
                                 .overlay { if StockCardLoadingFace.veil > 0 { Color.black.opacity(StockCardLoadingFace.veil) } }
                         }
                     }
@@ -1046,6 +1056,7 @@ struct StockCardButton<Face: View>: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityActions {
                 if card.canBeStarred() { Button(favouriteWord) { toggleFavourite() } }
+                if card.strip == .film { Button(compareWord) { StockCompare.shared.toggle(card.film) } }
                 if live { Button(L("Retry")) { strip.refresh() } }
             }
             .contextMenu { menu }
@@ -1086,7 +1097,19 @@ struct StockCardButton<Face: View>: View {
                 Label(favouriteWord, systemImage: isStarred ? "star.slash" : "star")
             }
         }
+        // 胶片对比 (`StockCompareStage.swift`): a film card's, beside its star; greyed when four are in.
+        if card.strip == .film {
+            let compare = StockCompare.shared, inside = compare.list.contains(card.film)
+            Button { compare.toggle(card.film) } label: {
+                Label(compareWord, systemImage: inside ? "minus.square" : "plus.square")
+            }
+            .disabled(!inside && compare.list.isFull)
+        }
         if live { Button(L("Retry")) { strip.refresh() } }
+    }
+
+    private var compareWord: String {
+        StockCompare.shared.list.contains(card.film) ? L("Remove from Compare") : L("Add to Compare")
     }
 
     /// The card's name; a cine stock says so, on a paper card the film's recommended paper says so, and a star.

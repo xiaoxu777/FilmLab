@@ -224,6 +224,19 @@ final class RenderQueue {
     let engine: any DevelopEngine
     @ObservationIgnored private(set) var costModel: CostModel
     @ObservationIgnored private let defaults: UserDefaults?
+    /// Where the cost model's corrections are kept when not in `defaults` (`init`'s `costs`).
+    @ObservationIgnored private let costsFile: URL?
+    /// The file is written off the main thread, one write at a time, in the order they were asked.
+    private static let costsWriter = DispatchQueue(label: "com.spektralab.scheduler.costs", qos: .utility)
+    /// How long the queue is quiet before what it learned is kept (`saveCostsSoon`); 0 keeps it at every job.
+    @ObservationIgnored var costSaveAfter: Double = {
+        #if targetEnvironment(macCatalyst)
+        FilmLabPerfSwitch.off("settingswrites") ? 0 : 2
+        #else
+        2
+        #endif
+    }()
+    @ObservationIgnored private var costSave: Task<Void, Never>?
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "scheduler")
 
     // MARK: state
@@ -331,14 +344,18 @@ final class RenderQueue {
 
     /// `defaults` keeps the cost model's corrections across launches; nil keeps
     /// nothing (tests, the snapshot harness).
-    init(engine: any DevelopEngine, policy: DevicePolicy = .current, defaults: UserDefaults? = .standard) {
+    /// `costs`: the file the corrections are kept in instead (`CostModel.load(file:else:)`): no defaults store is
+    /// written for them then, and `defaults` is only where an earlier version's are read from.
+    init(engine: any DevelopEngine, policy: DevicePolicy = .current, defaults: UserDefaults? = .standard, costs: URL? = nil) {
         #if targetEnvironment(macCatalyst)
         // AppServices constructs the queue before the window can start restoring its library.
         FilmLabPerfTour.checkStartupRegistry()
         #endif
         self.engine = engine
         self.defaults = defaults
-        costModel = defaults.map { CostModel.load(from: $0, policy: policy) } ?? CostModel(policy: policy)
+        self.costsFile = costs
+        costModel = costs.map { CostModel.load(file: $0, else: defaults, policy: policy) }
+            ?? defaults.map { CostModel.load(from: $0, policy: policy) } ?? CostModel(policy: policy)
     }
 
     // MARK: - asking for a render
@@ -953,7 +970,7 @@ final class RenderQueue {
             // pixels than its canvas is another job's cost, and says so in its record.
             if !job.isOverAsked(r.size), !(r.measured?.opened.map { job.tier != .full && job.isOverOpened($0) } ?? false) {
                 costModel.learn(job, mode: plan.mode, measuredPeakBytes: r.peakBytes, measuredSeconds: r.seconds)
-                if let defaults { costModel.save(to: defaults) }
+                saveCostsSoon()
             }
             record(job, plan, reading, outcome: "done", measured: r)
             if wasForced { log.notice("\(job.kind.rawValue, privacy: .public), started past the phone's headroom, finished") }
@@ -991,6 +1008,41 @@ final class RenderQueue {
             }
         }
         pump()
+    }
+
+    /// What the jobs taught the cost model, kept once the queue has been quiet for `costSaveAfter` — not at every job
+    /// (FilmLab, 2026-12-22). A write to the defaults re-runs every view that holds an `@AppStorage` with a dotted
+    /// key (`OpenFrameSession.ask`), the window's root among them, so a save at each job's end was a pass over the
+    /// whole window for every picture of a drag and every card of a strip. What is lost if the app ends inside the
+    /// wait is a few jobs' share of a running blend.
+    private func saveCostsSoon() {
+        guard costsFile != nil || defaults != nil else { return }
+        guard costSaveAfter > 0 else { saveCosts(); return }
+        costSave?.cancel()
+        costSave = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((self?.costSaveAfter ?? 0) * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.costSave = nil
+            self.saveCosts()
+        }
+    }
+
+    /// In the file where there is one — written off the main thread, and no view hears of it — else in the defaults.
+    private func saveCosts() {
+        if let costsFile {
+            guard let data = costModel.fileData else { return }
+            Self.costsWriter.async { CostModel.write(data, to: costsFile) }
+        } else if let defaults {
+            costModel.save(to: defaults)
+        }
+    }
+
+    /// Where the corrections are kept, for a check to read (`FilmLabPerfTour`'s start row).
+    var costsKept: String { costsFile != nil ? "file" : defaults != nil ? "defaults" : "nowhere" }
+
+    /// A check's wait for the file's writes asked so far (`tools/scheduler_selftest.swift`).
+    static func costsWritten() async {
+        await withCheckedContinuation { done in costsWriter.async { done.resume() } }
     }
 
     // MARK: - giving way

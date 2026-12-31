@@ -118,7 +118,7 @@ struct WindowToolbar<Controls: View, Mode: View, Actions: View>: View {
     @ViewBuilder var mode: Mode
     @ViewBuilder var actions: (Int, WindowBarMeter) -> Actions
 
-    @AppStorage(InterfaceScale.key) private var scaleChoice = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var scaleChoice = InterfaceScale.standard.rawValue
     /// The page's factor round the bar (`interfaceScaled(.macPoints)`): window points per bar point.
     @Environment(\.interfaceFactor) private var factor
     @Environment(\.accessibilityReduceMotion) private var reduce

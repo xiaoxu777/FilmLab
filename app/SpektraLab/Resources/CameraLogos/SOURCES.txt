@@ -1,0 +1,27 @@
+Camera brands' logos for 导出 · 相机信息 (Sources/Engine/ExportCameraCaption.swift), added 2026-12-21 at the owner's word
+("要用官方 logo 图"; download approved: "可以，下载").
+
+Each file is the SVG published on Wikimedia Commons (licence there: public domain, a logo too simple for copyright),
+drawn by WebKit to a vector PDF and cut to its ink (RICOH to its letters, without the "imagine. change." line).
+The marks themselves are their owners' trademarks; FilmLab draws them only to name the camera a photograph was made with.
+
+apple.pdf       https://commons.wikimedia.org/wiki/File:Apple_logo_black.svg
+canon.pdf       https://commons.wikimedia.org/wiki/File:Canon_wordmark.svg
+dji.pdf         https://commons.wikimedia.org/wiki/File:DJI_Innovations_logo.svg
+fujifilm.pdf    https://commons.wikimedia.org/wiki/File:Fujifilm_logo.svg
+gopro.pdf       https://commons.wikimedia.org/wiki/File:GoPro_logo.svg
+hasselblad.pdf  https://commons.wikimedia.org/wiki/File:Hasselblad_logo.svg
+kodak.pdf       https://commons.wikimedia.org/wiki/File:Logo_of_the_Eastman_Kodak_Company_(2006–2016).svg
+leica.pdf       https://commons.wikimedia.org/wiki/File:Leica_Camera_logo.svg
+lumix.pdf       https://commons.wikimedia.org/wiki/File:Lumix_logo.svg
+mamiya.pdf      https://commons.wikimedia.org/wiki/File:Mamiya_logo.svg
+nikon.pdf       https://commons.wikimedia.org/wiki/File:Nikon_Logo.svg
+olympus.pdf     https://commons.wikimedia.org/wiki/File:Olympus_Corporation_logo.svg
+panasonic.pdf   https://commons.wikimedia.org/wiki/File:Panasonic_logo.svg
+pentax.pdf      https://commons.wikimedia.org/wiki/File:Pentax_Logo.svg
+phaseone.pdf    https://commons.wikimedia.org/wiki/File:Phase_One_logo.svg
+ricoh.pdf       https://commons.wikimedia.org/wiki/File:Ricoh_logo_2012.svg
+samsung.pdf     https://commons.wikimedia.org/wiki/File:Samsung_wordmark.svg
+sony.pdf        https://commons.wikimedia.org/wiki/File:Sony_logo.svg
+xiaomi.pdf      https://commons.wikimedia.org/wiki/File:Xiaomi_logo_(2021-).svg
+zeiss.pdf       https://commons.wikimedia.org/wiki/File:Zeiss_logo.svg

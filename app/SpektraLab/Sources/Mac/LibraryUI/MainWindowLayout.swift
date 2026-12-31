@@ -165,7 +165,7 @@ struct MainWindowLayout: View {
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
     @Environment(FrameCatalog.self) private var library
-    @AppStorage(InterfaceScale.key) private var scaleChoice = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var scaleChoice = InterfaceScale.standard.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// A drag the import page takes is over the window (`MacImportDropZone`, `MacDropOffer`).
     @State private var dropWatch = MacImportDropWatch()
@@ -321,7 +321,10 @@ struct MainWindowLayout: View {
                 // A second press may arrive between the new route and the first published toolbar.
                 if let id, MacShellPath.develop(router.path) == .develop(id),
                    let dev = bar.develop, let wanted = FilmLabModeRequest.shared.mode,
-                   wanted != .library, wanted != dev.surface, !dev.inCrop { dev.chooseSurface(wanted) }
+                   wanted != .library, wanted != dev.surface, !dev.inCrop {
+                    if wanted == .edit { FilmLabGradeState.shared.enter(model.openSession(id)) }
+                    dev.chooseSurface(wanted)
+                }
             }
             .onChange(of: rows.count) { _, _ in markOpen(rows) }
             // 冲洗/编辑: a click that leaves one row chosen opens it, as Capture One's browser does (the owner,
@@ -420,7 +423,7 @@ struct MainWindowLayout: View {
             }
         }
         MacShortcutButton(.fullScreen, enabled: free) {
-            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow,
+            guard let window = StockCompareWindow.mainScene?.keyWindow,
                   let ns = MacDisplay.nsWindow(for: window) else { return }
             ns.perform(NSSelectorFromString("toggleFullScreen:"), with: nil)
         }
@@ -734,6 +737,10 @@ struct MainWindowLayout: View {
         } else if let bar = MacShellBar.shared.develop ?? (inDevelop ? dev : nil), !bar.inCrop {
             FilmLabMotionFlight.current?.supersede(with: mode)
             MacLibraryBrowser.shared.fullGrid = false
+            // 二级调色 opens on the whole picture's 调整, and gives the mode it came from its row back (the owner,
+            // 2026-12-26; `FilmLabGradeState.enter`). From the library the opening page does it (`prepareOpening`).
+            if mode == .edit, bar.surface != .edit { FilmLabGradeState.shared.enter(model.openSession(bar.frameID)) }
+            else if mode != .edit, bar.surface == .edit { FilmLabGradeState.shared.leave(model.openSession(bar.frameID)) }
             bar.chooseSurface(mode)
         }
     }

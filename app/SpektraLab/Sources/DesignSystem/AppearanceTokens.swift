@@ -35,7 +35,7 @@ enum AppAppearance: String, CaseIterable {
 }
 
 private struct AppColorScheme: ViewModifier {
-    @AppStorage(AppAppearance.key) private var raw = AppAppearance.standard.rawValue
+    @KeptSetting(AppAppearance.key) private var raw = AppAppearance.standard.rawValue
     func body(content: Content) -> some View { content.preferredColorScheme(AppAppearance.scheme(raw)) }
 }
 

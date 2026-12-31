@@ -137,7 +137,7 @@ enum MacShortcut: String, CaseIterable {
 }
 
 /// **The mask tools' plain keys** (design/masks/MASKS-SPEC.md §8): the develop page's, registered while a single
-/// photograph's 图层 panel takes masks (`PadDevelopPage.maskKeys`), each enabled under the page's free-keys conditions
+/// photograph is open, which takes masks (`PadDevelopPage.maskKeys`), each enabled under the page's free-keys conditions
 /// and none while a field is edited (no `allowsDuringTextEditing`: a slider's number box and a row being renamed keep
 /// their keys, trap 32). Free on the Mac before them (read 2026-11-12): M, B, E, [ and ] were bound nowhere.
 ///
@@ -173,7 +173,7 @@ enum MaskKey: String, CaseIterable {
         case .larger: L("Larger Brush")
         case .softer: L("Softer Brush")
         case .harder: L("Harder Brush")
-        case .putDown: L("Put the Tool Down")
+        case .putDown: L("Put the Tool Down, or Leave Masks")
         }
     }
 }
@@ -235,8 +235,8 @@ enum MaskKey: String, CaseIterable {
             return [shortcut(.crop), shortcut(.reset)] + MaskKey.allCases.map { key in
                 Row(id: "mask.\(key.rawValue)", title: key.title, specs: key.specs, keys: [keycap(key.specs[0])], proOnly: true)
             } + [row("curve.delete", L("Delete Point"), ["⌫", "⌦"], pro: true),
-                 row("layer.previous", L("Previous Layer"), ["↑"], pro: true),
-                 row("layer.next", L("Next Layer"), ["↓"], pro: true), row("layer.delete", L("Delete Layer"), ["⌫"], pro: true),
+                 row("layer.previous", L("Previous Mask"), ["↑"], pro: true),
+                 row("layer.next", L("Next Mask"), ["↓"], pro: true), row("layer.delete", L("Delete Mask"), ["⌫"], pro: true),
                  row("watermark.delete", L("Delete Watermark"), ["⌫"], pro: true),
                  row("watermark.left", L("Move Left"), ["←", "⇧←"], pro: true), row("watermark.right", L("Move Right"), ["→", "⇧→"], pro: true),
                  row("watermark.up", L("Move Up"), ["↑", "⇧↑"], pro: true), row("watermark.down", L("Move Down"), ["↓", "⇧↓"], pro: true)]
@@ -376,6 +376,16 @@ final class MacShortcutRegistry {
         var enabled: Bool
         var action: () -> Void
         var allowsDuringTextEditing = false
+        /// The window the registration's view is in (`side`).
+        weak var window: UIWindow?
+    }
+    /// A second window with keys of its own (胶片对比's, `StockCompareWindow`), and whether it is the one in front. While it
+    /// is, its registrations alone are live: 1–4 there are its films and never the main window's ratings, and its Esc
+    /// closes it. While it is not, its registrations are dead: ← → in the main window are the photographs', not its films'.
+    weak var side: UIWindow? { didSet { if side !== oldValue { rebuild() } } }
+    var sideKey = false { didSet { if sideKey != oldValue { rebuild(now: true) } } }
+    private func live(_ entry: Entry) -> Bool {
+        entry.enabled && ((side != nil && entry.window === side) == (sideKey && side != nil))
     }
     private var entries: [UUID: Entry] = [:]
     private var order: [UUID] = []
@@ -455,7 +465,7 @@ final class MacShortcutRegistry {
         if now { DispatchQueue.main.async(execute: go) } else { AfterFrame.run(after: 2, go) }
     }
     private func entry(for spec: MacKeySpec) -> Entry? {
-        order.reversed().compactMap { entries[$0] }.first { $0.enabled && $0.specs.contains(spec) }
+        order.reversed().compactMap { entries[$0] }.first { live($0) && $0.specs.contains(spec) }
     }
     #if DEBUG
     /// Every registration of a plain key, newest first: its title and whether it is enabled (`--masks-check`'s keys).
@@ -506,7 +516,7 @@ final class MacShortcutRegistry {
     }
     var keyCommands: [UIKeyCommand] {
         var seen: Set<MacKeySpec> = []
-        return order.reversed().compactMap { entries[$0] }.filter { $0.enabled && (!typing || $0.allowsDuringTextEditing) }.flatMap { entry in
+        return order.reversed().compactMap { entries[$0] }.filter { live($0) && (!typing || $0.allowsDuringTextEditing) }.flatMap { entry in
             entry.specs.filter { seen.insert($0).inserted }.map { command($0, title: entry.title) }
         }
     }
@@ -520,7 +530,7 @@ final class MacShortcutRegistry {
         var grouped: [MacShortcutCatalogue.Group: [(Int, Int, MenuRow)]] = [:]
         // Disabled page registrations must not take the canonical key of a live command.
         let registrations = order.reversed().enumerated().sorted { a, b in
-            let liveA = entries[a.element]?.enabled == true, liveB = entries[b.element]?.enabled == true
+            let liveA = entries[a.element].map(live) == true, liveB = entries[b.element].map(live) == true
             return liveA != liveB ? liveA : a.offset < b.offset
         }
         for (n, owner) in registrations {
@@ -530,7 +540,7 @@ final class MacShortcutRegistry {
             guard let key = available.first(where: { !seen.contains($0) }) else { continue }
             seen.insert(key)
             if editing, key.flags.isEmpty, !entry.allowsDuringTextEditing { continue }
-            let row = MenuRow(key: key, title: entry.title, enabled: entry.enabled)
+            let row = MenuRow(key: key, title: entry.title, enabled: live(entry))
             let place = MacShortcutCatalogue.location(title: entry.title, specs: entry.specs, catalogue: catalogue) ?? (.windows, Int.max)
             grouped[place.0, default: []].append((place.1, n, row))
         }
@@ -583,10 +593,12 @@ struct MacKeyRegistration: UIViewRepresentable {
         var entry: MacShortcutRegistry.Entry?
         func update(_ entry: MacShortcutRegistry.Entry) {
             self.entry = entry
-            if window != nil { MacShortcutRegistry.shared.register(owner, entry: entry) }
+            self.entry?.window = window
+            if window != nil, let entry = self.entry { MacShortcutRegistry.shared.register(owner, entry: entry) }
         }
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            entry?.window = window
             if window != nil, let entry { MacShortcutRegistry.shared.register(owner, entry: entry) }
             else { MacShortcutRegistry.shared.unregister(owner) }
         }

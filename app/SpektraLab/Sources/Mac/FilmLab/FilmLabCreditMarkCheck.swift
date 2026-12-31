@@ -5,7 +5,7 @@
 //          --export-check-pictures <raw> [--export-check-exit] [--capture-window <dir>/captures]
 //
 //  The picture (copied into `<dir>/work/Card`, never moved) is linked as a folder and made a frame, opened on 导出 and
-//  exported through the app's own batch (`MacExportRun` → `ExportService` → `ExportEncodingWork`) in four cases:
+//  exported through the app's own batch (`MacExportRun` → `ExportService` → `ExportEncodingWork`) in four cases, and four more with 相机信息 (一行, 居中, 画廊标签, 照片上):
 //
 //  - **A on the photograph, no film edge, a 1080 px file**: the module's floor;
 //  - **A on a 6 % white border, a 2048 px long edge**: the bottom edge widened for it, the sheet fitted down;
@@ -128,6 +128,8 @@ enum FilmLabCreditMarkCheck {
         var border: ExportRecipe.FrameBorder? = nil
         var placement: ExportCreditMark.Placement = .photo
         var recipe: ExportRecipe
+        /// 相机信息 beside the mark (2026-12-21); nil: off.
+        var caption: ExportCameraCaption.Layout? = nil
     }
 
     static func run(_ model: AppServices, out: URL, picture: URL?) async -> [String: Any] {
@@ -170,15 +172,30 @@ enum FilmLabCreditMarkCheck {
             Case(name: "icon-border-black-135-portrait-1920", style: .icon, edge: .f135, turns: 1,
                  border: ExportRecipe.FrameBorder(enabled: true, percent: 4, colour: .black), placement: .border,
                  recipe: recipe(.shortEdge(1920), .sRGB, 90)),
+            // 相机信息: 一行 with the code bare at its right; 居中 and 画廊标签 beside the mark (one on black paper); 照片上.
+            Case(name: "caption-bar-border-white-2048", style: .signature, edge: nil, border: white6, placement: .border,
+                 recipe: recipe(.longEdge(2048), .sRGB, 90), caption: .bar),
+            Case(name: "caption-centred-border-white-2048", style: .signature, edge: nil, border: white6, placement: .border,
+                 recipe: recipe(.longEdge(2048), .sRGB, 90), caption: .label),
+            Case(name: "caption-gallery-border-black-2048", style: .icon, edge: nil,
+                 border: ExportRecipe.FrameBorder(enabled: true, percent: 6, colour: .black), placement: .border,
+                 recipe: recipe(.longEdge(2048), .sRGB, 90), caption: .gallery),
+            Case(name: "caption-photo-1080", style: .icon, edge: nil, recipe: recipe(.longEdge(1080), .sRGB, 90), caption: .photo),
         ]
         let borders = FilmLabFrameBorderSettings.shared, credit = FilmLabCreditMarkSettings.shared
         let keptBorder = borders.choice, keptCredit = (credit.enabled, credit.style, credit.placement)
-        defer { borders.choice = keptBorder; credit.enabled = keptCredit.0; credit.style = keptCredit.1; credit.placement = keptCredit.2 }
+        let captions = FilmLabCameraCaptionSettings.shared
+        let keptCaption = (captions.enabled, captions.layout, captions.items)
+        defer {
+            borders.choice = keptBorder; credit.enabled = keptCredit.0; credit.style = keptCredit.1; credit.placement = keptCredit.2
+            captions.enabled = keptCaption.0; captions.layout = keptCaption.1; captions.items = keptCaption.2
+        }
 
         var stamp = s.developed?.stamp
         var made: [[String: Any]] = []
         for k in cases {
             var c: [String: Any] = ["case": k.name, "style": k.style.rawValue, "placement": k.placement.rawValue]
+            let before = s.edit
             s.change { e in
                 e.geometry.quarterTurns = k.turns
                 if let format = k.edge {
@@ -194,20 +211,48 @@ enum FilmLabCreditMarkCheck {
             credit.enabled = true
             credit.style = k.style
             credit.placement = k.placement
+            captions.enabled = k.caption != nil
+            captions.layout = k.caption ?? .bar
+            captions.items = ExportCameraCaption.Items(camera: true, lens: k.caption == .gallery, exposure: true, film: true, date: k.caption == .gallery)
             FilmLabLeakCheck.show(s, .export)
-            _ = await FilmLabLeakCheck.settled(s, model, from: stamp, edged: k.edge != nil)
+            // A new develop is waited for only where the edit moved: the cases that differ in the border, the mark or the
+            // caption alone develop nothing, and waiting for a new stamp there ran out its 90 s each time.
+            _ = await FilmLabLeakCheck.settled(s, model, from: s.edit == before ? nil : stamp, edged: k.edge != nil)
             stamp = s.developed?.stamp
             await MacMasksCheck.capture("credit-\(k.name)-export")
 
             // The page's plate: what 导出's canvas draws, from the file's own pixels.
             guard let frame = model.library.frame(id) else { check(false, "\(k.name): the frame is there"); continue }
             let page = credit.overlay(frame, edit: s.shownEdit, recipe: k.recipe, platformPad: nil, model: model)
-            let pagePlaced = page.flatMap {
-                ExportCreditMark.place($0.mark, picture: CGRect(origin: .zero, size: $0.pixels), band: $0.band,
-                                       tone: $0.band != nil ? $0.paper : nil, fileLong: $0.fileLong)
+            let pagePlaced = page.flatMap { p in
+                p.mark.flatMap {
+                    ExportCreditMark.place($0, picture: CGRect(origin: .zero, size: p.pixels), band: p.band,
+                                           tone: p.band != nil ? p.paper : nil, fileLong: p.fileLong)
+                }
             }
             check(page != nil && pagePlaced != nil, "\(k.name): 导出 draws the mark")
             check(pagePlaced?.onBand == (k.placement == .border), "\(k.name): the page puts it on the \(k.placement.rawValue)")
+            // 相机信息 as the page lays it out with the mark (`FilmLabCreditMarkOverlay`).
+            let pageLaid = page.map { p in
+                ExportCameraCaption.arrange(mark: p.mark, caption: p.caption, picture: CGRect(origin: .zero, size: p.pixels), band: p.band,
+                                            fileLong: p.fileLong,
+                                            markTone: p.band != nil && p.mark?.placement == .border ? p.paper : nil,
+                                            captionTone: p.band != nil && p.caption?.layout.onPaper == true ? p.paper : nil)
+            }
+            let pageCaption = pageLaid?.caption
+            if let layout = k.caption {
+                c["caption"] = page?.caption.map { [$0.brand, $0.model, $0.lens, $0.exposure, $0.film, $0.date].map { $0 ?? "-" } } ?? []
+                check(page?.caption?.exposure != nil && page?.caption?.model != nil,
+                      "\(k.name): the RAW's EXIF gives the camera and its settings (\(String(describing: c["caption"])))")
+                check(page?.caption?.film != nil, "\(k.name): the film is named")
+                check(pageCaption?.plan.layout == layout, "\(k.name): the page lays the caption out as \(layout.rawValue)")
+                // The brand as its own logo (the owner, 2026-12-21: "要用官方 logo 图"): the app finds its bundle's.
+                let brand = page?.caption?.brand
+                let want = ExportCameraCaption.logoKeys[brand ?? ""]
+                c["logos"] = pageCaption?.plan.logos.map(\.key) ?? []
+                check(want == nil || pageCaption?.plan.logos.map(\.key) == [want!],
+                      "\(k.name): the page draws \(brand ?? "-")'s logo (\(String(describing: c["logos"])))")
+            }
             let planned = model.exporter.prepared(frame, borders.capture(k.recipe))
             let pictureOnFile = planned.borderLayout?.pictureOutput
                 ?? CGRect(x: 0, y: 0, width: planned.output.width, height: planned.output.height)
@@ -254,9 +299,11 @@ enum FilmLabCreditMarkCheck {
                 let box = pagePlaced.box.offsetBy(dx: pictureOnFile.minX, dy: pictureOnFile.minY)
                 check(box.insetBy(dx: -1, dy: -1).contains(plate), "\(k.name): the mark is inside \(pagePlaced.onBand ? "the band" : "the photograph's box") \(box.integral)")
                 if pagePlaced.onBand, let layout = planned.borderLayout {
-                    // The sheet is the right way up: the band's left, under the picture, is paper of the border's colour.
+                    // The sheet is the right way up: the band just under the picture's foot is paper of the border's
+                    // colour (above any words: 一行 has the brand's logo at the band's left middle; clear of the JPEG's
+                    // ringing at the picture's edge). Upside down, the photograph would be there.
                     let paper: CGFloat = k.border?.colour == .black ? 0 : 255
-                    let probe = CGRect(x: pictureOnFile.minX + 4, y: box.midY - 2, width: 4, height: 4)
+                    let probe = CGRect(x: pictureOnFile.minX + 4, y: box.minY + 10, width: 4, height: 4)
                     if let crop = image.cropping(to: probe), let l = Self.meanLight(crop) {
                         check(abs(l - paper) < 12, "\(k.name): the band under the picture is paper (\(Int(l)) of \(Int(paper)))")
                     }
@@ -266,6 +313,31 @@ enum FilmLabCreditMarkCheck {
                 let around = CGRect(x: plate.maxX - plate.width * 3, y: plate.maxY - plate.height * 3, width: plate.width * 3.4, height: plate.height * 3.4)
                     .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
                 if let corner = image.cropping(to: around) { png(corner, to: out.appending(path: "\(k.name)-corner.png")) }
+            }
+            // 相机信息 in the file: ink where the page draws the words (the page's plan, moved to the picture's place).
+            if k.caption != nil, let pc = pageCaption {
+                let r = pc.rect.offsetBy(dx: pictureOnFile.minX.rounded(), dy: pictureOnFile.minY.rounded()).integral
+                    .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+                var inked = 0
+                if let crop = image.cropping(to: r), let space = CGColorSpace(name: CGColorSpace.sRGB),
+                   let ctx = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8, bytesPerRow: crop.width * 4,
+                                       space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let data = ctx.data {
+                    ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+                    let px = data.bindMemory(to: UInt8.self, capacity: crop.width * crop.height * 4)
+                    for i in 0..<(crop.width * crop.height) {
+                        let l = (Int(px[i * 4]) + Int(px[i * 4 + 1]) + Int(px[i * 4 + 2])) / 3
+                        if pc.plan.tone == .dark ? l < 190 : l > (pc.onBand ? 70 : 215) { inked += 1 }
+                    }
+                }
+                c["captionRect"] = [r.minX, r.minY, r.width, r.height].map { Double($0) }
+                c["captionInk"] = inked
+                check(inked > 40, "\(k.name): the file carries the caption's ink where the page draws it (\(inked) px in \(r))")
+                if let mark = pageLaid?.mark {
+                    let m = mark.rect.offsetBy(dx: pictureOnFile.minX.rounded(.down), dy: pictureOnFile.minY.rounded(.down))
+                    check(!m.intersects(r), "\(k.name): the caption is clear of the mark")
+                }
+                let around = r.insetBy(dx: -r.height, dy: -r.height).intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
+                if let crop = image.cropping(to: around) { png(crop, to: out.appending(path: "\(k.name)-caption.png")) }
             }
             made.append(c)
         }

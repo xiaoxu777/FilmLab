@@ -13,7 +13,8 @@
 # Exit 0 when both runs pass; every check is counted in each report.json.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/hdr-choice-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"; keep=0
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/hdr-choice-check"; app=$(check_app_built "$here"); keep=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
@@ -24,9 +25,9 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder: a relative one is made absolute here (2026-11-14).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 home=$(mktemp -d "${TMPDIR:-/tmp}/hdr-choice-home.XXXXXX")
 suite="spk.hdr-choice-check.$(basename "$home")"
 rm -rf "$out"; mkdir -p "$out/run1" "$out/run2" "$home/in" "$home/in2"
@@ -39,10 +40,10 @@ done
 cp "${pics[1]}" "$home/in2/E-$(basename "${pics[1]}")"
 start=$(date +%s)
 set +e
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --hdr-headroom 4 --import "$home/in" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --hdr-headroom 4 --import "$home/in" \
   --hdr-choice-check "$out/run1" --hdr-choice-check-exit > "$out/run1.log" 2>&1
 s1=$?
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --hdr-headroom 4 --import "$home/in2" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --hdr-headroom 4 --import "$home/in2" \
   --hdr-choice-check "$out/run2" --hdr-choice-relaunch "$out/run1" --hdr-choice-check-exit > "$out/run2.log" 2>&1
 s2=$?
 set -e

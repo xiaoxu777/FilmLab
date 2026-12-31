@@ -198,6 +198,7 @@ final class MacLibraryActions {
     /// (`PairWay.ask`, the window library's *Pair With*), which then opens the pair's darkroom as it does there.
     func makePair(_ images: [MacImage], store: any MacLibraryData, model: AppServices) {
         guard (1...2).contains(images.count), !images.contains(where: { $0.kind == .pair }) else { return }
+        guard !images.contains(where: { FilmLabJPEG.barred($0.fileName) }) else { refusal = L("A JPEG can't be combined"); return }
         Task {
             do {
                 let (frames, _) = try await store.frames(for: images.map(\.id), focus: images[0].id)
@@ -228,6 +229,7 @@ final class MacLibraryActions {
     /// (`secondExposure`, `SecondExposurePicker`), the double then beginning with it.
     func makeDouble(_ images: [MacImage], store: any MacLibraryData, model: AppServices) {
         guard (1...2).contains(images.count), !images.contains(where: { $0.kind == .pair }) else { return }
+        guard !images.contains(where: { FilmLabJPEG.barred($0.fileName) }) else { refusal = L("A JPEG can't be combined"); return }
         Task {
             do {
                 let (frames, _) = try await store.frames(for: images.map(\.id), focus: images[0].id)

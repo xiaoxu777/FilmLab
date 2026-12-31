@@ -92,6 +92,84 @@ import Foundation
         check(SliderScrub.keyStep(-1, up: true, shift: false, option: true, s) == 0, "⌥ on a stepped control is still one step")
         check(SliderScrub.keyStep(-1, up: true, shift: true, option: false, s) == 1, "⇧ on a stepped control is held at the end")
 
+        // 2026-12-22, the owner: "0-1 之间的 0.01 什么的无法在拖动的时候触发". The detent never swallows the step next
+        // to rest, and ⌥ held on the track reaches every step, however small against the track.
+        let track: CGFloat = 130                                     // the inspector's track: 92 label, 78 number
+        struct Control { let name: String; let range: ClosedRange<Double>; let rest: Double; let step: Double? }
+        let fineControls = [
+            Control(name: "Pre-flash", range: 0...1, rest: 0, step: 0.01),
+            Control(name: "Yellow", range: -1...1, rest: 0, step: 0.01),
+            Control(name: "Grain", range: 0...2, rest: 1, step: 0.01),
+            Control(name: "Halation", range: 0...4, rest: 1, step: 0.01),
+            Control(name: "Couplers", range: 0...1.5, rest: 1, step: 0.01),
+            Control(name: "Mask opacity", range: 0...1, rest: 1, step: 0.01),
+        ]
+        for c in fineControls {
+            let cm = SliderMapping(range: c.range, width: track, rest: c.rest, step: c.step, detentAtRest: true)
+            let step = c.step ?? 0
+            check(cm.detentBand <= step / 2 + 1e-12, "\(c.name): the detent is no wider than half a step")
+            // The steps on either side of rest, by the value under the pointer.
+            for side in [-1.0, 1.0] {
+                let next = c.rest + side * step
+                guard c.range.contains(next) else { continue }
+                check(near(cm.snapped(next), next, 1e-9), "\(c.name): \(next) is not held at rest")
+            }
+            check(cm.snapped(c.rest + step * 0.3) == c.rest, "\(c.name): a third of a step from rest still lands on rest")
+            // ⌥: from rest, one point at a time each way, every step to ±10 steps is landed on.
+            var seen = Set<Int>()
+            for dir in [-1.0, 1.0] {
+                var d = cm.begin(at: cm.x(c.rest), value: c.rest)
+                var v = c.rest
+                let start = cm.x(c.rest)
+                for i in 0...400 {
+                    v = cm.move(&d, to: start + CGFloat(dir * Double(i)), fine: true, current: v)
+                    seen.insert(Int((v / step).rounded()))
+                }
+            }
+            let wanted = (-10...10).map { Int((c.rest / step).rounded()) + $0 }.filter { c.range.contains(Double($0) * step) }
+            check(wanted.allSatisfy(seen.contains), "\(c.name): ⌥ lands on every step within ten of rest")
+        }
+        // Pre-flash at the normal rate: 0.01 is 1.3 pt from 0, and the pointer reaches it.
+        let pf = SliderMapping(range: 0...1, width: track, rest: 0, step: 0.01, detentAtRest: true)
+        let pfDrag = pf.begin(at: 10, value: 0.5)       // on the track, far from the knob at 65
+        check(near(pf.value(pfDrag, at: 1.3), 0.01), "Pre-flash: 0.01 by the pointer (it was held at 0 up to 0.012)")
+        check(near(pf.value(pfDrag, at: 2.6), 0.02), "Pre-flash: 0.02 by the pointer")
+        // A continuous control keeps its 1.2 % detent (Brightness's, above, is unchanged).
+        check(near(m.detentBand, 200 * 0.012), "a continuous control's detent is still 1.2 % of the span")
+
+        // ⌥ on a continuous control: no jump at the press of ⌥, a tenth of the rate, no detent, the ends held.
+        var fd = m.begin(at: 140, value: 40)                         // the knob at 40, taken in its middle
+        var fv = m.move(&fd, to: 150, fine: false, current: 40)
+        check(near(fv, 50), "before ⌥: point for point")
+        fv = m.move(&fd, to: 150, fine: true, current: fv)
+        check(near(fv, 50), "⌥ pressed: nothing jumps")
+        fv = m.move(&fd, to: 160, fine: true, current: fv)
+        check(near(fv, 51), "⌥: ten points move a tenth as far (1, not 10)")
+        // Let go of ⌥: from where the knob is, at the normal rate; the knob does not jump back under the pointer.
+        fv = m.move(&fd, to: 160, fine: false, current: fv)
+        check(near(fv, 51), "⌥ let go: nothing jumps")
+        fv = m.move(&fd, to: 170, fine: false, current: fv)
+        check(near(fv, 61), "…and point for point again from there")
+        // No detent under ⌥: Brightness's 0.5 (inside the 2.4 detent) is reached.
+        var zd = m.begin(at: 100, value: 0)
+        var zv = m.move(&zd, to: 100, fine: true, current: 0)
+        zv = m.move(&zd, to: 105, fine: true, current: zv)
+        check(near(zv, 0.5), "⌥: no detent at rest (0.5 is reached)")
+        // The ends: held, and the pointer coming back moves the value at once.
+        var ed = m.begin(at: 190, value: 90)
+        var ev2 = m.move(&ed, to: 190, fine: true, current: 90)
+        ev2 = m.move(&ed, to: 400, fine: true, current: ev2)
+        check(ev2 == 100, "⌥: held at the top")
+        ev2 = m.move(&ed, to: 390, fine: true, current: ev2)
+        check(near(ev2, 99), "⌥: back from past the top moves at once")
+        // ⌥ on a stepped control: still on the step.
+        var sd = s.begin(at: 100, value: -1)
+        var sv = s.move(&sd, to: 100, fine: true, current: -1)
+        sv = s.move(&sd, to: 150, fine: true, current: sv)
+        check(sv == -1, "⌥ on a stepped control: on the step (a tenth of 50 pt is a quarter step)")
+        sv = s.move(&sd, to: 400, fine: true, current: sv)
+        check(sv == 0, "…and lands on the next once far enough")
+
         print("Slider: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

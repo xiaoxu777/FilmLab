@@ -445,4 +445,36 @@ struct CostModel: Sendable {
     func save(to defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(corrections) { defaults.set(data, forKey: Self.defaultsKey) }
     }
+
+    // MARK: kept in a file of its own (FilmLab, 2026-12-22)
+    //
+    // Any write to any defaults store re-runs every view that holds an `@AppStorage` with a dotted key, the window's
+    // root among them: ~70-80 ms of the main thread on the develop page (M1 Max). Kept in the defaults, what the jobs
+    // taught the model cost that pass at every job (2.8.3), then once two seconds after the queue went quiet — which
+    // showed as a lone long frame on whatever page was in front by then (a switch to 个性化, the end of an export).
+    // So the corrections are kept in a file of the app's own, which nothing watches. What an earlier version kept in
+    // the defaults is read where there is no file yet, and is left where it is: nothing is lost, and nothing is
+    // written to the defaults for it again.
+
+    /// The corrections the file holds; where there is none that can be read, what the defaults hold (an earlier
+    /// version's); where neither, an unlearned model.
+    static func load(file: URL, else defaults: UserDefaults?, policy: DevicePolicy = .current) -> CostModel {
+        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([String: Correction].self, from: data) {
+            return CostModel(policy: policy, corrections: saved)
+        }
+        return defaults.map { load(from: $0, policy: policy) } ?? CostModel(policy: policy)
+    }
+
+    /// The corrections as the file holds them.
+    var fileData: Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]   // the same corrections, the same bytes
+        return try? encoder.encode(corrections)
+    }
+
+    /// Written whole or not at all (a file half written would read as none, and the defaults' older ones be taken).
+    static func write(_ data: Data, to file: URL) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+    }
 }

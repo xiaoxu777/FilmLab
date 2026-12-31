@@ -1,8 +1,8 @@
-//  MaskFinding.swift — 主体 · 背景 · 人 on the page (design/masks/MASKS-SPEC.md §4.3, §6.4, §6.5, §7; drawings 02, 08, 10,
+//  MaskFinding.swift — 主体 · 背景 · 人 · 天空 on the page (design/masks/MASKS-SPEC.md §4.3, §6.4, §6.5, §7; drawings 02, 08, 10,
 //  14, 16; PRD-E §4 flow 1, §5.3; RFC-052 §5, §8.2): what the selection row, 人's menu, 组合蒙版's found entries and the
 //  geometry mark's 重新查找 ask of `SubjectFinder`, and what the page keeps of it while it is open.
 //
-//  **Where a find lands.** The selection row's buttons make a new layer, picked, named 主体 n / 背景 n / 人物 n
+//  **Where a find lands.** The selection row's buttons make a new layer, picked, named 主体 n / 背景 n / 人物 n / 天空 n
 //  (全部人物 for all), in the stage of the mode in front (`OpenFrameSession.makeLayer`); 组合蒙版's entries join the
 //  picked layer with the join chosen there (`addPart`). Either is one step of Undo, and the step holds the part that
 //  names the file: Undo takes the layer away, Redo brings it and its file's name back (the file stays: it is the
@@ -10,8 +10,8 @@
 //  shows the found mask for 0.6 s (`MaskTools.flash`) and the picture comes back.
 //
 //  **While it looks** the button reads 正在查找 with a spinner, at its own width; a second click on any of the three
-//  waits for the first (one find at a time: they share the decode). **Nothing found** says so in one line at the
-//  panel's foot (`OpenFrameSession.maskNote`) and leaves no layer. **Not on this Mac** (`SubjectFinder.Failure
+//  waits for the first (one find at a time: they share the decode). **Nothing found** says so in one line under
+//  the masks (`OpenFrameSession.maskNote`) and leaves no layer. **Not on this Mac** (`SubjectFinder.Failure
 //  .unavailable`): the request's buttons stand down with "not available on this Mac" as their reason, for the launch
 //  — 主体 and 背景 are one request, 人 the other. A result that lands after the page moved on is dropped silently
 //  (`.dropped`).
@@ -33,19 +33,38 @@ import UIKit
 final class MaskFinding {
     static let shared = MaskFinding()
 
-    /// The three buttons (MASKS-SPEC §4.3).
+    /// The four buttons (MASKS-SPEC §4.3; 天空 since 2026-12-21).
     enum What: String, CaseIterable, Sendable {
-        case subject, background, people
+        case subject, background, people, sky
         /// The request behind it: 主体 and 背景 are one.
-        var request: Request { self == .people ? .people : .subject }
+        var request: Request {
+            switch self {
+            case .subject, .background: .subject
+            case .people: .people
+            case .sky: .sky
+            }
+        }
+        /// The button's glyph.
+        var symbol: String {
+            switch self {
+            case .subject: "person.crop.rectangle"
+            case .background: "photo"
+            case .people: "person.fill"
+            case .sky: "cloud.sun"
+            }
+        }
     }
-    enum Request: Sendable { case subject, people }
+    enum Request: Sendable { case subject, people, sky }
 
-    /// The button reading 正在查找 (drawing 16), nil when none looks.
+    /// What is being looked for (drawing 16), nil when nothing is.
     private(set) var finding: What?
-    /// Why a request cannot run on this Mac (`Failure.unavailable`), by request: its buttons stand down.
-    private(set) var unavailable: [Request: String] = [:]
-    /// 人's menu, open under its button (or within 组合蒙版's popover).
+    /// Where what is found will land: where the page says 正在查找 (`MaskLayersPage`).
+    enum Landing: Equatable, Sendable { case mask, part(MaskPart.Join), again }
+    private(set) var landing = Landing.mask
+    /// Why a request cannot run on this Mac (`Failure.unavailable`), by request: its buttons stand down. 天空's is known
+    /// before a click: its request is looked up by name (`VisionDetector.skyAvailable`).
+    private(set) var unavailable: [Request: String] = MaskFinding.skyUnavailable
+    /// 人's rows, unfolded under it in the list a mask is chosen from (`MaskSourceList`).
     var peopleOpen = false
     /// The people of the open frame, once looked for (the second click opens the menu at once).
     private(set) var people: PeopleResult?
@@ -100,7 +119,12 @@ final class MaskFinding {
     /// A check's stand-in (`--masks-check`: the unavailable path).
     func useFinder(_ f: SubjectFinder) {
         finder = f
-        unavailable = [:]
+        unavailable = f.detector is VisionDetector ? Self.skyUnavailable : [:]
+    }
+
+    /// 天空 where this system's Vision has no sky request: stood down from the launch.
+    static var skyUnavailable: [Request: String] {
+        VisionDetector.skyAvailable ? [:] : [.sky: "VNGenerateSkySegmentationRequest is not on this system"]
     }
 
     // MARK: the page
@@ -176,14 +200,17 @@ final class MaskFinding {
     /// Whether `what`'s button takes a click: not while another find runs, not where its request is not on this Mac.
     func takes(_ what: What) -> Bool { finding == nil && unavailable[what.request] == nil }
 
-    /// 主体 or 背景: a new layer with that mask, or (`join`, from 组合蒙版) a part of the picked layer.
+    /// 主体, 背景 or 天空: a new layer with that mask, or (`join`, from 组合蒙版) a part of the picked layer.
     func find(_ what: What, session: OpenFrameSession, join: MaskPart.Join? = nil) {
         guard what != .people else { return openPeople(session) }
+        guard what != .sky else { return findSky(session, join: join) }
         guard takes(what), let source = session.findSource else {
             if session.findSource == nil { session.maskNote = L("The photograph’s original is not here to find in.") }
             return
         }
         finding = what
+        landing = join.map(Landing.part) ?? .mask
+        session.maskNote = nil
         let finder = finder
         Task {
             defer { if self.finding == what { self.finding = nil } }
@@ -200,6 +227,31 @@ final class MaskFinding {
         }
     }
 
+    /// 天空: a new layer 天空 n, or a part of the picked layer; "no sky" in a line where none is found.
+    private func findSky(_ session: OpenFrameSession, join: MaskPart.Join?) {
+        guard takes(.sky), let source = session.findSource else {
+            if session.findSource == nil { session.maskNote = L("The photograph’s original is not here to find in.") }
+            return
+        }
+        finding = .sky
+        landing = join.map(Landing.part) ?? .mask
+        session.maskNote = nil
+        let finder = finder
+        Task {
+            defer { if self.finding == .sky { self.finding = nil } }
+            do {
+                guard let result = try await finder.sky(source) else {
+                    session.maskNote = L("No sky was found in this photograph.")
+                    return
+                }
+                let part = try await finder.part(result, join: join ?? .add)
+                self.land(part, made: .sky, source: source, session: session, join: join)
+            } catch {
+                self.failed(error, request: .sky, session: session)
+            }
+        }
+    }
+
     /// 人: the first click looks, then opens the menu; later clicks open it at once (the finder's memo, and this).
     func openPeople(_ session: OpenFrameSession, opensMenu: Bool = true) {
         if people != nil { if opensMenu { peopleOpen = true }; showForCheck(); return }
@@ -208,6 +260,8 @@ final class MaskFinding {
             return
         }
         finding = .people
+        landing = .mask
+        session.maskNote = nil
         let finder = finder
         Task {
             defer { if self.finding == .people { self.finding = nil } }
@@ -271,7 +325,8 @@ final class MaskFinding {
         case .dropped: return
         case .unavailable(let why):
             if !Self.broken("unavailable") { unavailable[request] = why }
-            session.maskNote = L("Finding subjects and people is not available on this Mac.")
+            session.maskNote = request == .sky ? L("Finding the sky is not available on this Mac.")
+                : L("Finding subjects and people is not available on this Mac.")
         case .noSource:
             session.maskNote = L("The photograph’s original is not here to find in.")
         case .failed:
@@ -289,12 +344,15 @@ final class MaskFinding {
         guard finding == nil, let layer = session.edit.layers?[layerID], let source = session.findSource else { return }
         let found = layer.parts.filter { $0.kind == .found }
         guard !found.isEmpty else { return keepAsIs(layerID, session: session) }
-        finding = found.contains { $0.found?.what != .subject } ? .people : .subject
+        let looks: What = found.contains { $0.found?.what == .person || $0.found?.what == .people } ? .people
+            : found.contains { $0.found?.what == .sky } ? .sky : .subject
+        finding = looks
+        landing = .again
         let finder = finder
         Task {
             defer { self.finding = nil }
             do {
-                var subject: FoundResult?, people: PeopleResult?
+                var subject: FoundResult?, people: PeopleResult?, sky: FoundResult??
                 var replaced: [UUID: MaskPart] = [:]
                 for part in found {
                     guard let f = part.found else { continue }
@@ -309,6 +367,9 @@ final class MaskFinding {
                     case .person:
                         if people == nil { people = try await finder.people(source, again: true) }
                         result = people?.people.first { $0.number == f.instance }?.found
+                    case .sky:
+                        if sky == nil { sky = .some(try await finder.sky(source, again: true)) }
+                        result = sky ?? nil
                     }
                     guard let result else { continue }
                     var new = try await finder.part(result, background: f.invert, join: part.join)
@@ -326,7 +387,7 @@ final class MaskFinding {
                 MaskTools.shared.flash()
                 self.layersChanged(session)
             } catch {
-                self.failed(error, request: found.contains { $0.found?.what != .subject } ? .people : .subject, session: session)
+                self.failed(error, request: looks.request, session: session)
             }
         }
     }

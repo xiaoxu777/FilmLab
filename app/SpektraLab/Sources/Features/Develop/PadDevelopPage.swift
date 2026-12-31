@@ -46,8 +46,8 @@ extension DevelopWorkspace {
 
     private func pageRegions(_ phase: FilmLabChromePhase) -> some View {
         let cropping = inlineCrop
-        // The pair's 44-unit band under the picture is gone on the Mac: its rows are the 图层 panel's, in the
-        // column (`LayersPanel`, LAYERS-SPEC §3).
+        // The pair's 44-unit band under the picture is gone on the Mac: its rows are the column's own, in the
+        // column (`LayersPage`, LAYERS-SPEC §16).
         let layers: CGFloat = 0
         let arranging = LayersStage.shared.arranging(frame.id)
         // the column is as wide as it was
@@ -75,6 +75,9 @@ extension DevelopWorkspace {
                 .transaction { if phase.moving { $0.animation = nil } }
                 // 普通版's 预览效果 in 导出 (`FilmLabExportPurposePreview`): the place's mock-up in the viewer's place; nothing otherwise.
                 .overlay { FilmLabExportPurposePreview(session: session, frame: frame, front: exporting) }
+                // 胶片对比 (`StockCompareStage`) is a window of its own (`StockCompareWindow`; the owner, 2026-12-26). The page
+                // only tells it whose photograph it shows (`StockCompareHost`), in a view of its own: nothing here is re-made.
+                .background { if let stockStrip { StockCompareHost(session: session, strip: stockStrip) } }
                 // Where an export's card lifts from (`FilmLabExportStage`: stored, not observed — nothing is drawn again).
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(FilmLabExportStage.space)) } action: {
                     FilmLabExportStage.shared.viewer = $0
@@ -203,8 +206,10 @@ extension DevelopWorkspace {
         let _ = TransitionMarks.mark("canvas.body")
         let _ = TransitionMarks.canvas(frame.id)
         #endif
-        // FilmLab: the canvas is laid out from the edit as the page shows it — 片边 and 日期后背 only in 导出 (`shownEdit`).
-        DevelopCanvas(frame: frame, edit: session.shownEdit, showsOriginal: original,
+        // FilmLab: the canvas is laid out from the edit as the page shows it — 片边 and 日期后背 only in 导出 (`shownEdit`),
+        // and Edit's crop where it is on the picture without its film (`canvasEdit`).
+        let shown = session.canvasEdit
+        DevelopCanvas(frame: frame, edit: shown, showsOriginal: original,
                       comparing: comparing, split: $split, initialZoom: opening.zoom,
                       developed: session.developed, progress: status.progress, piece: pieceMarks,
                       allowsOriginalHold: true, edgedEdit: session.edit, finishingComposition: finishing)
@@ -214,7 +219,7 @@ extension DevelopWorkspace {
             // of the frame (`ArrangeOverlay`).
             .id(arranging == nil ? "canvas" : "canvas.arranging")
             .overlay {
-                let aspect = CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: session.shownEdit, model: model,
+                let aspect = CGFloat(DevelopedFrameView.shownAspect(frame: frame, edit: shown, model: model,
                                                                     developed: session.developed))
                 if let arranging {
                     ArrangeOverlay(session: session, frame: frame, pick: arranging, aspect: aspect)
@@ -285,7 +290,7 @@ extension DevelopWorkspace {
         if opensBeforeSelection {
             guard pad != nil, id != frame.id, let target = model.library.frame(id) else { return }
             let edge = DevelopWorkspace.openingShowsFilmEdge(surface: navigation.surface, step: navigation.step)
-            let shown = OpenFrameSession.shownEdit(model.openSession(id)?.edit ?? target.edit, showsFilmEdge: edge)
+            let shown = OpenFrameSession.shownEdit(model.openSession(id)?.edit ?? target.edit, of: target, showsFilmEdge: edge)
             if OpenFrameSession.cachedCanvas(for: target, edit: shown, darkroom: model.darkroom) != nil {
                 switchFrame(to: id, opensEarly: false)
                 return
@@ -336,9 +341,12 @@ extension DevelopWorkspace {
         carried.decodeTool = navigation.decodeTool
         carried.effectsPage = effectsPage
         carried.panelFolded = navigation.panelFolded
+        LayersStage.shared.follow(from: session, to: model.library.frame(id))
         #if targetEnvironment(macCatalyst)
         if opensBeforeSelection, pad.current != id {
             let (strip, next) = carried.enter(id, model: model)
+            // Its mask picked before the page draws it (the page's own `arrived` finds it done).
+            LayersStage.shared.arrived(next)
             next.pendingOpeningStrip = strip
             carried.switchHold = DevelopSwitchHold(next)
             // A frame back from its last visit already shows its kept canvas (`enter`); asking its develop before the page
@@ -348,8 +356,8 @@ extension DevelopWorkspace {
         #endif
         // The Mac's strip is the window's browser (`MainWindowLayout`), not the filmstrip this page was
         // opened with: a picture clicked there is walked by these rows, whatever the carry was.
-        // The next frame is drawn as it is, not animated to: the 图层 panel's height (`layersHeight`'s animation) and
-        // the like move with a row or a layer, never with a change of picture — a page made again had none to animate.
+        // The next frame is drawn as it is, not animated to: the 蒙版 page's rows and the like move with a row or a mask,
+        // never with a change of picture — a page made again had none to animate.
         var still = Transaction()
         still.disablesAnimations = true
         withTransaction(still) { pad.select(id, carrying: carried, strip: macStripRows, remake: remake) }
@@ -357,14 +365,14 @@ extension DevelopWorkspace {
 
     /// Something on the page is held that lives in its views and must not go to the next frame: a control's drag (its
     /// value on the move is the view's, its writes bound to this frame's session), a tool's drag on the picture, a
-    /// field with the keys (a layer's name, a number), a popover of the mask tools or 人's menu, the crop, a sheet or
-    /// a cover, 摆放, the 图层 panel's question, Reset's question, Presets. Where one is, the page is made again for
+    /// field with the keys (a mask's name, a number), the list a mask is chosen from in its popover, the crop, a sheet or
+    /// a cover, 摆放, a picture asked for, Reset's question, Presets. Where one is, the page is made again for
     /// the next frame — what every change of frame did before 2.4.0 A2b — rather than kept.
     var pageHolds: Bool {
         let tools = MaskTools.shared, stage = LayersStage.shared
         return session.controlHeld || tools.dragging
             || MacKeyFocus.editingField != nil || MacKeyFocus.commitEditing != nil
-            || tools.popover || tools.combineOpen || tools.refineOpen != nil || MaskFinding.shared.peopleOpen
+            || tools.sources != nil
             || router.inlineCrop != nil || !router.sheets.isEmpty || router.cover != nil
             || stage.arranging != nil || stage.asking != nil || stage.refused != nil || stage.renaming != nil
             || asksReset || presets || missingPaste
@@ -494,16 +502,15 @@ extension DevelopWorkspace {
         TransitionMarks.mark("column.body")
         #endif
         // Edit has no tools band (DevelopInspectorParts.swift).
-        // 图层 under the histogram, pinned, in both modes (`LayersPanel`). A picture's row picked, the column is
-        // that picture's page and has no steps (the owner's decision 3); 摆放 takes the column whole.
+        // The way into the 蒙版 page is one row under the histogram, in both modes; on the page it is the way back
+        // (`LayersHead`), and the page is the rest of the column (`layersPageShown`). 摆放 takes the column whole, under the
+        // pictures' rows.
         let piece = session.layerPiece
         let arranging = LayersStage.shared.arranging(frame.id)
-        let picture = session.layerPick.isPicture
-        // A mask layer's page has no band either (MASKS-SPEC §5).
         // FilmLab: Develop has no tabs of its own (the mode row's 冲洗 · 导出 are its steps), so only Edit has a band.
-        let band = showsNavigationBand && !picture && maskPage == nil && arranging == nil && navigation.surface != .develop
+        let band = showsNavigationBand && !layersPageShown && arranging == nil && navigation.surface != .develop
         let tabs: CGFloat = !band ? 0 : typeSize.isAccessibilitySize ? 60 : 56
-        // FilmLab 导出 (the owner, 2026-11-24): the column is only how the photo leaves the app — no histogram, no 图层.
+        // FilmLab 导出 (the owner, 2026-11-24): the column is only how the photo leaves the app — no histogram, no 蒙版.
         // 个性化's too (2026-11-25).
         let export = exportColumnShown && arranging == nil
         modeSeen.note(filmLabMode)
@@ -518,13 +525,20 @@ extension DevelopWorkspace {
                 }
             }
             .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
-            // 普通版 (FilmLab): a single photograph has no 图层 row (its mask layers are 专业版's); a double or a pair keeps
-            // it, the way to its pictures.
+            // 普通版 (FilmLab): a single photograph has no 蒙版 row (its masks are 专业版's); a double or a pair keeps its own,
+            // the way to its pictures. Never greyed with the photograph's controls (`filmLabSourceControls`): the way back
+            // works with the original away too.
             Group {
                 if !export, !(FeatureFlags.simpleWindow && piece.isSingle) {
-                    LayersPanel(session: session, frame: frame).fixedSize(horizontal: false, vertical: true)
-                        .filmLabSourceControls(frame: frame.picture.fileURL, mode: filmLabMode)
-                        .filmLabColumnSection(.layers).filmLabModePart("layers")
+                    Group {
+                        if arranging == nil {
+                            LayersHead(session: session, open: layersPageShown, mode: filmLabMode)
+                        } else {
+                            VStack(spacing: 0) { LayerPictureRows(session: session, frame: frame); FoldRule() }
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .filmLabColumnSection(.layers).filmLabModePart("layers")
                 }
             }
             .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
@@ -538,11 +552,11 @@ extension DevelopWorkspace {
                         .filmLabSourceControls(frame: frame.picture.fileURL, mode: filmLabMode)
                 }
             }
-            // The panel takes the height the histogram, 图层 and the band leave (the layout's, not a number).
+            // The panel takes the height the histogram, the 蒙版 row and the band leave (the layout's, not a number).
             // A change of mode (the window's switch): the parts the two modes do not share slide and fade, towards the
             // side the switch moved, and the rest of the column stays (`FilmLabModeTransition.swift`; each mode's panel
             // says so itself in `columnPanel`). Not clipped here: a panel leaving keeps the place it had, which may be above
-            // this slot's new top (个性化 → 冲洗: the slot moves down under the histogram and 图层 at once), and clipped it
+            // this slot's new top (个性化 → 冲洗: the slot moves down under the histogram and the 蒙版 row at once), and clipped it
             // lost its top half while it faded (seen 2026-11-27). The column clips (`FilmLabModeColumn`); so do the
             // kept panel and 摆放, which are this slot's own.
             .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
@@ -556,6 +570,8 @@ extension DevelopWorkspace {
         .layerSheets(session: session, frame: frame)
         // 摆放 is of this picture and this mode: another frame, or Edit, closes it (Done).
         .onChange(of: frame.id) { _, _ in LayersStage.shared.arranging = nil }
+        // The photograph is on the page: its mask picked where the 蒙版 page is open on it, 胶片 where it is not.
+        .onChange(of: frame.id, initial: true) { _, _ in LayersStage.shared.arrived(session) }
         .onChange(of: navigation.surface) { _, _ in LayersStage.shared.arranging = nil }
     }
 
@@ -584,7 +600,10 @@ extension DevelopWorkspace {
         MacDevelopExport.ids(current: frame.id, model: model)
     }
 
-    /// The mask layer whose page the column is, in either mode (MASKS-SPEC §5): nil with 胶片 or a picture picked.
+    /// The column is the 蒙版 page, or a pair's or a double's pictures (`LayerRules.showsPage`), in 冲洗 or 二级调色.
+    private var layersPageShown: Bool { !exportColumnShown && session.showsLayersPage }
+
+    /// The mask layer picked on the 蒙版 page, in either mode (MASKS-SPEC §5): nil with 胶片 or a picture picked.
     private var maskPage: LocalLayer? {
         guard FeatureFlags.maskLayers, case .mask = LayerRules.page(session.layerPick, piece: session.layerPiece,
                                                                    mode: navigation.surface == .edit ? .edit : .develop,
@@ -602,7 +621,7 @@ extension DevelopWorkspace {
     /// photographs' and the rows'.
     private var watermarkKeysOn: Bool { watermarkPage != nil && session.watermarkSelected && columnShown }
 
-    /// 个性化's and 导出's column: theirs alone, whatever row of 图层 was picked in 冲洗 (the Mac's; the touch layout keeps
+    /// 个性化's and 导出's column: theirs alone, whatever mask was picked in 冲洗 (the Mac's; the touch layout keeps
     /// its own).
     private var exportColumnShown: Bool { finishing && !Self.edgeEverywhere }
 
@@ -615,7 +634,7 @@ extension DevelopWorkspace {
     }
 
     private var stockPanelShown: Bool {
-        !exportColumnShown && watermarkPage == nil && maskPage == nil && !session.layerPick.isPicture
+        !exportColumnShown && watermarkPage == nil && !layersPageShown
             && navigation.surface == .develop && navigation.step == .filmAndPaper && stockStrip != nil
     }
 
@@ -627,7 +646,16 @@ extension DevelopWorkspace {
                     if let stockStrip { stockColumn(stockStrip, activity: activity, visit: visit) }
                 }
                 .equatable()
-                .id(frame.id)
+                // **Kept across frames, not made again for each** (2026-12-22, the owner on an M1 Max: "主要解决下现在
+                // 渲染还有卡顿的问题"). With `.id(frame.id)` here (2.7.0) every change of photograph took the whole panel
+                // down and built it again — both grids' cards, Decode's sliders and their number fields — where 2.4.0
+                // A2b's page hands the kept panel the next frame's strip (`StockPreviewPanel`'s `onChange` of the strip,
+                // `FilmLabKeptStockPanel.Memory.modeArrival`). Measured in a parked check copy (Release, M1 Max, two
+                // developed A7R5 frames, the frame time lost in the first 0.6 s of a switch): 390-418 ms made again,
+                // 283-329 ms kept; with the column's panel left out altogether 150 ms. The window after each of seven
+                // switches and edits, read back by the app's own drawing, is the same to the pixel either way.
+                // A check copy's `--filmlab-perf-off stockpanelkeep` makes it again, for before and after in one binary.
+                .id(FilmLabPerfSwitch.off("stockpanelkeep") ? AnyHashable(frame.id) : AnyHashable(0))
                 .clipped()
             }
             .overlay(alignment: .topLeading) {
@@ -638,14 +666,19 @@ extension DevelopWorkspace {
                 }
             }
             .overlay(alignment: .topLeading) {
+                // The 蒙版 page steps in and out as a mode's panel does (`FilmLabModeMotion.step`).
                 Group { if !stockPanelShown && !showPersonalize { modeColumnPanel.filmLabColumnTag("modeColumnPanel") } }
                     .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: filmLabMode)
+                    .animation(FilmLabModeMotion.animation(reduce: reduceMotion), value: layersPageShown)
             }
     }
 
     private func stockColumn(_ stockStrip: StockStrip, activity: FilmLabStockPanelActivity, visit: Int) -> some View {
         let decode = decodeSection
         return VStack(spacing: 0) {
+            if session.edit.filmLocked, FeatureFlags.simpleWindow {
+                FilmLabJPEGBasics(session: session, state: $adjustState)
+            } else {
             GeometryReader { room in
                 ScrollViewReader { reader in
                 ScrollView(.vertical) {
@@ -661,9 +694,12 @@ extension DevelopWorkspace {
                 .task { await FilmLabSectionChecks.focus(in: reader) }
                 }
             }
+            }
             // Both editions share the piece's grain amount. A VStack reserves its foot; the scroll cannot cover it.
-            FilmLabLiveControls { FilmLabSimpleGrain(session: session) }
-                .filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain)
+            if !session.edit.filmLocked {   // a JPEG has no film to have a grain
+                FilmLabLiveControls { FilmLabSimpleGrain(session: session) }
+                    .filmLabColumnTag("simpleGrain").filmLabColumnSection(.grain)
+            }
         }
         .filmLabModeHeavyPart()
     }
@@ -682,27 +718,9 @@ extension DevelopWorkspace {
             .filmLabModeBlock("export").filmLabColumnSection(.fallback)
         } else if let mark = watermarkPage {
             WatermarkPage(session: session, placement: mark)
-        } else if let layer = maskPage {
-            MaskPage(session: session, layer: layer)
-        } else if session.layerPick.isPicture {
-            // A pair's frame or a double's exposure picked: its own page in Develop; in Edit nothing of its own,
-            // the tools standing down under the line that says so (`LayerPage.swift`).
-            if navigation.surface == .develop {
-                VStack(spacing: 0) {
-                    ScrollView(.vertical) {
-                        LayerPictureColumn(session: session, frame: frame, pick: session.layerPick)
-                            .frame(maxWidth: .infinity, alignment: .top)
-                    }
-                    .scrollIndicators(.hidden)
-                    FilmLabSimpleGrain(session: session)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    LayerStandsDown(session: session, name: LayerRules.summary(session.layerPick, in: LayerRules.rows(session.layerPiece, has: { _ in true })))
-                    FoldRule()
-                    columnAdjust.rowEnabled(false)
-                }
-            }
+        } else if layersPageShown {
+            LayersPage(session: session, frame: frame, grading: navigation.surface == .edit)
+                .filmLabModeBlock("layers")
         } else if navigation.surface == .develop {
             ScrollView(.vertical) {
                 VStack(spacing: 0) {
@@ -723,11 +741,11 @@ extension DevelopWorkspace {
     /// (`AdjustColumn`). The column's width and room no longer decide anything: it scrolls.
     private var columnAdjust: some View {
         // FilmLab 暗房 (design A): 二级调色's chip tabs over the column (`FilmLabGradeTabs`), each its part of it.
-        let tab = FilmLabGradeState.shared.tab
+        let tab = FilmLabGradeState.shared.shown(on: session)
         return VStack(spacing: 0) {
-            FilmLabGradeTabs()
+            FilmLabGradeTabs(session: session)
             if tab == .local {
-                FilmLabLocalHint()
+                FilmLabLocalHint(piece: session.layerPiece)
                 Spacer(minLength: 0)
             } else {
                 AdjustColumn(session: session, state: $adjustState, tools: { tab.shows($0) },
@@ -763,25 +781,26 @@ extension DevelopWorkspace {
                                 enabled: macPhotoKeysFree && browserNeighbour(1) != nil && !watermarkKeysOn) {
                 if let row = browserNeighbour(1) { MacDevelopOpening.open(row, store: MacLibraryUI.store(model)) { switchFrame(to: $0) } }
             }
-            // ↑ ↓ walk the 图层 panel's rows, and stop at its ends (LAYERS-SPEC §7): with the column put away
-            // there is no panel to walk, and a single frame has one row.
-            // 个性化 and 导出 have no 图层 panel to walk.
-            let layerKeys = macPhotoKeysFree && columnShown && !watermarkKeysOn && !finishing
-                && (!session.layerPiece.isSingle || (LayerRules.takesMasks(session.layerPiece) && !(session.maskLayers?.items.isEmpty ?? true))
-                    || !session.edit.watermarks.isEmpty)
-            HiddenKeyEquivalent(title: L("Previous Layer"), key: .upArrow, enabled: layerKeys) { stepLayer(-1) }
-            HiddenKeyEquivalent(title: L("Next Layer"), key: .downArrow, enabled: layerKeys) { stepLayer(1) }
-            // ⌫ removes the picked mask layer (MASKS-SPEC §8). Held against the Curve panel's Delete Point: that one is
-            // registered only while a curve point is chosen on 胶片's column, which is not on screen while a mask layer's
-            // page is, and this one only while a mask layer is picked; no field is being edited (`macPhotoKeysFree`
+            // ↑ ↓ walk the 蒙版 page's rows, and stop at its ends (LAYERS-SPEC §7): only where the page, or 摆放 with the
+            // pictures' rows over it, is on screen.
+            let pageKeys = macPhotoKeysFree && columnShown && !watermarkKeysOn && layersPageShown
+            HiddenKeyEquivalent(title: L("Previous Mask"), key: .upArrow, enabled: pageKeys) { stepLayer(-1) }
+            HiddenKeyEquivalent(title: L("Next Mask"), key: .downArrow, enabled: pageKeys) { stepLayer(1) }
+            // ⌫ removes the picked mask (MASKS-SPEC §8). Held against the Curve panel's Delete Point: that one is
+            // registered only while a curve point is chosen on the mode's own column, which is not on screen while the 蒙版
+            // page is, and this one only while a mask is picked there; no field is being edited (`macPhotoKeysFree`
             // reads `typing`, which a row being renamed sets).
-            // ⌫ also removes the chosen part first (MASKS-SPEC §8): with one chosen, that part; with none, the layer.
-            HiddenKeyEquivalent(title: watermarkPage != nil ? L("Delete Watermark") : maskTools.chosenPart != nil ? L("Remove") : L("Delete Layer"),
-                                key: .delete, enabled: macPhotoKeysFree && columnShown && (maskPage != nil || watermarkPage != nil)) {
+            // ⌫ also removes the chosen part first (MASKS-SPEC §8): with one chosen, that part; with none, the mask.
+            HiddenKeyEquivalent(title: watermarkPage != nil ? L("Delete Watermark") : maskTools.chosenPart != nil ? L("Remove") : L("Delete Mask"),
+                                key: .delete, enabled: macPhotoKeysFree && columnShown
+                                    && ((maskPage != nil && layersPageShown) || watermarkPage != nil)) {
                 // ⌫ with a watermark's row picked takes that watermark (one step; Undo brings it back).
                 if let mark = watermarkPage { session.removeWatermark(mark.id) } else { maskTools.delete(session) }
             }
             watermarkKeys
+            // Esc, the 蒙版 page's (LAYERS-SPEC §7): what is open or in the hand is put away first, then 返回. A pair's and a
+            // double's page the same. Not while 摆放 is open: it is left by its own Cancel or Done, and Esc would throw a move away.
+            maskKey(.putDown, enabled: pageKeys && LayersStage.shared.arranging(frame.id) == nil) { escape() }
             if FeatureFlags.maskLayers, LayerRules.takesMasks(session.layerPiece) { maskKeys }
         }
         if LayersStage.shared.arranging(frame.id) != nil {
@@ -811,25 +830,32 @@ extension DevelopWorkspace {
     }
 
     /// The mask tools' plain keys (MASKS-SPEC §8; `MaskKey`, whose specs `mac_shortcuts_selftest` holds): enabled under
-    /// `macPhotoKeysFree`'s conditions; `[` `]` `⇧[` `⇧]` only while 画笔 or 橡皮 is lit, `M` `⌥M` only with a mask layer
-    /// picked, Esc only while a tool is lit or its popover open.
+    /// `macPhotoKeysFree`'s conditions and not in 个性化 or 导出, which have no masks; `[` `]` `⇧[` `⇧]` only while 画笔 or
+    /// 橡皮 is lit, `M` `⌥M` and `E` only with a mask picked. `B` on the mode's own column opens the page with the brush for
+    /// a new mask; on the page it takes the brush up for the picked one.
     @ViewBuilder private var maskKeys: some View {
-        let free = macPhotoKeysFree && columnShown
+        let free = macPhotoKeysFree && columnShown && !exportColumnShown
         // The edit's layer: the moving one would make the whole page again at every move of a stroke, and the
         // chrome's at its press and lift (2.4.0 A1).
         let picked = free && session.maskPick.flatMap { session.maskLayers?[$0] } != nil
         let brush = free && maskTools.lit?.isBrush == true
         maskKey(.showMask, enabled: picked) { maskTools.alone = false; maskTools.held.toggle() }
         maskKey(.maskAlone, enabled: picked) { maskTools.alone.toggle() }
-        maskKey(.brush, enabled: free) { maskTools.light(.brush) }
-        maskKey(.eraser, enabled: free) { maskTools.light(.eraser) }
+        maskKey(.brush, enabled: free) {
+            if picked { maskTools.light(.brush) } else { LayersStage.shared.begin(.brush, on: session) }
+        }
+        maskKey(.eraser, enabled: picked) { maskTools.light(.eraser) }
         maskKey(.smaller, enabled: brush) { maskTools.step { $0.smaller() } }
         maskKey(.larger, enabled: brush) { maskTools.step { $0.larger() } }
         maskKey(.softer, enabled: brush) { maskTools.step { $0.softer() } }
         maskKey(.harder, enabled: brush) { maskTools.step { $0.harder() } }
-        maskKey(.putDown, enabled: free && (maskTools.lit != nil || maskTools.popover)) {
-            if maskTools.popover { maskTools.popover = false } else { maskTools.putDown() }
-        }
+    }
+
+    /// Esc on the 蒙版 page: the open list, the tool in the hand, then the page.
+    private func escape() {
+        if maskTools.sources != nil { maskTools.sources = nil }
+        else if maskTools.lit != nil { maskTools.putDown() }
+        else { LayersStage.shared.leave(session) }
     }
 
     private func maskKey(_ key: MaskKey, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -847,7 +873,7 @@ extension DevelopWorkspace {
             session.pick(row: next)
             stage.arranging = .init(frame: frame.id, pick: next)
         } else {
-            session.pick(row: LayerRules.step(session.layerPick, by: delta, in: rows))
+            session.pick(row: LayerRules.step(session.layerPick, by: delta, in: LayerRules.listed(rows)))
         }
     }
 

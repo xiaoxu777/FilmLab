@@ -42,7 +42,8 @@ extension OpenFrameSession {
         guard let image = developedCGImage ?? Self.keptDevelop(frame) else { neutralNote = L("The picture is still developing"); return }
         let size = CGSize(width: image.width, height: image.height)
         // Through Edit's crop of the finished picture, to the develop.
-        let onDevelop = edit.printCrop.isIdentity ? n : edit.printCrop.sourcePoint(forOutput: n, imageSize: size)
+        let crop = canvasEdit.printCrop
+        let onDevelop = crop.isIdentity ? n : crop.sourcePoint(forOutput: n, imageSize: size)
         switch target {
         case .print:
             guard let c = NeutralPick.sample(image, at: onDevelop),

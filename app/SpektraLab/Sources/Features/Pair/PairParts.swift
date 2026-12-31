@@ -149,7 +149,7 @@ enum PairWay {
                      model: AppServices) -> LibraryFrame.ID? {
         let router = model.router
         // Two photographs the library still has: a pair of the second frame alone is not what was asked for.
-        guard [first, second].allSatisfy({ model.library.frame($0).map { !$0.isComposite } ?? false }),
+        guard [first, second].allSatisfy({ model.library.frame($0)?.mayCombine ?? false }),
               let id = model.makePair(first, second, keepFilmEdge: keepFilmEdge, beginsWithFirst: beginsWithFirst) else {
             router.dismissAllSheets()
             return nil

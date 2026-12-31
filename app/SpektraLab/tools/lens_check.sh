@@ -18,7 +18,8 @@
 # Exit 0 when both runs pass. A run under a minute developed nothing (trap 26): read run1.log.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/lens-check-app"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/lens-check-app"; app=$(check_app_built "$here")
 keep=0; samples=""; adobe=0; only=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,15 +34,16 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder: a relative one is made absolute here (2026-11-14).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
 if [[ -z "$samples" ]]; then
   common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
   for c in "$here/../../RAW_decode_tests" "${common%/.git}/RAW_decode_tests"; do [[ -d "$c" ]] && { samples="$c"; break; }; done
 fi
-[[ -d "$samples" ]] || { echo "lens-check: SKIPPED: no RAW_decode_tests folder (give --samples)"; exit 2; }
+# Exit 3, which gate.py reports as NOT RUN (an incomplete tier): the frame and its lens profile are those samples' own.
+[[ -d "$samples" ]] || { echo "lens-check: NOT RUN: no RAW_decode_tests folder (give --samples)"; exit 3; }
 adobe_root="/Library/Application Support/Adobe/CameraRaw/LensProfiles/1.0"
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 mkdir -p "$here/build/tools"
 swiftc -O "$here/tools/capture_windows.swift" -o "$here/build/tools/capture_windows" 2> /dev/null || true
 swiftc -O "$here/tools/post_keys.swift" -o "$here/build/tools/post_keys" 2> /dev/null || true
@@ -80,7 +82,7 @@ front() {
 
 launch() {
   local log=$1; shift
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" "$@" > "$log" 2>&1 &
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" "$@" > "$log" 2>&1 &
   local pid=$!
   ( tail -n +1 -F "$log" 2>/dev/null | while IFS= read -r line; do
       case "$line" in

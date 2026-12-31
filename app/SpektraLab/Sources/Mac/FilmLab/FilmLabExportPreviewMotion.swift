@@ -158,7 +158,7 @@ struct FilmLabExportPreviewPixels: View {
         }
     }
 
-    private var picture: some View { Image(uiImage: image).resizable().aspectRatio(contentMode: .fit) }
+    private var picture: some View { Image(uiImage: DisplayPicture.drawn(image)).resizable().aspectRatio(contentMode: .fit) }
 }
 
 struct FilmLabExportPreviewFlight {

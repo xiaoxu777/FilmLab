@@ -2,10 +2,11 @@
 //  调整 · 曲线 · 颗粒·光晕 · 局部, a row of chips at the top of the grading column, each showing its part of the column.
 //
 //  调整 is Adjust's tools without the curve; 曲线 the curve alone, open; 颗粒·光晕 the film's effects (they moved here from
-//  导出 › 格式, `DevelopWorkspace.gradingHasEffects`), with 底片画幅 above the sliders; 局部 points at the 图层 panel over
-//  it, where a sky, a person, a subject, a brush or a gradient is added and picked — a picked mask layer's page takes
-//  the column, as before.
-//  The tab is kept across launches.
+//  导出 › 格式, `DevelopWorkspace.gradingHasEffects`), with 底片画幅 above the sliders; 局部 opens the 蒙版 page
+//  (`LayersStage.enter`), the same one as the 蒙版 row over the chips, whose 返回 leads back to the chip that was lit. It was
+//  a paragraph telling where to find the masks. A pair and a double take none, and it says so.
+//  The tab is kept while 二级调色 is on screen and from photograph to photograph; going into 二级调色 from another mode
+//  opens 调整 on the whole picture (`FilmLabGradeState.enter`; the owner, 2026-12-26).
 
 import SwiftUI
 
@@ -25,6 +26,11 @@ enum FilmLabGradeTab: String, CaseIterable, Identifiable {
     /// The tabs this build shows: the effects only where the grading column carries them.
     static var shown: [FilmLabGradeTab] {
         DevelopWorkspace.gradingHasEffects ? allCases : allCases.filter { $0 != .effects }
+    }
+
+    /// The tabs a photograph has: a JPEG has no film, so none of its grain and halation.
+    static func shown(on edit: FrameEdit) -> [FilmLabGradeTab] {
+        edit.filmLocked ? shown.filter { $0 != .effects } : shown
     }
 
     /// Which of Adjust's tools the tab shows.
@@ -55,19 +61,64 @@ final class FilmLabGradeState {
             ?? FilmLabPersonalizeCheck.gradeTab
             ?? UserDefaults.standard.string(forKey: Self.key).flatMap(FilmLabGradeTab.init(rawValue:)) ?? .adjust
     }
+
+    /// The tab the column shows: 局部 is a way to the 蒙版 page and no column of its own, except where there are no masks to
+    /// go to and it says why.
+    func shown(on session: OpenFrameSession) -> FilmLabGradeTab {
+        if tab == .effects, session.edit.filmLocked { return .adjust }
+        return tab == .local && LayerRules.takesMasks(session.layerPiece) ? .adjust : tab
+    }
+
+    /// The row the photograph in 二级调色 was on in the mode it came from, for that mode to get back (`leave`).
+    @ObservationIgnored private weak var leftSession: OpenFrameSession?
+    @ObservationIgnored private var leftPick: LayerPick?
+
+    /// **二级调色 entered from another mode** (the mode row, ⌘3, the library's 二级调色; the owner, 2026-12-26: "进入二级调色
+    /// 时应当默认先在总的调整界面"): the 调整 tab, and 胶片 picked, so the column is the whole picture's adjustments. Until
+    /// then it opened wherever it was left: the tab kept across launches (局部's hint, 曲线, 颗粒·光晕) and the row picked
+    /// last (a mask layer's own page, or a pair's frame with the tools standing down). Nothing is removed or changed
+    /// in the edit: a pick is page state. A check's launch that names a tab (`--filmlab-grade-tab`) keeps it.
+    /// Not called for a tab pressed inside 二级调色, nor for the next photograph opened while grading.
+    func enter(_ session: OpenFrameSession?) {
+        let first = FilmLabSectionChecks.gradeTab ?? FilmLabPersonalizeCheck.gradeTab ?? .adjust
+        if tab != first { tab = first }
+        guard let session else { return }
+        let pick = session.layerPick, whole = LayerRules.gradingEntry(pick)
+        // The 蒙版 page is left as 返回 leaves it (the tool put down with it), but moves with the mode and not by itself.
+        LayersStage.shared.close(session)
+        if whole != pick {
+            leftSession = session; leftPick = pick
+            LayersStage.shared.quietly { session.pick(row: whole) }
+        } else if leftSession !== session {
+            leftSession = nil; leftPick = nil
+        }
+    }
+
+    /// **二级调色 left for another mode of the same photograph**: the row it was on before comes back, unless another
+    /// was picked while grading (`LayerRules.gradingExit`), so 冲洗 → 二级调色 → 冲洗 keeps the pick as it always has.
+    func leave(_ session: OpenFrameSession?) {
+        defer { leftSession = nil; leftPick = nil }
+        guard let session, leftSession === session else { return }
+        let pick = session.layerPick, back = LayerRules.gradingExit(pick, left: leftPick)
+        if back != pick { LayersStage.shared.quietly { session.pick(row: back) } }
+    }
 }
 
-/// The chips, in a row under the 图层 panel, a hairline under them.
+/// The chips, in a row under the 蒙版 row, a hairline under them.
 struct FilmLabGradeTabs: View {
+    let session: OpenFrameSession
     static let height: CGFloat = 44
 
     var body: some View {
         let state = FilmLabGradeState.shared
+        let shown = state.shown(on: session)
         VStack(spacing: 0) {
             HStack(spacing: 5) {
-                ForEach(FilmLabGradeTab.shown) { t in
-                    let on = state.tab == t
-                    Button { state.tab = t } label: {
+                ForEach(FilmLabGradeTab.shown(on: session.edit)) { t in
+                    let on = shown == t
+                    Button {
+                        if t == .local, LayerRules.takesMasks(session.layerPiece) { LayersStage.shared.enter(session) } else { state.tab = t }
+                    } label: {
                         Text(t.title).font(Theme.Font.ui(12, on ? .semibold : .medium)).lineLimit(1)
                             .foregroundStyle(on ? Theme.onSelection : Theme.secondaryText)
                             .padding(.horizontal, 11).frame(height: 24)
@@ -93,7 +144,7 @@ struct FilmLabFilmFormatSection: View {
     let session: OpenFrameSession
     let frame: LibraryFrame
     @Environment(AppSettings.self) private var settings
-    @AppStorage("filmlab.grade.filmFormat.collapsed") private var folded = true
+    @KeptSetting("filmlab.grade.filmFormat.collapsed") private var folded = true
 
     private var isFolded: Bool { folded && !FilmLabPersonalizeCheck.gradeFormat }
 
@@ -145,19 +196,13 @@ struct FilmLabFilmFormatSection: View {
     }
 }
 
-/// 局部: where local adjustments are made — the 图层 panel over the column.
+/// 局部: where local adjustments are made — the 蒙版 page.
 struct FilmLabLocalHint: View {
+    let piece: LayerPiece
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "square.3.layers.3d.top.filled").font(.system(size: 15)).foregroundStyle(Theme.accent)
-                Text(L("Local adjustments are layers")).font(Theme.Font.ui(13, .semibold)).foregroundStyle(Theme.text)
-            }
-            Text(L("In Layers above, add Subject, Background or People, or paint one with the brush, a linear or a radial gradient. Pick the layer, and its own adjustments take this column."))
-                .font(Theme.Font.ui(12)).foregroundStyle(Theme.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Note(LayerRules.maskRefusal(piece) ?? "")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .accessibilityIdentifier("filmlab.grade.local.none")
     }
 }

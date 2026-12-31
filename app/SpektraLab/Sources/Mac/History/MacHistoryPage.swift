@@ -41,12 +41,8 @@ struct MacHistoryPage: View {
             page.attach(model, frameID)
             await page.load()
         }
-        .confirmationDialog(L("Clear this picture's history?"), isPresented: $confirmingClear, titleVisibility: .visible) {
-            Button(L("Clear History"), role: .destructive) { page.clear() }
-            Button(L("Cancel"), role: .cancel) {}
-        } message: {
-            Text(L("The edit stays as it is and becomes the history's Original. The steps before it are gone, for Undo too."))
-        }
+        // The sheet's slot is one (see the task above): a question asked about one picture is not left up for the next.
+        .onChange(of: frameID) { _, _ in confirmingClear = false }
         .accessibilityIdentifier("history.page")
     }
 
@@ -154,8 +150,11 @@ struct MacHistoryPage: View {
                 Note(L("The edit had changed since its last step, and is now the newest step. That step is no longer in the history."),
                      size: 12, color: Theme.danger).accessibilityIdentifier("history.gone")
             }
+            if confirmingClear { clearQuestion } else {
             HStack(spacing: 12) {
-                TextButton(title: L("Clear History…"), color: Theme.danger, font: Theme.Font.ui(14, .semibold)) { confirmingClear = true }
+                TextButton(title: L("Clear History…"), color: Theme.danger, font: Theme.Font.ui(14, .semibold)) {
+                    withAnimation(.easeOut(duration: 0.16)) { confirmingClear = true }
+                }
                     .rowEnabled(page.canClear(listing))
                     .disabled(!page.canClear(listing))
                     .accessibilityIdentifier("history.clear")
@@ -177,11 +176,50 @@ struct MacHistoryPage: View {
                 .disabled(!page.canGo(listing))
                 .accessibilityIdentifier("history.go")
             }
+            }
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
         .padding(.bottom, 16)
         .overlay(alignment: .top) { Rectangle().fill(Theme.wall).frame(height: 1) }
+    }
+}
+
+extension MacHistoryPage {
+    /// Clear History… asks first, as it always has — in the page's own foot, where the button was, and not in a dialog
+    /// over the sheet (2026-12-26: a sheet does not open another). The same question, the same words, the same two
+    /// answers; nothing is cleared until 清除历史 is pressed.
+    fileprivate var clearQuestion: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("Clear this picture's history?")).font(Theme.Font.ui(13.5, .semibold)).foregroundStyle(Theme.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Note(L("The edit stays as it is and becomes the history's Original. The steps before it are gone, for Undo too."), size: 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 12) {
+                Spacer(minLength: 8)
+                TextButton(title: L("Cancel"), color: Theme.secondaryText, font: Theme.Font.ui(14, .semibold)) {
+                    withAnimation(.easeOut(duration: 0.16)) { confirmingClear = false }
+                }
+                .accessibilityIdentifier("history.clear.cancel")
+                Button {
+                    page.clear()
+                    withAnimation(.easeOut(duration: 0.16)) { confirmingClear = false }
+                } label: {
+                    Text(L("Clear History")).font(Theme.Font.button).foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 20)
+                        .frame(height: 36)
+                        .background(Capsule().fill(Theme.danger))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(PressStyle(scale: 0.98))
+                .accessibilityIdentifier("history.clear.confirm")
+            }
+        }
+        .transition(.opacity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("history.clear.question")
     }
 }
 

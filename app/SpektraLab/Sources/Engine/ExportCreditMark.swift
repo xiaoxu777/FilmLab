@@ -84,6 +84,9 @@ enum ExportCreditMark {
         /// On the photograph, the tone the page decided from the frame's picture (`AppServices.creditMarkTone`), so the
         /// file and the page agree; nil: the file's own corner decides. On the paper the paper decides.
         var tone: Tone? = nil
+        /// The code alone, no line mark or words: on the paper beside 相机信息's bar (`ExportCameraCaption.arrange`),
+        /// whose words take the mark's place. Never a choice of its own.
+        var bareCode = false
     }
 
     // MARK: - the code
@@ -163,11 +166,18 @@ enum ExportCreditMark {
                  wordsAt: wordsAt, fontSize: fontSize, tracking: tracking, rule: rule, bleed: bleed)
         }
         let glyph = CGRect(x: 0, y: qz, width: q, height: q)
+        if mark.bareCode {
+            return made(width: 0, glyph: .zero, stroke: 0, wordsAt: nil, fontSize: 0, tracking: 0, rule: nil, style: .icon, words: "")
+        }
         switch mark.style {
         case .icon:
-            let gap = 3 * m
-            return made(width: q + gap, glyph: glyph, stroke: max(1.5, Double(m)), wordsAt: nil, fontSize: 0, tracking: 0,
-                        rule: nil, style: .icon, words: "")
+            // The owner, 2026-12-21, of the line mark beside the code: "两个方块，中间加个竖线都会好一些" — a hairline
+            // between the two squares, 80 % of their height, as far from each.
+            let gap = 4 * m
+            let ruleWidth = max(1, (0.6 * Double(m)).rounded())
+            let rule = CGRect(x: Double(q + gap), y: Double(qz) + 0.1 * qf, width: ruleWidth, height: 0.8 * qf)
+            return made(width: q + gap + Int(ruleWidth) + gap, glyph: glyph, stroke: max(1.5, Double(m)), wordsAt: nil, fontSize: 0,
+                        tracking: 0, rule: rule, style: .icon, words: "")
         case .signature, .edgePrint:
             // The owner's pick 3: the words' ink `wordsInk` (else `wordsFraction` of the code's side), centred on the code, in Futura's
             // condensed capitals tracked out; the line mark 1.22 times the words, on the same middle.
@@ -234,7 +244,7 @@ enum ExportCreditMark {
     /// `fileLong`: the whole file's long side in pixels, which sizes the code.
     static func place(_ mark: Mark, picture: CGRect, band: CGRect? = nil, tone: Tone? = nil, fileLong: Double) -> Placed? {
         guard !code.isEmpty, picture.width > 0, picture.height > 0 else { return nil }
-        let styles: [Style] = mark.style == .icon ? [.icon] : [mark.style, .icon]
+        let styles: [Style] = mark.style == .icon || mark.bareCode ? [.icon] : [mark.style, .icon]
         // On the paper: the code's right edge on the picture's, the row centred in the band.
         if mark.placement == .border, let band, band.height > 0, !brokenIgnoresBand {
             let m = module(forFileLong: fileLong)
@@ -294,7 +304,7 @@ enum ExportCreditMark {
     /// The mark's image, sRGB, 8 bits, premultiplied alpha, `plan.size` plus `plan.bleed` on every side: the same pixels
     /// the file and the page get. Transparent but for the ink, its shadow and the code's tile.
     static func plate(_ p: Plan) -> CGImage? {
-        var key = "\(p.style.rawValue)|\(p.module)|\(p.tone.rawValue)|\(p.shadow)|\(p.language ?? "")|\(p.words)|\(p.fontSize)|\(p.size.width)|\(p.wordsAt.map { "\($0.x),\($0.y)" } ?? "")"
+        var key = "\(p.style.rawValue)|\(p.glyph.width)|\(p.module)|\(p.tone.rawValue)|\(p.shadow)|\(p.language ?? "")|\(p.words)|\(p.fontSize)|\(p.size.width)|\(p.wordsAt.map { "\($0.x),\($0.y)" } ?? "")"
         #if CREDIT_MARK_SELFTEST
         key += "|\(broken?.rawValue ?? "")"
         #endif
@@ -320,7 +330,7 @@ enum ExportCreditMark {
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         ctx.setFillColor(inkColour)
         ctx.setStrokeColor(inkColour)
-        lineGlyph(ctx, in: up(p.glyph), stroke: CGFloat(p.stroke), ticks: p.style == .icon)
+        if p.glyph.width > 0 { lineGlyph(ctx, in: up(p.glyph), stroke: CGFloat(p.stroke), ticks: p.style == .icon) }
         if let at = p.wordsAt, !p.words.isEmpty {
             let line = Self.line(p.words, face: p.style == .edgePrint ? .edge : .text, size: p.fontSize, tracking: p.tracking,
                                  language: p.language, colour: inkColour)
@@ -502,7 +512,7 @@ enum ExportCreditMark {
     }
 
     /// A bitmap of `image`'s own layout where one can be made (`FinishedCut.context`'s order).
-    private static func context(like image: CGImage) -> CGContext? {
+    static func context(like image: CGImage) -> CGContext? {
         let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3)!
         let bits = image.bitsPerComponent
         let layouts: [UInt32] = [
@@ -520,7 +530,7 @@ enum ExportCreditMark {
 
     /// The picture's exact samples into `ctx`: a row copy where the layouts match (the border's sheet does the same,
     /// `ExportFrameSheet`), else Core Graphics at 1:1.
-    private static func copy(_ image: CGImage, into ctx: CGContext) {
+    static func copy(_ image: CGImage, into ctx: CGContext) {
         let pixelBytes = image.bitsPerPixel / 8
         let row = image.width * pixelBytes
         if ctx.bitmapInfo == image.bitmapInfo, ctx.bitsPerPixel == image.bitsPerPixel, image.bitsPerPixel % 8 == 0,
@@ -540,10 +550,15 @@ enum ExportCreditMark {
         #if CREDIT_MARK_SELFTEST
         if broken == .noHold { return }
         #endif
-        guard width > 0, height > 0, codes.count >= width * height, let plate = plate(placed.plan) else { return }
+        guard let plate = plate(placed.plan) else { return }
+        hold(&codes, width: width, height: height, subsample: subsample, plate: plate, rect: placed.plateRect)
+    }
+
+    /// The same for any image laid on the file at `r` (y down): 相机信息's caption holds its gain the same way.
+    static func hold(_ codes: inout Data, width: Int, height: Int, subsample: Int, plate: CGImage, rect r: CGRect) {
+        guard width > 0, height > 0, codes.count >= width * height else { return }
         let alpha = alphas(plate)
         let s = max(1, subsample)
-        let r = placed.plateRect
         let x0 = max(0, Int(r.minX) / s), x1 = min(width - 1, (Int(r.maxX) - 1) / s)
         let y0 = max(0, Int(r.minY) / s), y1 = min(height - 1, (Int(r.maxY) - 1) / s)
         guard x0 <= x1, y0 <= y1 else { return }

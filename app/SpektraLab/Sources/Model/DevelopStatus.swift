@@ -170,7 +170,7 @@ enum ChangeDescriber {
         if sceneLayers(old) != sceneLayers(new) {
             let before = Dictionary((old.layers?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let moved = (new.layers?.items ?? []).first { l in before[l.id].map { $0 != l } ?? false }
-            return moved.map { $0.name.isEmpty ? L("Layers") : $0.name } ?? L("Layers")
+            return moved.map { $0.name.isEmpty ? L("Masks") : $0.name } ?? L("Masks")
         }
         if baseMarks(old) != baseMarks(new) { return L("Watermark") }
         return ""

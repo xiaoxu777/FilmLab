@@ -1,4 +1,4 @@
-//  WatermarkPage.swift — a watermark layer's own page: the column under the 图层 panel while a watermark's row is
+//  WatermarkPage.swift — a watermark layer's own page: the column while a watermark is
 //  picked, the same in 冲洗 and 编辑 (PRD-8 §4.2).
 //
 //  From the top: **the mark** — the library's marks on the checkerboard, the placement's own lit; a click puts another
@@ -24,6 +24,13 @@ struct WatermarkPage: View {
 
     private var store: WatermarkStore { model.watermarks }
     private var gone: Bool { store.mark(placement.mark) == nil }
+
+    /// Settings › Watermarks, over the window.
+    static func openSettings(_ model: AppServices) {
+        model.router.dismissAllSheets()
+        SettingsRequest.next = .watermarks
+        model.router.show(.settings)
+    }
 
     @ViewBuilder var body: some View {
         if let embedded {
@@ -98,7 +105,7 @@ struct WatermarkPage: View {
                     .accessibilityLabel(mark.name)
                     .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
                 }
-                Button { WatermarkAddDisc.openSettings(model) } label: {
+                Button { Self.openSettings(model) } label: {
                     VStack(spacing: 2) {
                         Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold))
                         Text(L("Manage…")).font(Theme.Font.ui(10.5, .medium)).lineLimit(1).minimumScaleFactor(0.7)

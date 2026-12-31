@@ -516,7 +516,7 @@ struct FilmLabHomeView: View {
     /// 新建项目 / 导入: a dashed card beside 继续冲洗 — what goes where, and the two ways in (design A).
     private func newRollCard(_ store: any MacLibraryData) -> some View {
         VStack(spacing: MacMetric.pt(12)) {
-            Image(systemName: "sdcard").font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.accent)
+            Image(systemName: "sdcard").font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.secondaryText)
             Text(L("Start a new roll")).font(MacMetric.font(16, .semibold)).foregroundStyle(Theme.text)
             Text(L("Drop a card or folder")).font(MacMetric.font(13)).foregroundStyle(Theme.secondaryText)
             Text(verbatim: "RAW · DNG · JPEG").font(MacMetric.font(11.5)).foregroundStyle(Theme.dim)
@@ -696,9 +696,9 @@ private struct ProjectCard: View {
                         .transition(.opacity.animation(.easeOut(duration: 0.35)))
                 } else if info != nil {
                     Image(systemName: icon).font(.system(size: MacMetric.pt(28), weight: .light)).foregroundStyle(Theme.dim)
-                } else {
-                    ProgressView().scaleEffect(0.6)
                 }
+                // Still being read: the card's own plain ground, as the library's cells wait and as 继续冲洗's cover
+                // does (2026-12-26: this one span a wheel while that one showed an icon — two ways of waiting on one page).
             }
             .clipped()
             .overlay(alignment: .topLeading) {
@@ -764,10 +764,13 @@ private struct HomeContinueCard: View {
             Button(action: open) {
                 Rectangle().fill(Theme.card)
                     .overlay {
+                        // As a project card's cover waits and arrives (`ProjectCard.cover`): the plain ground while it is
+                        // read, the icon only for a project found to have no picture, the same fade in.
                         if let image = info?.cover {
                             Image(uiImage: image).resizable().scaledToFill()
                                 .opacity(FilmLabSourceStatus.shared.isOffline(source) ? 0.6 : 1)
-                        } else {
+                                .transition(.opacity.animation(.easeOut(duration: 0.35)))
+                        } else if info != nil {
                             Image(systemName: "photo.stack").font(.system(size: MacMetric.pt(26), weight: .light)).foregroundStyle(Theme.dim)
                         }
                     }
@@ -777,7 +780,8 @@ private struct HomeContinueCard: View {
             }
             .buttonStyle(PressScale())
             VStack(alignment: .leading, spacing: MacMetric.pt(6)) {
-                Text(L("Continue developing")).font(MacMetric.font(11.5, .semibold)).tracking(0.6).foregroundStyle(Theme.accent)
+                // A label, not an action: the card's one accent is 打开 (PAGES.md §4.1).
+                Text(L("Continue developing")).font(MacMetric.font(11.5, .semibold)).tracking(0.6).foregroundStyle(Theme.secondaryText)
                 HStack(spacing: MacMetric.pt(6)) {
                     Text(source.name).font(MacMetric.font(24, .bold)).foregroundStyle(Theme.text).lineLimit(2)
                     FilmLabSourceTag(source: source).fixedSize()

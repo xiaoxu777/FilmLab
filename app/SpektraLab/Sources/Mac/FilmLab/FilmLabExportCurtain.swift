@@ -119,7 +119,8 @@ private struct FilmLabExportLayout {
         let printH = size.height * 0.44
         maxBox = CGSize(width: min(printH * 1.5, size.width * 0.46), height: printH)
         let shown = FilmLabExportPrint.fit(min(1.5, max(0.9, aspect)), in: maxBox)
-        let lampH = u.pt(38) * k, gap = u.pt(34) * k
+        // The lamp stands 46 over the sheet (34 until 2026-12-26): room for its light to be seen falling.
+        let lampH = u.pt(38) * k, gap = u.pt(46) * k
         // Under the print: 28 to the line, 22 line, 9 bar, 12, 36 buttons.
         let below = u.pt(problems ? 129 : 107)
         let y = max(u.pt(24), (size.height - lampH - gap - shown.height - below) / 2)
@@ -156,6 +157,17 @@ private struct FilmLabExportScene: View {
     private var collapse: Double { Beat.ease(age(show.collapsedAt), 0.6) }
     private var leave: Double { Beat.ease(age(show.exitAt), Beat.ramp) }
     private var light: Double { intro * (1 - Beat.ease(age(show.endRampAt), Beat.ramp)) }
+    /// The enlarger's lamp, 0…1 (the owner, 2026-12-26: "导出的放大机动画缺失光打下来的效果"): on as the group settles,
+    /// down while a finished sheet leaves, up again on the sheet under it, so each print gets its own exposure.
+    /// A sheet that only dissolves (it failed) dims it half as far. Constant with motion reduced: nothing pulses.
+    private var lamp: Double {
+        let on = Beat.ease(min(t, show.collapsedAt ?? t) - Beat.lampOn, Beat.lampRamp)
+        guard !show.calm else { return on }
+        let away = show.flights.reduce(0.0) { low, f in
+            f.stillAt == nil ? max(low, Beat.lampAway(t - f.start, of: f.duration) * (f.fade ? 0.5 : 1)) : low
+        }
+        return on * (1 - Beat.lampDip * away)
+    }
     private var result: Double { age(show.endAt) >= 0.22 ? 1 : 0 }
     /// The exporting line and buttons leave with the light; the result's come in with the folder. Never both at once.
     private var controlsShown: Double {
@@ -214,21 +226,36 @@ private struct FilmLabExportScene: View {
     }
 
     private var apparatus: some View {
-        ZStack(alignment: .topLeading) {
-            RadialGradient(colors: [FilmLabExportMaterials.amber.opacity(0.055), .clear],
+        let glow = lamp
+        let amber = FilmLabExportMaterials.amber, warm = FilmLabExportMaterials.lampLight
+        // The light leaves the lamp just under its slit and has widened to the sheet where it lands.
+        let fallTop = l.lamp.maxY - u.pt(3), fallBottom = l.sheet.minY + u.pt(10)
+        let fallWidth = l.sheet.width * 0.96
+        return ZStack(alignment: .topLeading) {
+            // The room's safelight: constant.
+            RadialGradient(colors: [amber.opacity(0.055), .clear],
                            center: .top, startRadius: 0, endRadius: l.size.height)
-            // One feathered pool; the cone melts into it. No edge anywhere.
-            EllipticalGradient(stops: [.init(color: FilmLabExportMaterials.amber.opacity(0.11), location: 0),
-                                       .init(color: FilmLabExportMaterials.amber.opacity(0.06), location: 0.38),
-                                       .init(color: FilmLabExportMaterials.amber.opacity(0.018), location: 0.72),
+            // The baseboard: the safelight's share, and the lamp's pool round the sheet. Feathered; no edge anywhere.
+            EllipticalGradient(stops: [.init(color: amber.opacity(0.07 + 0.13 * glow), location: 0),
+                                       .init(color: amber.opacity(0.04 + 0.10 * glow), location: 0.42),
+                                       .init(color: amber.opacity(0.012 + 0.036 * glow), location: 0.74),
                                        .init(color: .clear, location: 1)], center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
                 .frame(width: max(l.sheet.width, l.sheet.height) * 2.3, height: l.sheet.height * 1.75).position(centre)
-            FilmLabExportCone().fill(LinearGradient(stops: [.init(color: FilmLabExportMaterials.amber.opacity(0.13), location: 0),
-                .init(color: FilmLabExportMaterials.amber.opacity(0.05), location: 0.45), .init(color: .clear, location: 1)],
-                startPoint: .top, endPoint: .bottom))
-                .frame(width: l.sheet.width * 1.1, height: l.sheet.midY - l.lamp.maxY)
-                .blur(radius: u.pt(12)).position(x: centre.x, y: (l.sheet.midY + l.lamp.maxY) / 2)
-            FilmLabExportLamp(units: u).frame(width: l.lamp.width, height: l.lamp.height)
+            // The light falling: warm, brightest at the lamp, melting into the pool. Blurred, so it has no side to see;
+            // the lamp and the sheet are drawn over its ends. Until 2026-12-26 this was 0.13 fading to 0.05 from the
+            // lamp to the sheet's middle: all but its first 34 points lay behind the sheet, and those were invisible.
+            FilmLabExportCone(top: min(0.6, u.pt(74) / fallWidth))
+                .fill(LinearGradient(stops: [.init(color: warm.opacity(0.62), location: 0),
+                                             .init(color: warm.opacity(0.34), location: 0.55),
+                                             .init(color: warm.opacity(0.22), location: 1)], startPoint: .top, endPoint: .bottom))
+                .frame(width: fallWidth, height: fallBottom - fallTop)
+                .blur(radius: u.pt(9)).opacity(glow)
+                .position(x: centre.x, y: (fallTop + fallBottom) / 2)
+            // The slit's own glow, under the lamp's lip.
+            EllipticalGradient(colors: [warm.opacity(0.42 * glow), .clear], center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
+                .frame(width: l.lamp.width * 1.15, height: l.lamp.height * 1.1)
+                .position(x: l.lamp.midX, y: l.lamp.maxY - u.pt(2))
+            FilmLabExportLamp(units: u, on: glow).frame(width: l.lamp.width, height: l.lamp.height)
                 .position(x: l.lamp.midX, y: l.lamp.midY)
             if let top = show.top {
                 let size = fitted(top)
@@ -242,12 +269,23 @@ private struct FilmLabExportScene: View {
                         .onAppear { show.mounted(next.id) }.id(next.id)
                 }
                 face(top)
+                    .overlay { sheetLight.opacity(glow) }
                     .mask { revealMask(size) }
                     .shadow(color: .black.opacity(0.12), radius: u.pt(4), y: u.pt(1))
                     .position(centre)
             }
         }
         .frame(width: l.size.width, height: l.size.height)
+    }
+
+    /// The lamp's light on the sheet itself: strongest under the lamp, falling off to the far corners. A dodge, so the
+    /// print is lit as paper is (its blacks stay black) and goes back to its safelight look when the lamp goes down.
+    private var sheetLight: some View {
+        EllipticalGradient(stops: [.init(color: FilmLabExportMaterials.sheetLight[0], location: 0),
+                                   .init(color: FilmLabExportMaterials.sheetLight[1], location: 0.55),
+                                   .init(color: FilmLabExportMaterials.sheetLight[2], location: 1)],
+                           center: UnitPoint(x: 0.5, y: 0), startRadiusFraction: 0, endRadiusFraction: 1.1)
+            .blendMode(.colorDodge)
     }
 
     private func edges(_ size: CGSize) -> some View {

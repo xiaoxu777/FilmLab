@@ -1,5 +1,8 @@
 # Mask layers in the 图层 panel: the design
 
+> **Since 2026-12-26 the masks are a page of their own: §16.** Where §2–§5, §7, §8 and §10 describe the 图层 card, the tool
+> row, the pill, the two popovers and their words, §16 is what runs. What a mask is and does (§4.1, §6, §11) stands.
+
 Status: **drawings and spec for the owner's approval. Nothing is built.** Date: 2026-11-12.
 Brief: `PRD/masks-2026-11-12/PRD-E-layers-and-masks-2026-11-12.md` (what the product does) and
 `rfc/RFC-052-layers-and-masks.md` (how it is computed, stored and checked). This file is how it looks and
@@ -49,7 +52,7 @@ the trailing inset are the 图层 panel's (LAYERS-SPEC §2). New:
 | part | measure | type and ink |
 |---|---|---|
 | head, trailing | three 22 discs (`Theme.card`), 6 apart: + − ⋯; ⋯ still 10 from the card's right | `plus`, `minus`, `ellipsis` 11 bold; − at 0.38 unless a mask layer is picked |
-| selection row | 36 high; three equal buttons 28 high, radius 7, `Theme.card`, 8 apart, 14 from the card's sides (108.3 wide in the narrowest column) | an 11 glyph, 6, the word at 12.5 medium `secondaryText`; 人 has `chevron.down` 8 bold `dim`, 11 from its right |
+| selection row | 36 high; four equal buttons 28 high, radius 7, `Theme.card`, 8 apart, 14 from the card's sides (79.3 wide in the narrowest column; three, 108.3 wide, before 天空 joined them on 2026-12-21) | an 11 glyph, 6, the word at 12.5 medium `secondaryText`, the word alone where the two do not fit (English Background, in the narrowest column); 人 has `chevron.down` 8 bold `dim`, 11 from its right |
 | tool row | 36 high; slots 30 × 28 laid from the card's right inset; a divider 0.5 × 20 `Theme.rule` with 6 on each side | glyph 13 medium `secondaryText`; lit: a 28 × 24 accent ground, radius 6, glyph `onSelection` |
 | tool pill | at the tool row's leading end, 24 high, capsule, `Theme.card`; only while a tool with settings or a join other than 加 is lit | `slider.horizontal.3` 10 semibold, the words 12 medium `text`, `chevron.down` 8 bold |
 | mask row | 30 high, capsule 28; the eye's slot and the thumbnail's as a picture's row | name 13 medium (semibold picked) |
@@ -109,8 +112,12 @@ A double exposure's eye is "alone" and is the page's state; the two never appear
 
 - **+** makes an empty layer, picked, in the stage of the mode in front. **−** removes the picked mask
   layer; it asks nothing and Undo restores.
-- **主体 · 背景 · 人** each make a new layer with that mask, picked (drawing 02). While it is looked for the
-  button reads 正在查找 with a spinner and keeps its width (drawing 16). 人 opens its menu (§6.4).
+- **主体 · 背景 · 人 · 天空** each make a new layer with that mask, picked (drawing 02). While it is looked for the
+  button reads 正在查找 with a spinner and keeps its width (drawing 16). 人 opens its menu (§6.4). 天空
+  (2026-12-21, the owner: "图层识别能不能做到也识别天空") is Vision's sky, its lake reflections and snowfields
+  cut away and its edges fitted to the photograph (`SubjectFinder.Sky`); "no sky" says so in the panel's foot
+  line and makes no layer; on a system whose Vision has no sky request it stands down from the launch. It is
+  also an entry of 组合蒙版's popover.
 - **A tool** is lit by a click and put down by a second click or Esc. With 胶片 picked, the first stroke or
   drag makes a new layer; with a mask layer picked, it joins that layer's mask as 加 unless 组合蒙版 set
   another join. 橡皮 is 画笔 with the join 减去: it has its own slot because it is the commonest correction.
@@ -248,7 +255,7 @@ was read, not run. Gradients have no plain key in M1: Capture One's `G` is this 
 |---|---|---|---|
 | the panel | 图层 | "3 个图层，选中渐变 1" | header; fold action as today |
 | + / − | 新建图层 / 删除图层 | | button; − dimmed says why by its state |
-| 主体 · 背景 · 人 | the word | 正在查找 while it looks | button; 人 opens a menu |
+| 主体 · 背景 · 人 · 天空 | the word | 正在查找 while it looks | button; 人 opens a menu |
 | a tool | its name | 已启用 when lit | button, selected when lit |
 | the tool's pill | "画笔，大小 120" | | opens its settings |
 | a mask row | its name | "场景，不透明度 60 %，已启用" | button, selected when picked; named actions for each item of its menu |
@@ -354,7 +361,7 @@ against the file for the ones this design leans on: 背景, 场景, 调整, 重�
 | `magic_brush` | 魔术画笔 | Magic Brush | future |
 | `heal` | 修复 | Heal | future |
 | `clone` | 仿制 | Clone | future |
-| `sky` | 天空 | Sky | future |
+| `sky` | 天空 | Sky | new (2026-12-21) |
 | `luma_range` | 亮度范围 | Luma Range | future |
 | `click_select` | 点选 | Click to Select | future |
 | `edge_radius` | 边缘半径 | Edge Radius | future |
@@ -531,3 +538,28 @@ are drawn in a taller window (900–936 units) so the page's last row is in view
   their shape only.
 - Not designed: masks on a pair's frame or a double's exposure (M2); 修复 and 仿制 on the picture (M3); 拷贝设置
   with layers (M2); a tablet's pressure.
+
+## 16. The 蒙版 page (方案 A, 2026-12-26)
+
+LAYERS-SPEC §16 has the way in, the way back and the keys. This is the page for a photograph's masks.
+
+**None yet:** 新建蒙版 and one list of names, each a whole row to press (`MaskSourceList`): 自动选出 — 主体, 天空, 背景, 人 (which
+unfolds into its people, §6.4) — and 自己画 — 画笔 `B`, 线性渐变, 径向渐变 — then 空白蒙版. A drawn one lights its tool with nothing
+made: the first stroke or drag makes the mask (§4.3), and a line says 「在照片上画。」 or 「在照片上拖动。」. Put down with
+nothing drawn, no mask is left behind.
+
+**With masks,** from the top: ＋ 新建蒙版 (the same list, in a popover under it); the masks, the newest first, each its
+picture, its name, its opacity when not 100, ⋯ while picked, its eye. Under the picked one, on the same ground, what it is made of
+(`MaskParts`) and 添加 · 减去 · 相交, each opening the same list to join from. Then 显示蒙版 `M`. Then the tool in the hand, if
+one is (`MaskToolBlock`): 画 | 擦掉, 画好了 with Esc beside it, 大小 · 硬度 · 流量. Then the picked mask's controls in one run
+(`MaskAdjustments`): its name with a reset, 调整在 冲洗前 | 冲洗后, the stage's sliders, 不透明度, 羽化, 反相. 羽化 shows the mask
+alone while it is dragged, as 完善蒙版…'s popover did.
+
+**Words.** 图层, 场景 and 成片 stay the model's (`LocalLayer`, `LayerStage`, the history's stored labels); on screen a mask
+layer is 蒙版, 场景 is 冲洗前 and 成片 is 冲洗后. A row does not say its stage: the picked mask's switch does. The history's
+"New Layer", "Delete Layer" and "Duplicate Layer" keep their keys, which edits on disk hold, and read 新建蒙版, 删除蒙版,
+复制蒙版.
+
+**Held by** `tools/masks_selftest.swift` and `tools/layers_selftest.swift`: when the column is the page, what it lists, what
+it opens on, whether it follows to the next photograph, that ↑ ↓ never leave it, and every word against its room in English
+and 简体中文.

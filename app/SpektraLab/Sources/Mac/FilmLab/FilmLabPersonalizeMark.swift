@@ -48,6 +48,7 @@ struct FilmLabMarkSection: View, Equatable {
     @State private var pickingFont = false
     @State private var textSeed = UUID()
     @State private var textTask: Task<Void, Never>?
+    @State private var focusing: Task<Void, Never>?
     @State private var textRequest = UUID()
     @State private var signing = false
     @State private var signatureTarget: WatermarkPlacement?
@@ -84,15 +85,19 @@ struct FilmLabMarkSection: View, Equatable {
                 if let p = displayedCurrent, displayedAnyOn {
                     if pro, marks.count > 1 || WatermarkGeometry.canAdd(to: edit.watermarks) { markChips(p) }
                     placeRow(p).id("watermark-controls")
+                    let shadow = Binding(get: { p.shadow }, set: { value in
+                        session.changeWatermark(p.id) { $0.shadow = value }
+                    })
                     HStack {
                         Text(L("Drop shadow")).font(Theme.Font.ui(13, .medium))
                         Spacer(minLength: 8)
-                        SpkToggle(isOn: Binding(get: { p.shadow }, set: { value in
-                            session.changeWatermark(p.id) { $0.shadow = value }
-                        }))
+                        SpkToggle(isOn: shadow)
                         .accessibilityLabel(L("Drop shadow"))
                         .accessibilityIdentifier("filmlab.personalize.mark.shadow")
                     }
+                    .frame(minHeight: 31)
+                    // The row's one thing to do, wherever it is clicked; nothing while an export holds the layers.
+                    .switchRow(shadow, enabled: !session.exportHolds())
                     .rowEnabled(!session.exportHolds()).disabled(session.exportHolds())
                     WatermarkPage(session: session, placement: p, embedded: pro ? .pro : .simple)
                         .padding(.horizontal, -16)
@@ -159,6 +164,20 @@ struct FilmLabMarkSection: View, Equatable {
 
     // MARK: the switch
 
+    /// The text field takes the keyboard when its section has unfolded and come to rest (0.55 s: `FilmLabSectionMotion`'s
+    /// spring and its tail), if it is still there. Taken in the turn of the press, the field became first responder as it was mounted — the input
+    /// session set up, the menu bar rebuilt for an editing field — and with the editor's own making that held the main
+    /// thread 100-190 ms before the unfolding drew a frame (FilmLab, 2026-12-26, the owner: 「加水印的那个菜单…展开的
+    /// 时候都没有丝滑的动画了」; 2.8.3 the same). A hand that has just clicked the switch is not on the keys yet.
+    private func focusFieldAfterUnfolding() {
+        focusing?.cancel()
+        focusing = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled, typing else { return }
+            textFocused = true
+        }
+    }
+
     private func setOn(_ on: Bool) {
         withAnimation(.easeOut(duration: 0.18)) {
             if on {
@@ -168,9 +187,10 @@ struct FilmLabMarkSection: View, Equatable {
                 } else if let mark = FilmLabTextMark.lastUsed(in: store) ?? store.marks.first {
                     use(mark)
                 } else {
-                    // An empty library: the text field first.
+                    // An empty library: the text field first. It takes the keyboard once the section has unfolded
+                    // (`focusFieldAfterUnfolding`), not in the turn of the press.
                     typing = true
-                    textFocused = true
+                    focusFieldAfterUnfolding()
                 }
             } else {
                 cancelText()

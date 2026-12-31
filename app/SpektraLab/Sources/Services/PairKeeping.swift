@@ -151,6 +151,8 @@ extension AppServices {
     @discardableResult
     func makePair(_ first: LibraryFrame.ID?, _ second: LibraryFrame.ID?, keepFilmEdge: Bool = false,
                   beginsWithFirst: Bool = false) -> LibraryFrame.ID? {
+        // Neither is a JPEG: a pair is film (`LibraryFrame.mayCombine`). Refused whole, not made of the other alone.
+        guard ![first, second].compactMap({ library.frame($0) }).contains(where: { FilmLabJPEG.barred($0.fileName) }) else { return nil }
         var made: PairStart
         if keepFilmEdge, let first {
             // From a half frame's Film Edge: the first hole is the half frame, as it was

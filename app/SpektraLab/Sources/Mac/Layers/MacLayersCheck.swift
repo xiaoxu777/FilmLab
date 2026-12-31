@@ -1,20 +1,25 @@
-//  MacLayersCheck.swift — the 图层 panel driven and checked in the running app (LAYERS-SPEC §11; traps 33, 34).
+//  MacLayersCheck.swift — the 蒙版 page and a composite's pictures driven and checked in the running app (LAYERS-SPEC §11; traps 33, 34).
 //
 //  Two things, both a debug build's:
 //
 //  **Drive steps** (`MacLayersDrive.steps`, beside `MacLibraryDriver`'s under `--mac-drive`): each calls what a
 //  click calls — 合成 on the chosen pictures, a row picked, an eye, Balance dragged, 摆放 opened, moved and
 //  closed, an exposure swapped, removed and filled, Export pressed — so the real window can be walked and
-//  captured (`--capture-window`). `layers.state` writes what the panel holds to the console.
+//  captured (`--capture-window`). `layers.state` writes what the page holds to the console.
 //
 //  **`--layers-check [--out DIR]`** (with `--library real --import DIR`, under a scratch `CFFIXED_USER_HOME`): a
 //  double made of two photographs in the order they were picked, opened as a page takes it, and walked:
 //    1. the order kept (R6, G1); the same photograph twice starts with its top flipped (G8);
-//    2. the panel's rows, Balance's place and the pick, read from the page's session as the panel reads them;
+//    2. the rows, Balance's place and the pick, read from the page's session as the 蒙版 page reads them;
 //    3. **the canvas against the export** (trap 33): the page's develop and the file Export writes, at one size;
 //    4. one exposure alone is another picture than the double, and the other's (R9, G3);
 //    5. 摆放: a drag develops, Done is one step of Undo, Cancel is none (R5, G6, G7);
 //    6. an emptied layer: the panel's refusal and the Export service's are the same words (R10, G2).
+//
+//  The page of 冲洗 and 二级调色 holds 片边 and 日期后背 back (the owner, 2026-11-24: seen in 导出, since 11-25 in 个性化
+//  too), so the steps that turn them on look at the page as those two show it (`OpenFrameSession.showsFilmEdge`): held
+//  back, the canvas is another picture than the file on purpose. Every picture is read once the page owes nothing
+//  (`caughtUp`): the develops of 摆放's Undo and Redo, still under way, used to be read as 漏光's.
 //  Exit 0 when every step did what it should. Trap 34's `batchExporting` is the 1.x app's; here an export reads
 //  the library's frame as it stands when its item is reached, and no step above runs under one.
 
@@ -53,6 +58,18 @@ enum MacLayersDrive {
         return [
             ("double.make", { actions.makeDouble(browser.picked(in: store.images), store: store, model: model) }),
             ("pair.make.picked", { actions.makePair(browser.picked(in: store.images), store: store, model: model) }),
+            // A double, a pair and a pair with an empty hole of the library's first two photographs, opened: no library page needed.
+            ("double.open", {
+                let two = model.library.photographs(oldestFirst: false).prefix(2).map(\.id)
+                if two.count == 2, let made = model.makeDouble(two[0], two[1]) { model.router.toDevelop(made) }
+            }),
+            ("pair.open", {
+                let two = model.library.photographs(oldestFirst: false).prefix(2).map(\.id)
+                if two.count == 2, let made = model.makePair(two[0], two[1]) { model.router.toDevelop(made) }
+            }),
+            ("pair.open.half", {
+                if let one = model.library.photographs(oldestFirst: false).first?.id, let made = model.makePair(one, nil) { model.router.toDevelop(made) }
+            }),
             // The second exposure's sheet: the first photograph that is not the one it began with, created.
             ("double.second", {
                 guard let first = actions.secondExposure?.first,
@@ -71,7 +88,34 @@ enum MacLayersDrive {
                 browser.click(store.images[i - 1].id, command: true, shift: false, in: store.images)
             }),
             pick(.film), pick(.exposure(.top)), pick(.exposure(.bottom)), pick(.frame(.left)), pick(.frame(.right)),
-            ("layers.fold", { DevelopPanelPrefs.shared.layersCollapsed.toggle() }),
+            // The entry row and 返回, as their clicks do it; the list a mask is chosen from; a brush for a new mask; Esc's tool.
+            ("layers.enter", { if let o = open(model) { stage.enter(o.session) } }),
+            ("layers.back", { if let o = open(model) { stage.leave(o.session) } }),
+            ("layers.new", { MaskTools.shared.sources = MaskTools.shared.sources == .new ? nil : .new }),
+            ("layers.join.subtract", { MaskTools.shared.sources = MaskTools.shared.sources == .join(.subtract) ? nil : .join(.subtract) }),
+            ("layers.brush", { if let o = open(model) { stage.begin(.brush, on: o.session) } }),
+            ("layers.tool.brush", { MaskTools.shared.light(.brush) }),
+            ("layers.tool.down", { MaskTools.shared.putDown() }),
+            ("layers.show", { MaskTools.shared.held.toggle() }),
+            // Three masks with no photograph asked for anything (a check copy's, never the owner's library): a brush, a
+            // gradient at 60 % and one switched off, the gradient picked.
+            ("layers.sample", {
+                guard let s = open(model)?.session, s.layerPiece.isSingle else { return }
+                s.change { $0.layers = nil }
+                s.makeLayer(.subject, parts: [.radial(MaskRadial(centre: MaskPoint(0.5, 0.45), rx: 0.22, ry: 0.3, feather: 0.4))], stage: .finished)
+                if let x = s.maskPick { s.setLayerOn(x, false) }
+                s.makeLayer(.gradient, parts: [.linear(MaskLinear(a: MaskPoint(0.5, 0.0), b: MaskPoint(0.5, 0.6))),
+                                               .radial(MaskRadial(centre: MaskPoint(0.5, 0.45), rx: 0.22, ry: 0.3, feather: 0.4), join: .subtract)], stage: .scene)
+                let mid = s.maskPick
+                if let x = mid { s.changeLayer(x) { $0.opacity = 0.6; $0.scene?.exposure = -0.7 } }
+                s.makeLayer(.brush, parts: [.linear(MaskLinear(a: MaskPoint(0.2, 0.8), b: MaskPoint(0.4, 0.6)))], stage: .scene)
+                if let x = mid { s.pick(row: .mask(x)) }
+            }),
+            ("layers.stage", {
+                guard let s = open(model)?.session, let l = s.pickedMaskLayer else { return }
+                s.switchStage(l.id, to: l.stage == .scene ? .finished : .scene)
+            }),
+            ("layers.clear", { open(model)?.session.change { $0.layers = nil } }),
             ("step.format", { open(model)?.session.pageNavigation.step = .format }),
             ("step.film", { open(model)?.session.pageNavigation.step = .filmAndPaper }),
             ("eye.top", { if let o = open(model) { model.showAlone(o.id, LayerRules.eyeTapped(.top, alone: o.session.alone)) } }),
@@ -108,7 +152,8 @@ enum MacLayersDrive {
                 guard let o = open(model) else { NSLog("layers state: no page"); return }
                 let has: (UUID) -> Bool = { model.library.frame($0) != nil }
                 let rows = LayerRules.rows(o.session.layerPiece, alone: o.session.alone, has: has)
-                NSLog("layers state: rows %@ picked %@ alone %@ balance %@ arranging %@ refusal %@ surface %@ undo %d",
+                NSLog("layers state: page %@ tool %@ masks %d rows %@ picked %@ alone %@ balance %@ arranging %@ refusal %@ surface %@ undo %d",
+                      o.session.showsLayersPage ? "open" : "-", MaskTools.shared.lit?.rawValue ?? "-", o.session.edit.layers?.items.count ?? 0,
                       rows.map { "\($0.pick.key)=\($0.name)\($0.shareText.map { " " + $0 } ?? "")\($0.isEmpty ? " (empty)" : "")" }.joined(separator: " | "),
                       o.session.layerPick.key, o.session.alone.map { "\($0)" } ?? "-",
                       o.session.double?.balance.map { String(format: "%.2f", $0) } ?? "-",
@@ -220,6 +265,7 @@ enum MacLayersCheck {
         }
 
         // 5. 摆放: a drag develops; Done is one step of Undo; Cancel is none.
+        await caughtUp(session, model)
         let before = session.developedCGImage
         let opened = model.library.frame(id)?.double?[.top]?.placement
         let stage = LayersStage.shared
@@ -236,7 +282,7 @@ enum MacLayersCheck {
         let undoable = session.canUndo
         session.releaseHistory()
         stage.arranging = nil
-        try? await Task.sleep(for: .milliseconds(2500))
+        await caughtUp(session, model)
         let moved = model.library.frame(id)?.double?[.top]?.placement
         let after = session.developedCGImage
         let changed = before.flatMap { b in after.map { difference($0, b).mean } } ?? 0
@@ -264,16 +310,15 @@ enum MacLayersCheck {
         // 5b. What a double shares with a photograph (gap G12): 漏光, 片边 with 日期后背, and Edit's crop each move
         // the page's picture, and the export is that picture.
         func agrees(_ name: String, _ file: String, develops: Bool = true, _ mutate: @escaping (inout FrameEdit) -> Void) async {
+            await caughtUp(session, model)
             let was = session.developedCGImage
-            let stamp = session.developed
             session.change(mutate)
             // Edit's crop asks for no develop: the canvas cuts the picture it has.
-            for _ in 0..<200 where develops && session.developed == stamp { try? await Task.sleep(for: .milliseconds(100)) }
-            try? await Task.sleep(for: .milliseconds(600))
+            guard await caughtUp(session, model) else { return step(name, false, "the page still owes a develop") }
             guard let now = session.developedCGImage, let was else { return step(name, false, "no picture") }
             let moved = difference(now, was).mean
             write(now, to: out.appendingPathComponent(file + "-canvas.png"))
-            let shape = DevelopedFrameView.shownAspect(frame: model.library.frame(id) ?? first, edit: session.edit, model: model, developed: session.developed)
+            let shape = DevelopedFrameView.shownAspect(frame: model.library.frame(id) ?? first, edit: session.canvasEdit, model: model, developed: session.developed)
             let edge = max(now.width, now.height)
             guard let exported = await exported(model, id, longEdge: edge, as: out.appendingPathComponent(file + "-export.png")) else {
                 return step(name, false, "the export did not land")
@@ -289,10 +334,14 @@ enum MacLayersCheck {
         if EngineFeatures.offers(.leaks) {
             await agrees("漏光 on a double (G12)", "leak") { $0.leak.kind = .band; $0.leak.amount = 1 }
         }
+        // As 个性化 and 导出 show it, and Edit's crop with 片边 still on: the crop is a part of the finished picture, film
+        // edge and all, and only a page that shows the edge has that picture to cut.
+        session.showsFilmEdge = true
         await agrees("片边 and 日期后背 on a double (G12)", "edge") { $0.filmEdge.active = true; $0.dateBack.active = true }
         await agrees("Edit's crop on a double (G12)", "crop", develops: false) { $0.printCrop.crop = CropRect(x: 0.25, y: 0.2, width: 0.5, height: 0.6) }
         session.change { $0.printCrop = .default; $0.filmEdge.active = false; $0.dateBack.active = false; $0.leak.kind = .off }
-        try? await Task.sleep(for: .milliseconds(1500))
+        session.showsFilmEdge = false
+        await caughtUp(session, model)
 
         // 6. An emptied layer: one refusal, the panel's and the exporter's.
         model.removeDouble(id, .top)
@@ -330,6 +379,19 @@ enum MacLayersCheck {
         for _ in 0..<600 {
             if session.developed != nil, session.developedCGImage != nil { return true }
             try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    /// The page's picture is of its edit as it stands: nothing owed, nothing queued or running, on three looks in a row
+    /// (a change asks for its develop a moment after it is made). False after two minutes.
+    @discardableResult
+    private static func caughtUp(_ session: OpenFrameSession, _ model: AppServices) async -> Bool {
+        var quiet = 0
+        for _ in 0..<1200 {
+            try? await Task.sleep(for: .milliseconds(100))
+            quiet = !session.isCatchingUp && model.scheduler.snapshots.isEmpty ? quiet + 1 : 0
+            if quiet == 3 { return true }
         }
         return false
     }

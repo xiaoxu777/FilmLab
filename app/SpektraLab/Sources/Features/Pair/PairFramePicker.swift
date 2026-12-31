@@ -33,15 +33,16 @@ struct PairFramePicker: View {
 
     @Environment(FrameCatalog.self) private var library
     /// The Library's own sort (its `···` menu).
-    @AppStorage(FrameCatalog.oldestFirstKey) private var oldestFirst = false
+    @KeptSetting(FrameCatalog.oldestFirstKey) private var oldestFirst = false
 
     var body: some View {
+        let photos = library.photographs(oldestFirst: oldestFirst), offered = photos.filter(\.mayCombine)
         VStack(spacing: 0) {
             SheetHeader(title: title, subtitle: subtitle, onClose: close)
             ScrollView {
                 // The library's own grid without the days: three columns, 2 pt apart, lazy.
                 LazyVGrid(columns: LibraryScreen.columns, spacing: Theme.Metric.gridGap) {
-                    ForEach(library.photographs(oldestFirst: oldestFirst)) { frame in
+                    ForEach(offered) { frame in
                         let isUsed = used.contains(frame.id)
                         LibraryTile(frame: frame)
                             .overlay {
@@ -60,7 +61,8 @@ struct PairFramePicker: View {
                             .accessibilityAddTraits(.isButton)
                     }
                 }
-                .padding(.bottom, 40)
+                if offered.count < photos.count { FilmLabJPEGLeftOut().padding(.top, 14) }
+                Color.clear.frame(height: 40)
             }
             .scrollIndicators(.hidden)
             .padding(.top, PairLayout.pickerGrid - SheetHeader.height(subtitle: true))

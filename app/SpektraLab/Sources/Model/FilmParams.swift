@@ -270,11 +270,16 @@ extension FilmParams {
     /// frame the page does not offer (Custom, a cine frame: a desktop edit's)
     /// is left as it is.
     func heldToItsPhoto(_ photo: PixelSize) -> FilmParams {
-        guard let frame = (FilmFrame.presets + [FilmFrame.max65]).first(where: { $0.id == filmFrame }),
-              photo.width > 0, photo.height > 0 else { return self }
+        guard let frame = heldFrame, photo.width > 0, photo.height > 0 else { return self }
         var p = self
         p.take(size: frame, photo: photo)
         return p
+    }
+
+    /// The frame these settings name, where its long edge is the photograph's shape to say (`heldToItsPhoto`): nil for
+    /// one that is left as it is, whose long edge is a number somebody set.
+    var heldFrame: FilmFrame? {
+        (FilmFrame.presets + [FilmFrame.max65]).first { $0.id == filmFrame }
     }
 }
 

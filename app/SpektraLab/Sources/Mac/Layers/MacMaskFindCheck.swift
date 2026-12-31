@@ -6,15 +6,18 @@
 //  **How far it reaches.** A find goes through what the buttons call (`MaskFinding.find`, `.openPeople`,
 //  `.choosePerson`, `.findAgain`, `.keepAsIs`), with Apple's Vision on this Mac on the frame's own file — a RAW's
 //  decode, with and without lens correction — so the request inside the Catalyst process, the rendition, the file, the
-//  layer act and its step are the app's. The popovers are opened by their own state (`MaskTools.combineOpen`,
-//  `.refineOpen`, `MaskFinding.peopleOpen`) and captured from the window server; their rows call the functions above.
-//  Clone Variant is pressed in the Image menu, as a person does. On A (the RAW) and B (`plain_bund.jpg`, a person):
+//  layer act and its step are the app's. The lists are opened by their own state (`MaskTools.sources`,
+//  `MaskFinding.peopleOpen`) and captured from the window server; their rows call the functions above.
+//  Clone Variant is `MacVariantActions.perform(.clone)`: its menu items and keys went from the interface in 2.6.0 (variants
+//  stay in the libraries that have them), so there is no menu to press. On A (the RAW) and B (`plain_bund.jpg`, a person):
 //
 //    - **unavailable**: a detector that is not there (`UnavailableDetector`): no layer, the buttons stand down with the
 //      reason, the foot's line;
 //    - **主体** in 场景 (冲洗) while it is looked for: 正在查找 (a slowed detector, captured for drawing 16), then 主体 1,
 //      picked, its file written, one step; Undo takes it, Redo brings the same file's name back;
 //    - **背景**: the same file, inverted; **背景 + 主体 covers the frame exactly** (their planes sum to 65,535 ± 1);
+//    - **天空** (2026-12-21), with stand-in skies so the frame need not have one: 天空 1, picked, its part 天空's, one step
+//      of Undo; a faint sky says "no sky" and makes no layer; a system without the request stands 天空 down and says so;
 //    - **canvas is export** for a found subject in each stage: block means (bar 3) and the mask's edge in the same
 //      place to a pixel of the smaller picture (the effect's region in both, every disagreeing pixel with an agreeing
 //      one beside it);
@@ -28,7 +31,7 @@
 //    - **RAW with lens correction on**: the found plane on the subject of the canvas as developed (Vision's subject of the
 //      canvas picture, IoU at ½), beside the same frame found with lens correction off;
 //    - **the files**: a missing file marks its row and the page and clears when it is back; *Clear Working Copies* and
-//      the launch's tidy lose none; Clone Variant (the Image menu) adopts A's file into its own folder; the clone removed
+//      the launch's tidy lose none; Clone Variant adopts A's file into its own folder; the clone removed
 //      takes its folder and leaves A's;
 //    - **kept** (run 2, on B): rows, names, opacity, stage and each found plane byte-equal after a relaunch, and an Undo
 //      of 主体 after it.
@@ -56,6 +59,18 @@ enum MacMaskFindCheck {
         func subject(_ image: CGImage) async throws -> FoundPicture? { try await Task.sleep(for: .seconds(seconds)); return try await inner.subject(image) }
         func persons(_ image: CGImage) async throws -> [FoundPicture] { try await Task.sleep(for: .seconds(seconds)); return try await inner.persons(image) }
         func people(_ image: CGImage) async throws -> FoundPicture? { try await inner.people(image) }
+    }
+
+    /// A sky that is the top `share` of the frame at `value` (a stand-in: A need not have a sky).
+    struct StandInSky: MaskDetector {
+        var share = 0.4, value: UInt8 = 255
+        func subject(_ image: CGImage) async throws -> FoundPicture? { nil }
+        func persons(_ image: CGImage) async throws -> [FoundPicture] { [] }
+        func people(_ image: CGImage) async throws -> FoundPicture? { nil }
+        func sky(_ image: CGImage) async throws -> FoundPicture? {
+            let w = image.width, h = image.height, top = Int(Double(h) * share)
+            return FoundPicture(width: w, height: h, bytes: (0..<(w * h)).map { $0 / w < top ? value : 0 })
+        }
     }
 
     struct FoundKept: Codable {
@@ -204,6 +219,7 @@ enum MacMaskFindCheck {
 
         await unavailable(r, s)
         await subjectAndBackground(m, r, s, a: a, capture: rule == nil)
+        await sky(m, r, s, a: a)
         if rule == nil { await canvasIsExport(m, r, a: a, out: out) }
         await combine(m, r, s: m.openSession(a.id) ?? s, a: a, capture: rule == nil)
         if rule == nil {
@@ -216,7 +232,7 @@ enum MacMaskFindCheck {
         if rule == nil { await keptRun1(m, r, b: b, out: out) }
         if let s = m.openSession(a.id) { s.change { $0.layers = nil } }
         if let was = lensAsFound { setLens(m, was) }
-        tools.putDown(); tools.held = false; tools.alone = false; tools.combineOpen = false; tools.refineOpen = nil
+        tools.putDown(); tools.held = false; tools.alone = false; tools.sources = nil
     }
 
     // MARK: unavailable
@@ -279,6 +295,48 @@ enum MacMaskFindCheck {
         var worst = 0
         for k in 0..<ps.count { worst = max(worst, abs(Int(ps[k]) + Int(pb[k]) - 65535)) }
         r.check(worst <= 1, "背景 + 主体 covers the frame exactly: the planes sum to 65,535 at every texel", "worst \(worst) counts over \(ps.count) texels")
+    }
+
+    // MARK: 天空
+
+    static func sky(_ m: AppServices, _ r: R, _ s: OpenFrameSession, a: LibraryFrame) async {
+        s.pick(row: .film)
+        await use(SubjectFinder(detector: StandInSky()), s)
+        let before = await MacMaskToolsCheck.steps(m, a.id)
+        let count = s.edit.layers?.items.count ?? 0
+        finding.find(.sky, session: s)
+        await landed()
+        let after = await MacMaskToolsCheck.steps(m, a.id)
+        if let id = s.layerPick.maskID, let layer = s.edit.layers?[id], let part = layer.parts.first, let asset = part.asset {
+            let onDisk = await fileExists(asset, in: a.id)
+            r.check(layer.name == MaskRules.name(.sky, among: s.edit.layers.map { l in LocalLayers(items: l.items.filter { $0.id != id }) })
+                    && part.found?.what == .sky && part.found?.detector == SubjectFinder.skyDetector && MaskRules.word(part) == L("Sky")
+                    && onDisk && after == before + 1 && (s.edit.layers?.items.count ?? 0) == count + 1,
+                    "天空: \(layer.name), picked, its part 天空's (\(MaskRules.word(part))), its file written, one step of Undo",
+                    "asset \(asset.prefix(8))…, on disk \(onDisk), steps \(before) → \(after)")
+            _ = s.undo(); await MacMasksCheck.pause(0.4)
+            r.check(s.edit.layers?[id] == nil, "天空: Undo takes the layer away")
+        } else { r.check(false, "天空: a layer landed", "foot \"\(s.maskNote ?? "")\"") }
+
+        s.maskNote = nil
+        await use(SubjectFinder(detector: StandInSky(value: 120)), s)
+        let faintCount = s.edit.layers?.items.count ?? 0
+        finding.find(.sky, session: s)
+        await landed()
+        r.check((s.edit.layers?.items.count ?? 0) == faintCount && s.maskNote == L("No sky was found in this photograph."),
+                "天空: a faint sky (0.47) is no sky: no layer, the foot says so", "foot \"\(s.maskNote ?? "")\"")
+
+        s.maskNote = nil
+        await use(SubjectFinder(detector: UnavailableDetector()), s)
+        finding.find(.sky, session: s)
+        await landed()
+        r.check(finding.unavailable[.sky] != nil && !finding.takes(.sky) && finding.unavailable[.subject] == nil
+                && s.maskNote == L("Finding the sky is not available on this Mac.") && (s.edit.layers?.items.count ?? 0) == faintCount,
+                "天空: a system without the sky request stands 天空 down alone, makes no layer, says so",
+                "reason \(finding.unavailable[.sky] ?? "nil"); foot \"\(s.maskNote ?? "")\"")
+        await use(SubjectFinder(), s)
+        s.maskNote = nil
+        s.pick(row: .film)
     }
 
     // MARK: canvas is export
@@ -406,9 +464,9 @@ enum MacMaskFindCheck {
         await landed()
         guard let id = s.layerPick.maskID, let background = await plane(s, id) else { return r.check(false, "组合蒙版: 背景 1") }
         if capture {
-            tools.combineOpen = true
+            tools.sources = .join(.subtract)
             await MacMasksCheck.captured("08-combine-masks")
-            tools.combineOpen = false
+            tools.sources = nil
             await MacMasksCheck.pause(0.5)
         }
         var results: [(String, Bool, String)] = []
@@ -418,7 +476,7 @@ enum MacMaskFindCheck {
             await landed()
             let parts = s.edit.layers?[id]?.parts ?? []
             guard (s.edit.layers?.items.count ?? 0) == count, parts.count == 2, parts[1].join == join, let p = await plane(s, id) else {
-                results.append((name, false, "parts \(parts.map { MaskRules.title($0) }), layers \(s.edit.layers?.items.count ?? 0)")); _ = s.undo(); continue
+                results.append((name, false, "parts \(parts.map { MaskRules.word($0.join) + " " + MaskRules.word($0) }), layers \(s.edit.layers?.items.count ?? 0)")); _ = s.undo(); continue
             }
             // What the fold makes of the two (RFC-052 §4.2, the products: `mask_fold`): 背景's plane a, 主体's k alone.
             var alone = LocalLayer(name: "k", stage: .scene, parts: [parts[1]])
@@ -440,44 +498,44 @@ enum MacMaskFindCheck {
         for (name, ok, detail) in results {
             r.check(ok, "组合蒙版 \(name) with 主体 onto 背景 1: one part joined with \(name), no new layer, the plane the fold of the two (加 ≈ the whole frame, 减去 ≈ 背景, 相交 ≈ nothing)", detail)
         }
-        // A drawn tool lit with a join: the pill says it, the part joins with it, until it is put down.
+        // A drawn tool lit with a join: the tool's words say it, the part joins with it, until it is put down.
         tools.light(.linear)
         tools.join = .subtract
-        let pill = MaskRules.pillLines(.linear, join: tools.join ?? .add, sizePixels: nil).first ?? ""
+        let words = MaskRules.title(.linear, join: tools.join ?? .add)
         MacMaskToolsCheck.gradient(s, a.id, .linear, from: MaskPoint(0.5, 0.2), to: MaskPoint(0.5, 0.5))
         let last = s.edit.layers?[id]?.parts.last
         tools.putDown()
-        r.check(pill.hasPrefix(MaskRules.word(.subtract)) && last?.kind == .linear && last?.join == .subtract && tools.join == nil,
-                "组合蒙版 then 线性渐变: the pill says \"\(pill)\", the drag joins with 减去, put down the join goes")
+        r.check(words.hasPrefix(MaskRules.word(.subtract)) && last?.kind == .linear && last?.join == .subtract && tools.join == nil,
+                "组合蒙版 then 线性渐变: the tool says \"\(words)\", the drag joins with 减去, put down the join goes")
         s.change { $0.layers = nil }
     }
 
-    // MARK: 完善蒙版…
+    // MARK: 羽化
 
     static func refine(_ m: AppServices, _ r: R, a: LibraryFrame) async {
         guard let s = m.openSession(a.id) else { return }
         s.pick(row: .film)
         finding.find(.subject, session: s)
         await landed()
-        guard let id = s.layerPick.maskID, let before = await plane(s, id) else { return r.check(false, "完善蒙版…: 主体 1") }
+        guard let id = s.layerPick.maskID, let before = await plane(s, id) else { return r.check(false, "羽化: 主体 1") }
         tools.alone = false
-        tools.refineOpen = .panel
-        let shown = await MacMasksCheck.until(10) { tools.alone && tools.aloneShown(s) }
-        await MacMasksCheck.captured("09-refine-mask")
-        // The drag with the popover open and the mask alone on the picture: what crashed (`MaskOverlay.render`'s copy).
+        // The drag with the mask alone on the picture, as the slider's press puts it: what crashed (`MaskOverlay.render`'s copy).
         let steps0 = await MacMaskToolsCheck.steps(m, a.id)
         s.beganLayer()
+        tools.beginRefining()
+        let shown = await MacMasksCheck.until(10) { tools.alone && tools.aloneShown(s) }
+        await MacMasksCheck.captured("09-feather")
         for v in stride(from: 0.002, through: 0.012, by: 0.002) { s.moveLayer(id) { $0.feather = v } }
         s.endedLayer()
+        tools.endRefining()
         await MacMasksCheck.pause(0.5)
         let steps1 = await MacMaskToolsCheck.steps(m, a.id)
         let after = await plane(s, id)
-        tools.refineOpen = nil
         let back = await MacMasksCheck.until(10) { !tools.alone }
-        r.check(shown && back, "完善蒙版…: the mask alone while it is open, the view as it was when it closes")
+        r.check(shown && back, "羽化: the mask alone while it is dragged, the view as it was when it is let go")
         r.check(steps1 == steps0 + 1 && s.edit.layers?[id]?.feather == 0.012 && after != nil && after! != before
                 && MaskRules.featherText(0.012) == "12",
-                "完善蒙版…: a 羽化 drag is one step and changes the plane; the pill says 12", "steps \(steps0) → \(steps1)")
+                "羽化: a drag is one step and changes the plane; the slider says 12", "steps \(steps0) → \(steps1)")
         s.change { $0.layers = nil }
     }
 
@@ -582,21 +640,20 @@ enum MacMaskFindCheck {
         await MacMasksCheck.pause(2)
         let gone = await FoundMaskFiles.shared.missing(assets(s))
         r.check(gone.isEmpty, "Clear Working Copies and the launch's tidy lose no found mask", "\(assets(s).count) named, \(gone.count) missing")
-        // Clone Variant from the Image menu: its page adopts A's file into the clone's own folder.
+        // Clone Variant on a catalog's cell: its page adopts A's file into the clone's own folder.
         await m.history.drained()
-        // Clone Variant, through the Image menu on a catalog's cell (`cloneThroughMenu`).
-        await cloneThroughMenu(m, r, picture: picture, out: out)
+        await cloneVariant(m, r, picture: picture, out: out)
         guard let back = await MacMasksCheck.develop(m, a.id) else { return }
         back.change { $0.layers = nil }
     }
 
-    // MARK: Clone Variant through the Image menu
+    // MARK: Clone Variant
 
     /// A catalog made as `variant_check` makes one (`newCatalog`, `addFolder`) of a copy of B's picture; its cell's frame
-    /// opened in 冲洗, 主体 found; then the Image menu's Clone Variant pressed as a person presses it, on the open frame's
-    /// cell (`MacVariantActions.menuCells` → `store.newVariant`): the clone names the file, and its page adopts it into
-    /// the clone's own folder; the clone removed takes its folder and leaves the original's file.
-    static func cloneThroughMenu(_ m: AppServices, _ r: R, picture: URL?, out: URL) async {
+    /// opened in 冲洗, 主体 found; then Clone Variant on the open frame's cell (`MacVariantActions.menuCells`,
+    /// `.perform(.clone)` → `store.newVariant`: what the Image menu's item called until 2.6.0 took it from the
+    /// interface): the clone names the file, and its page adopts it into the clone's own folder; the clone removed takes its folder and leaves the original's file.
+    static func cloneVariant(_ m: AppServices, _ r: R, picture: URL?, out: URL) async {
         let store = m.macLibrary, fm = FileManager.default
         guard let picture else { return r.check(false, "Clone Variant: B's picture to put in a catalog") }
         await store.start()
@@ -624,19 +681,19 @@ enum MacMaskFindCheck {
         await m.history.drained()
         let before = Set(m.library.frames.map(\.id))
         let cells = MacVariantActions.menuCells(m)
-        let pressed = await MacVariantActsCheck.press(L("Clone Variant"))
+        MacVariantActions.shared.perform(.clone, cells, model: m)
         _ = await MacMasksCheck.until(20) { Set(m.library.frames.map(\.id)).subtracting(before).count == 1 && !MacVariantActions.shared.busy }
         guard let clone = Set(m.library.frames.map(\.id)).subtracting(before).first else {
-            return r.check(false, "Clone Variant from the Image menu makes a frame",
-                           "pressed \(pressed), the menu's cells \(cells.count), refusal \(MacVariantActions.refusal(.clone, cells, model: m) ?? "none")")
+            return r.check(false, "Clone Variant makes a frame",
+                           "the page's cells \(cells.count), refusal \(MacVariantActions.refusal(.clone, cells, model: m) ?? "none")")
         }
         let carried = FoundMaskKeeping.assets(m.library.frame(clone)?.edit ?? .default)
         _ = await MacMasksCheck.develop(m, clone)
         await MacMasksCheck.pause(1)
         let adopted = await fileExists(asset, in: clone)
-        r.check(pressed && carried.contains(asset) && adopted,
-                "Clone Variant (the Image menu, a catalog's cell): the clone's 主体 names the file, and its page adopts it into the clone's own folder",
-                "the menu's cells \(cells.count); carried \(carried.contains(asset)), in the clone's folder \(adopted)")
+        r.check(carried.contains(asset) && adopted,
+                "Clone Variant (a catalog's cell): the clone's 主体 names the file, and its page adopts it into the clone's own folder",
+                "the page's cells \(cells.count); carried \(carried.contains(asset)), in the clone's folder \(adopted)")
         m.router.toLibrary()
         await MacMasksCheck.pause(1.5)
         m.remove([clone])

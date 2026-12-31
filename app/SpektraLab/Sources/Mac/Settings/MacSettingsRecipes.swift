@@ -59,7 +59,8 @@ struct MacSettingsRecipes: View {
         let selected = recipe.id == current?.id
         return MacSettingsRow(label: recipe.name, detail: RecipeWords.makes(recipe), last: last) {
             if isTicked {
-                Text(L("Default", as: "recipe")).font(MacMetric.font(12, .medium)).foregroundStyle(Theme.accent)
+                // Which one it is, not something to do: 设为默认 beside another is the action (2026-12-26).
+                Text(L("Default", as: "recipe")).font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
             } else if selected {
                 Button(L("Set as default")) { settings.recipe = recipe }
                     .buttonStyle(MacSettingsButtonStyle())

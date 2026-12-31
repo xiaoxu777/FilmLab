@@ -112,9 +112,11 @@ final class Layer2Copies {
         cut.crop = CropRect(x: box.box.minX / g.canvasMM.width, y: box.box.minY / g.canvasMM.height,
                             width: box.box.width / g.canvasMM.width, height: box.box.height / g.canvasMM.height)
         cut.angle = box.tilt
+        // Edit's crop is of the picture with its film: here it lies where it does on the gate's part (`HeldEdgePlace`).
+        let crop = model.heldEdgePlace(frame, edit: frame.edit, bare: film.framing)?.onBare(frame.edit.printCrop) ?? frame.edit.printCrop
         return FrameThumbnail.Source(picture: unmarkedStripCopy(frame) ?? developed.picture,
                                      size: CGSize(width: developed.size.width, height: developed.size.height),
-                                     geometry: cut, printCrop: frame.edit.printCrop)
+                                     geometry: cut, printCrop: crop)
     }
 
     private func reusableStripDevelop(_ frame: LibraryFrame, model: AppServices) -> Bool {

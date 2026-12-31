@@ -6,7 +6,8 @@
 //
 //  Redone 2026-11-24 (the owner: "左侧栏设计逻辑有问题。导出按钮应该在最下面。左侧预设按钮并没有做到预设本身的便利性，用户
 //  不会去看这些小方块。视觉上就要对"). The column, top to bottom:
-//  - `.presets`: what the photo is for — one card per saved recipe (`RecipeChips(cards:)`), the main choice here;
+//  - `.presets`: what the photo is for — a list, 普通版's places or 专业版's saved recipes (`FilmLabExportList`), the
+//    main choice here;
 //  - `.details`: 文件 (format, quality, size, colour; folded, the preset set them) and 存到;
 //  - `FilmLabExportFooter`, outside the column's scroll: what will be made and where, over the one amber 导出.
 //  2026-11-25 ("导出界面只做导出"): the film edge, the date back and the watermark are 个性化's, the mode before this one
@@ -96,7 +97,8 @@ enum FilmLabExportRecipe {
         if mark > 0 { words.append(L("Watermark")) }
         guard !words.isEmpty else { return nil }
         let some = ids.count > 1 && [edge, date, mark].contains { $0 > 0 && $0 < ids.count }
-        let list = words.joined(separator: Fmt.dot)
+        // A list in words, as a sentence lists ("带片边、日期"): no "·" between them (2026-12-26).
+        let list = words.joined(separator: L(", ", as: "a list"))
         return some ? L("Some with \(list)") : L("With \(list)", as: "the export carries")
     }
 
@@ -150,9 +152,52 @@ final class FilmLabFrameBorderSettings {
             var border = current
             // 导出's FilmLab mark on the paper widens the bottom edge for it (`ExportFrameLayout.make`).
             border.markBand = FilmLabCreditMarkSettings.shared.reservesBand ? true : nil
+            // 相机信息's bar or caption widens it too (`ExportCaptionMetrics.band`).
+            border.captionBand = FilmLabCameraCaptionSettings.shared.bandLayout
             result.frame = border
         }
         return result
+    }
+}
+
+/// Said where a choice that goes on the border is made while there is no border (相机信息's 一行 / 居中 / 画廊标签, the
+/// FilmLab mark's 白边): what happens instead, and the border turned on in one click. The owner, 2026-12-26: 「相机信息选
+/// 居中时，提示要用白边的信息不明显」 — it was a grey line at the section's foot, under the chips. The border's own
+/// section is left folded as it is: the picture shows the border arrive, and the choice just made stays under the hand.
+struct FilmLabBorderNeeded: View {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(Theme.Font.ui(12, .semibold)).foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            Text(L("Needs Border All Around. Without it, this goes on the photo."))
+                .font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                // As the border's own switch turns it on: the canvas grows its sheet on the same curve.
+                withAnimation(reduce || FilmLabExportPreviewMotion.calmCheck ? FilmLabExportPreviewMotion.crossfade : FilmLabExportPreviewMotion.near) {
+                    FilmLabFrameBorderSettings.shared.choice.enabled = true
+                }
+            } label: {
+                Text(L("Turn On", as: "a setting"))
+                    .font(Theme.Font.ui(12, .semibold)).foregroundStyle(Theme.onSelection).lineLimit(1).fixedSize()
+                    .padding(.horizontal, 10).frame(height: 24)
+                    .background(Theme.accent, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(PressStyle())
+            .help(L("Turn on Border All Around"))
+            .accessibilityLabel(L("Turn on Border All Around"))
+            .accessibilityIdentifier("filmlab.export.borderNeeded.on")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.accent.opacity(0.45), lineWidth: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("filmlab.export.borderNeeded")
     }
 }
 
@@ -168,7 +213,7 @@ struct FilmLabFrameBorderSection: View {
             }
         }
     }
-    @AppStorage("filmlab.export.fold.frame") private var folded = true
+    @KeptSetting("filmlab.export.fold.frame") private var folded = true
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var custom = false
     private var settings: FilmLabFrameBorderSettings { .shared }
@@ -184,31 +229,39 @@ struct FilmLabFrameBorderSection: View {
             FilmLabSectionHeader(title: L("Border All Around"), folded: folded, id: "export.frame",
                                  value: folded ? summary : (frame.enabled ? "\(frame.percent)%" : nil),
                                  toggleFold: { folded.toggle() }) {
-                Toggle(L("Border All Around"), isOn: Binding(get: { frame.enabled }, set: { on in
+                FilmLabExportSwitch(label: L("Border All Around"), isOn: Binding(get: { frame.enabled }, set: { on in
                     settings.choice.enabled = on
                     if on { folded = false }
                 }))
-                    .toggleStyle(.switch).controlSize(.small).labelsHidden()
                     .accessibilityIdentifier("filmlab.export.frame")
             }
             FilmLabFold(open: !folded) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L("Same width on all four sides. Nothing is cropped."))
-                        .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                // No note (the owner, 2026-12-26: 「注释太啰嗦了」): the name says it, and the picture shows it.
+                // Each choice under its name (`FilmLabExportChoiceLabel`).
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                     if frame.enabled {
-                        SegmentedSwitch(options: pro ? Width.allCases : [.thin, .medium, .wide],
-                                        selection: Binding(get: { width }, set: { picked in
-                                            custom = picked == .custom
-                                            if !custom { settings.choice.percent = picked.rawValue }
-                                        }), title: \.title, height: 36, track: Theme.card)
+                        GridRow {
+                            FilmLabExportChoiceLabel(L("Width"))
+                            SegmentedSwitch(options: pro ? Width.allCases : [.thin, .medium, .wide],
+                                            selection: Binding(get: { width }, set: { picked in
+                                                custom = picked == .custom
+                                                if !custom { settings.choice.percent = picked.rawValue }
+                                            }), title: \.title, height: 30, track: Theme.card)
+                        }
                         if pro, width == .custom {
-                            Stepper(value: Binding(get: { frame.percent }, set: { custom = true; settings.choice.percent = $0 }),
-                                    in: 1...25) { Text("\(frame.percent)%").monospacedDigit() }
+                            GridRow {
+                                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                                Stepper(value: Binding(get: { frame.percent }, set: { custom = true; settings.choice.percent = $0 }),
+                                        in: 1...25) { Text("\(frame.percent)%").monospacedDigit() }
+                            }
                         }
                         // The owner, 2026-12-09: "两种模式都能选黑白". As large as the widths.
                         if FilmLabFrameBorderSettings.offersBlack {
-                            SegmentedSwitch(options: ExportRecipe.FrameBorder.Colour.allCases, selection: $settings.choice.colour,
-                                            title: { $0 == .black ? L("Black") : L("White") }, height: 36, track: Theme.card)
+                            GridRow {
+                                FilmLabExportChoiceLabel(L("Colour", as: "a border's"))
+                                SegmentedSwitch(options: ExportRecipe.FrameBorder.Colour.allCases, selection: $settings.choice.colour,
+                                                title: { $0 == .black ? L("Black") : L("White") }, height: 30, track: Theme.card)
+                            }
                         }
                     }
                 }
@@ -298,6 +351,7 @@ struct ExportModeSection: View {
 
     @Environment(AppSettings.self) private var settings
     @Environment(ExportRecipeStore.self) private var recipes
+    @Environment(AppServices.self) private var model
 
     private var ui: FilmLabExportUI { .shared }
 
@@ -315,9 +369,9 @@ struct ExportModeSection: View {
     }
 
     /// The sections fold like 冲洗's, each saying what it is set to in its header. 文件 starts folded: the preset set it.
-    @AppStorage("filmlab.export.fold.presets") private var presetsFolded = false
-    @AppStorage("filmlab.export.fold.file2") private var fileFolded = true
-    @AppStorage("filmlab.export.fold.save") private var saveFolded = false
+    @KeptSetting("filmlab.export.fold.presets") private var presetsFolded = false
+    @KeptSetting("filmlab.export.fold.file2") private var fileFolded = true
+    @KeptSetting("filmlab.export.fold.save") private var saveFolded = false
 
     var body: some View {
         switch part {
@@ -342,8 +396,8 @@ struct ExportModeSection: View {
                     FilmLabExportPurposeCards(frameIDs: frameIDs)
                         .padding(.top, 2).padding(.bottom, 10)
                 } else {
-                    RecipeChips(recipe: recipe, admit: { ExportRecipe.opening($0) }, wraps: true, cards: true)
-                        .padding(.top, 2).padding(.bottom, 14)
+                    RecipeChips(recipe: recipe, admit: { ExportRecipe.opening($0) }, wraps: true, list: true)
+                        .padding(.top, 2).padding(.bottom, 10)
                 }
             }
         }
@@ -363,38 +417,21 @@ struct ExportModeSection: View {
         let simple = FeatureFlags.simpleWindow
         return VStack(alignment: .leading, spacing: 0) {
             if !simple {
+                // Folded, the header says the file, as every section's says its own; open, its rows do, and the foot.
                 WithExportProfile(recipe: r, ids: frameIDs) { colour in
                     FilmLabSectionHeader(title: L("File"), folded: fileFolded, id: "export.file",
-                                         value: FilmLabExportRecipe.specs(r, colour: colour)) { fileFolded.toggle() }
+                                         value: fileFolded ? FilmLabExportRecipe.specs(r, colour: colour) : nil) { fileFolded.toggle() }
                 }
                 FilmLabFold(open: !fileFolded) {
-                    VStack(spacing: 0) {
-                        ExportRow(label: L("Format"), height: 42) { FormatSwitch(recipe: recipe) }.modifier(Separated())
-                        QualitySliderRow(recipe: recipe).modifier(Separated())
-                        ExportRow(label: L("Size"), height: 42) {
-                            Menu {
-                                ForEach(sizes(r.size), id: \.self) { size in
-                                    Button(FilmLabExportRecipe.sizeTitle(size)) { recipe.wrappedValue.size = size }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(FilmLabExportRecipe.sizeTitle(r.size)).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text)
-                                    Image(systemName: "chevron.up.chevron.down").font(Theme.Font.ui(10, .semibold)).foregroundStyle(Theme.dim)
-                                }
-                            }
-                            .menuIndicator(.hidden)
-                            .accessibilityIdentifier("filmlab.export.size")
-                        }
-                        .modifier(Separated())
-                        ColourRow(recipe: recipe)
-                    }
-                    .padding(.horizontal, 2)
-                    .padding(.bottom, 8)
+                    FilmLabExportFileRows(recipe: recipe, sizes: sizes(r.size))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
                 }
                 FilmLabExportCreditSection()
             }
             FilmLabFrameBorderSection()
             FilmLabCreditMarkSection()
+            FilmLabCameraCaptionSection()
             FilmLabSectionHeader(title: L("Save to"), folded: saveFolded, id: "export.save",
                                  value: r.destination == .files ? ui.folder.map { MacExportFolder.place($0) } : r.destination.shownTitle) {
                 saveFolded.toggle()
@@ -411,6 +448,10 @@ struct ExportModeSection: View {
             }
         }
         .filmLabFoldAnimation(value: [fileFolded, saveFolded])
+        // The mark's code and faces and these photographs' facts, made before a switch's first press asks for them.
+        .task(id: frameIDs) {
+            FilmLabExportWarm.run(sources: frameIDs.prefix(8).compactMap { model.library.frame($0)?.developSource })
+        }
         .onAppear {
             if checkingFolder { saveFolded = false }
         }
@@ -419,6 +460,101 @@ struct ExportModeSection: View {
     /// The inline editor owns only the folder UI; the footer keeps the existing system picker.
     private var folderField: some View { FilmLabExportFolderField() }
 
+}
+
+/// A choice of 导出's sections as 个性化 › 片边 › 外观 lays its own out (the film-edge column's layout A, the owner's
+/// pick): the choice's name, then its choices, on one line — in a `Grid`, so a section's names share a column. Two
+/// rows of unnamed segments said nothing of what they chose (2026-12-26: 细 中 宽 over 白 黑).
+struct FilmLabExportChoiceLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1).fixedSize()
+    }
+}
+
+/// 专业版's 文件: 格式, 质量, 尺寸, 色彩, each its name and its choice on one line, as every other section of the column
+/// (`FilmLabExportChoiceLabel`; the owner, 2026-12-26: 「你 pro 的界面也没改」). It was the Export page's boxed rows, in
+/// their own larger type.
+struct FilmLabExportFileRows: View {
+    @Binding var recipe: ExportRecipe
+    let sizes: [ExportRecipe.Size]
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+            GridRow {
+                FilmLabExportChoiceLabel(L("Format"))
+                SegmentedSwitch(options: ExportRecipe.Format.allCases, selection: $recipe.format, title: \.rawValue,
+                                height: 30, track: Theme.card)
+                    .accessibilityIdentifier("filmlab.export.format")
+            }
+            GridRow {
+                FilmLabExportChoiceLabel(L("Quality"))
+                QualityControl(recipe: $recipe, size: 12.5).frame(height: 30)
+            }
+            if recipe.mayBand {
+                GridRow {
+                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    Text(L("In 8 bits ProPhoto can band in smooth tones")).font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            GridRow {
+                FilmLabExportChoiceLabel(L("Size"))
+                choice(FilmLabExportRecipe.sizeTitle(recipe.size), label: L("Size")) {
+                    ForEach(sizes, id: \.self) { size in
+                        item(FilmLabExportRecipe.sizeTitle(size), on: size == recipe.size) { recipe.size = size }
+                    }
+                }
+                .accessibilityIdentifier("filmlab.export.size")
+            }
+            GridRow {
+                FilmLabExportChoiceLabel(L("Colour"))
+                choice(recipe.colour.fullName, label: L("Colour")) {
+                    ForEach(ExportRecipe.Colour.allCases, id: \.self) { colour in
+                        item(colour.fullName, on: colour == recipe.colour) { recipe.colour = colour }
+                    }
+                }
+                .accessibilityIdentifier("filmlab.export.colour")
+            }
+        }
+    }
+
+    @ViewBuilder private func item(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) { if on { Label(title, systemImage: "checkmark") } else { Text(title) } }
+    }
+
+    /// A choice too long for segments: its value on the segments' own track, and a menu wherever that is clicked (尺寸's
+    /// was its few words alone).
+    private func choice<Items: View>(_ value: String, label: String, @ViewBuilder items: @escaping () -> Items) -> some View {
+        Menu(content: items) {
+            HStack(spacing: 6) {
+                Text(value).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text).lineLimit(1)
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.up.chevron.down").font(Theme.Font.ui(10, .semibold)).foregroundStyle(Theme.dim)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity).frame(height: 30)
+            .background(Theme.card, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(PressStyle(scale: 1))
+        .menuIndicator(.hidden)
+        .accessibilityLabel(label + ", " + value)
+    }
+}
+
+/// A section's switch in its title line: the column's own (`SpkToggle`, compact, as 冲洗's and 个性化's are). The
+/// system's switch is drawn finger-sized under Catalyst's scaled idiom, larger than the title beside it.
+struct FilmLabExportSwitch: View {
+    let label: String
+    @Binding var isOn: Bool
+    var body: some View {
+        SpkToggle(isOn: $isOn, size: .compact)
+            .accessibilityLabel(label)
+            .accessibilityValue(isOn ? L("On") : L("Off"))
+    }
 }
 
 /// The 导出 column's foot, pinned under its scroll (the owner: "导出按钮应该在最下面"): what will be made and where, how many,
@@ -509,6 +645,11 @@ struct FilmLabExportFooter: View {
 
     /// The summary's first line: "TIFF 16-bit · ProPhoto · Full", or in 普通版 "JPEG · 约 2.4 MB".
     private func headline(_ r: ExportRecipe, colour: String) -> String {
+        // Apart by space alone: a few short facts in a line need no "·" between them (2026-12-26; both editions).
+        facts(r, colour: colour).replacingOccurrences(of: Fmt.dot, with: "   ")
+    }
+
+    private func facts(_ r: ExportRecipe, colour: String) -> String {
         guard FeatureFlags.simpleWindow else {
             let recipe = FilmLabFrameBorderSettings.shared.capture(r)
             if recipe.frame?.enabled == true {
@@ -589,12 +730,5 @@ struct FilmLabExportFooter: View {
         if !run.start(frameIDs, offline: sourcePlan.offlineCount, recipe: recipe, folder: folder, exporter: exporter, platformPad: platformPad) {
             ui.refused = L("The export could not begin. Try again in a moment.")
         }
-    }
-}
-
-private struct Separated: ViewModifier {
-    var shown = true
-    func body(content: Content) -> some View {
-        content.overlay(alignment: .bottom) { if shown { RowSeparator(leading: 14).offset(y: 0.5) } }
     }
 }

@@ -43,7 +43,7 @@ enum MacOpenPanel {
                 continuation.resume(returning: response == 1 ? panel.value(forKey: "URLs") as? [URL] : nil)
             }
             let sheet = NSSelectorFromString("beginSheetModalForWindow:completionHandler:")
-            if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow,
+            if let window = StockCompareWindow.mainScene?.keyWindow,
                let native = MacDisplay.nsWindow(for: window), panel.responds(to: sheet) {
                 typealias Begin = @convention(c) (NSObject, Selector, NSObject, @escaping Handler) -> Void
                 unsafeBitCast(panel.method(for: sheet), to: Begin.self)(panel, sheet, native, handler)
@@ -89,7 +89,7 @@ enum MacOpenPanel {
                 continuation.resume(returning: response == 1 ? panel.value(forKey: "URLs") as? [URL] : nil)
             }
             let sheet = NSSelectorFromString("beginSheetModalForWindow:completionHandler:")
-            if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow,
+            if let window = StockCompareWindow.mainScene?.keyWindow,
                let native = MacDisplay.nsWindow(for: window), panel.responds(to: sheet) {
                 typealias Begin = @convention(c) (NSObject, Selector, NSObject, @escaping Handler) -> Void
                 unsafeBitCast(panel.method(for: sheet), to: Begin.self)(panel, sheet, native, handler)

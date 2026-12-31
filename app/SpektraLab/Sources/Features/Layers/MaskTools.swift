@@ -30,13 +30,13 @@ import QuartzCore
 final class MaskTools {
     static let shared = MaskTools()
 
-    /// The tool lit in the tool row; nil: none (MASKS-SPEC §4.3).
+    /// The tool lit; nil: none (MASKS-SPEC §4.3).
     var lit: MaskTool?
-    /// The join a drawn tool was lit with by 组合蒙版 (M1c); nil: the tool's own (画笔 加, 橡皮 减去).
+    /// The join a drawn tool was lit with by 添加 · 减去 · 相交; nil: the tool's own (画笔 加, 橡皮 减去).
     var join: MaskPart.Join?
     /// The part the picture's handles are for: the one a gradient's drag made, or a click on its row (§5).
     var chosenPart: UUID?
-    /// `M` and the 蒙版 section's eye: the overlay held on (§6.1).
+    /// `M` and 显示蒙版: the overlay held on (§6.1).
     var held = false
     /// `⌥M`: the picked layer's mask alone, white on black (§6.1). The page's state; never stored.
     var alone = false
@@ -46,14 +46,11 @@ final class MaskTools {
     private(set) var dragging = false
     /// ⌥ as it was at the pointer's last event: the other of brush and eraser while held (§6.2).
     var optionHeld = false
-    /// The tool's pill's popover (大小, 硬度, 流量).
-    var popover = false
-    /// 组合蒙版's popover, under its button (MASKS-SPEC §7).
-    var combineOpen = false
-    /// 完善蒙版…'s popover: under its button in the panel, or under 羽化's pill on the page (the same popover).
-    enum RefineAnchor: Sendable { case panel, page }
-    var refineOpen: RefineAnchor?
-    /// The mask alone as it was before 完善蒙版… opened: put back as it closes (§6.1, §7).
+    /// The list a mask is chosen from (`MaskSourceList`), open under what asked for it: 新建蒙版's row, or the picked
+    /// mask's 添加 · 减去 · 相交.
+    enum Sources: Hashable, Sendable { case new, join(MaskPart.Join) }
+    var sources: Sources?
+    /// The mask alone as it was before 羽化 was dragged: put back as it is let go (§6.1, §7).
     @ObservationIgnored private var aloneBeforeRefining: Bool?
     /// The brushes' settings, 画笔's and 橡皮's.
     private(set) var brushes: [MaskTool: BrushSettings]
@@ -76,21 +73,19 @@ final class MaskTools {
 
     // MARK: the tool
 
-    /// A click on a tool's slot: lit, or put down when it was lit (§4.3).
+    /// A tool clicked: lit, or put down when it was lit (§4.3).
     func click(_ tool: MaskTool) { lit == tool ? putDown() : light(tool) }
 
     func light(_ tool: MaskTool) {
         if lit != tool { join = nil }
         lit = tool
         // A gradient's handles stay for the part chosen of its own kind; another tool's choice is let go.
-        popover = false
     }
 
     /// Esc and a second click: the tool put down, its handles gone.
     func putDown() {
         lit = nil
         join = nil
-        popover = false
     }
 
     /// The tool in the hand: the lit one, or with ⌥ held the other of brush and eraser.
@@ -118,15 +113,15 @@ final class MaskTools {
         setSettings(tool, change(settings(tool)))
     }
 
-    // MARK: 完善蒙版…
+    // MARK: 羽化
 
-    /// 完善蒙版… opened: the mask alone on the picture while it is (drawing 09).
+    /// 羽化 is being dragged: the mask alone on the picture while it is (drawing 09).
     func beginRefining() {
         if aloneBeforeRefining == nil { aloneBeforeRefining = alone }
         alone = true
     }
 
-    /// It closed: the view as it was.
+    /// It was let go: the view as it was.
     func endRefining() {
         if let was = aloneBeforeRefining { alone = was }
         aloneBeforeRefining = nil
@@ -397,11 +392,11 @@ final class MaskTools {
 }
 
 extension OpenFrameSession {
-    /// **The layers as the panel and the page draw them** (M1c step 0c): the moving ones under a slider's drag (the
+    /// **The layers as the page draws them** (M1c step 0c): the moving ones under a slider's drag (the
     /// slider follows its value), the edit's under a tool's drag on the picture — so a stroke's every pointer event
-    /// redraws the picture's overlay and not the 图层 card and the layer's page as well, which held the main actor
-    /// ~25 ms a move (`--masks-check`'s cost). The card and the page catch up at the lift.
+    /// redraws the picture's overlay and not the page's rows and sliders as well, which held the main actor
+    /// ~25 ms a move (`--masks-check`'s cost). The page catches up at the lift.
     var chromeMaskLayers: LocalLayers? { MaskTools.shared.dragging ? maskLayers : shownMaskLayers }
-    /// The picked layer as the panel and the page draw it.
+    /// The picked layer as the page draws it.
     var chromeMaskLayer: LocalLayer? { maskPick.flatMap { chromeMaskLayers?[$0] } }
 }

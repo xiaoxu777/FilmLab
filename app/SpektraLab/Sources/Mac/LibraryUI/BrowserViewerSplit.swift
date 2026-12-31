@@ -25,25 +25,79 @@ struct BrowserViewerSplit: View {
     var exportFrameID: LibraryFrame.ID? = nil
     /// The Export page's FilmLab mark over the picture (`FilmLabCreditMarkOverlay`); nil elsewhere, and while it is off.
     var credit: FilmLabCreditMarkInput? = nil
+    /// 图库's loupe on the picture (`MacLoupe`): the library's viewers and the import's; not 导出's.
+    var loupeOffered = true
     @Environment(FrameCatalog.self) private var library
     @Environment(AppServices.self) private var model
+    @Environment(\.displayScale) private var displayScale
+    @State private var loupeDrag: (spot: CGPoint, onLens: Bool)?
+    @State private var wheelStart: CGFloat = 1
+    private var loupe: MacLoupe { .shared }
 
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { geo in
                 let pad = MacMetric.pt(12)
                 let box = CGSize(width: max(geo.size.width - pad * 2, 1), height: max(geo.size.height - pad * 2, 1))
+                let bounds = CGRect(origin: .zero, size: geo.size)
+                let boxRect = CGRect(x: pad, y: pad, width: box.width, height: box.height)
+                let target = image.flatMap { loupeOffered ? loupeTarget($0, in: boxRect) : nil }
+                let layout = target.map { $0.layout(spot: loupe.spot, magnification: loupe.magnification, displayScale: displayScale,
+                                                    extent: loupe.source == $0.key ? loupe.extent : nil, in: bounds) }
                 ZStack {
                     if let image {
                         picture(image, in: box)
                             .filmLabFlightSource(image, role: .preview)
                             .contentShape(Rectangle())
-                            .onTapGesture(count: 2) { open(image) }
+                            .onTapGesture(count: 2) { loupe.close(); open(image) }
                     } else {
                         Text(L("No image selected")).font(MacMetric.font(13)).foregroundStyle(Theme.dim)
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
+                // 图库's loupe (Bridge's, `MacLoupe`): a click on the picture opens it there, a click on it puts it away,
+                // a drag carries it; the wheel over it steps 100 / 200 / 400 %.
+                .overlay {
+                    if let image, let target, let layout, loupe.isOpen {
+                        MacLoupeLens(target: target, layout: layout, box: boxRect) { picture(image, in: box) }
+                    }
+                }
+                .contentShape(Rectangle())
+                .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                    guard let target else { if loupe.isOpen { loupe.close() }; return }
+                    switch MacLoupeGeometry.click(at: tap.location, isOpen: loupe.isOpen, lens: layout?.lens, picture: target.picture) {
+                    case .open(let spot): loupe.open(at: spot)
+                    case .move(let spot): loupe.spot = spot
+                    case .close: loupe.close()
+                    case .none: break
+                    }
+                })
+                .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { drag in
+                    guard let target, loupe.isOpen else { return }
+                    if loupeDrag == nil {
+                        loupeDrag = (loupe.spot, layout?.lens.contains(drag.startLocation) == true)
+                    }
+                    guard let start = loupeDrag else { return }
+                    loupe.spot = MacLoupeGeometry.dragged(from: drag.startLocation, spotAtStart: start.spot, by: drag.translation,
+                                                          startedOnLens: start.onLens, picture: target.picture)
+                }.onEnded { _ in loupeDrag = nil }, including: loupe.isOpen ? .all : .subviews)
+                .overlay {
+                    if loupe.isOpen, let layout {
+                        Color.clear.frame(width: layout.lens.width, height: layout.lens.height)
+                            .macScrollZoom { phase, travel, _ in
+                                if phase == .began { wheelStart = loupe.magnification }
+                                loupe.magnification = MacLoupeGeometry.magnification(from: wheelStart, travel: travel)
+                            }
+                            .position(x: layout.lens.midX, y: layout.lens.midY)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .task(id: image?.url) {
+                    // A file's shape and camera crop, read off the main thread before the first click asks for them.
+                    if loupeOffered, let image, image.develop == nil { await loupe.readHeader(image.url) }
+                }
+                .onChange(of: image == nil) { _, none in if none { loupe.close() } }
+                .onDisappear { loupe.close() }
                 .overlay(alignment: .top) {
                     if image?.isOffline == true {
                         Label(L("Not connected"), systemImage: "externaldrive.badge.xmark")
@@ -80,6 +134,37 @@ struct BrowserViewerSplit: View {
         } else {
             MacFileThumb(url: image.url, box: box)
         }
+    }
+
+    /// What the loupe shows of `image` (`MacLoupeTarget`): a frame through its own map to its original, a file as it is
+    /// with its camera's crop; nil for what it cannot look into (a pair, a film, a disk away, a frame with no map).
+    private func loupeTarget(_ image: MacImage, in box: CGRect) -> MacLoupeTarget? {
+        guard !image.isOffline else { return nil }
+        if let id = image.develop?.frameID {
+            guard let kept = library.frame(id) else { return nil }
+            let frame = MacShownFrame.of(kept, model: model)
+            guard !frame.isComposite, !frame.isDemo, let url = frame.developSource,
+                  let finished = model.finishedToSource(frame, edit: frame.edit) else { return nil }
+            let size = DevelopedFrameView.finishedSize(frame: frame, edit: frame.edit, model: model)
+            let toS = MaskFrame.view(finished: finished, printCrop: frame.edit.printCrop, finishedSize: size)
+            return MacLoupeTarget(key: MacLoupeSourceKey(url: url, isRAW: frame.isRAW, decode: frame.edit.decode),
+                                  picture: MacLoupeGeometry.fit(aspect: MacShownFrame.aspect(frame), in: box),
+                                  toSource: { toS.apply($0) },
+                                  guessedSize: CGSize(width: frame.originalSize.width, height: frame.originalSize.height))
+        }
+        guard image.kind == .raw || image.kind == .raster else { return nil }
+        // The file's shape as its cell draws it: turned as the file says, cut to the camera's crop.
+        let header = loupe.header(image.url)
+        let pixels = image.pixelSize.map { CGSize(width: $0.width, height: $0.height) }
+        guard let whole = header?.aspect.map({ CGFloat($0) }) ?? pixels.map({ $0.width / max($0.height, 1) }), whole > 0 else { return nil }
+        let crop = header?.crop.map(\.rect) ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let aspect = whole * crop.width / max(crop.height, 0.0001)
+        var guessed = pixels ?? CGSize(width: 6000, height: 6000 / whole)
+        if (guessed.width > guessed.height) != (whole > 1) { guessed = CGSize(width: guessed.height, height: guessed.width) }
+        return MacLoupeTarget(key: MacLoupeSourceKey(url: image.url, isRAW: image.kind == .raw, decode: DecodeSettings()),
+                              picture: MacLoupeGeometry.fit(aspect: aspect, in: box),
+                              toSource: { CGPoint(x: crop.minX + $0.x * crop.width, y: crop.minY + $0.y * crop.height) },
+                              guessedSize: guessed)
     }
 
     /// The develop's line for a picture the library has made a frame of — the open page's own while one
@@ -138,7 +223,9 @@ enum MacShownFrame {
         guard !frame.isComposite, let session = model.openSession(frame.id), let developed = session.developed else { return frame }
         var f = frame
         f.developed = developed
+        // Edit's crop where it is on that develop: 冲洗's has not the film edge the edit has (`OpenFrameSession.canvasEdit`).
         f.edit = session.edit
+        if session.laysCropElsewhere { f.edit = session.canvasEdit }
         return f
     }
 
@@ -150,7 +237,8 @@ enum MacShownFrame {
             return CGFloat(max(frame.displayAspect, 0.05))
         }
         let base = CGSize(width: d.size.width, height: d.size.height)
-        let out = frame.edit.printCrop.isIdentity ? base : frame.edit.printCrop.onFinished(base).outputSize(for: base)
+        let crop = FollowedCrops.shared.onDevelop(frame)
+        let out = crop.isIdentity ? base : crop.onFinished(base).outputSize(for: base)
         return max(out.width / max(out.height, 1), 0.05)
     }
 }

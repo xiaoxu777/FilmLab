@@ -19,7 +19,8 @@
 #   run3/captures/context-menu-*. Only the check's process's windows are captured.
 #
 # --raw: a RAW for §6.6 (two frames of one RAW, one proxy; another white balance, two). Default: the first ARW of
-#   the main checkout's research/natural_shadow/dataset, copied; none found, §6.6 is skipped and said.
+#   the main checkout's research/natural_shadow/dataset, else of FilmLab-samples/owner/sony-a7r5 beside it, copied;
+#   none found, §6.6 is skipped and said.
 # --sdk: SpektraLab_library's checkout, for its Capture One 16.8 schema (tests/fixtures/capture_one_16_8_schema.sql),
 #   which tools/variant_c1_fixture.py builds a three-picture catalog on (§6.4: one image with two variants). Read only.
 #
@@ -30,7 +31,8 @@
 # Exit 0 when the three runs pass; each writes report.json under --out.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/variant-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"; keep=0
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/variant-check"; app=$(check_app_built "$here"); keep=0
 raw=""; sdk="${SPKLIB_SOURCE:-$here/../../../SpektraLab_library}"; keys=0; menus=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,13 +48,15 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder: a relative one is made absolute here (2026-11-14).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
 # A copy with a bundle identifier of this run's own: the build's preferences are never reachable (tools/check_app.sh).
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 if [[ -z "$raw" ]]; then
   main=$(cd "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
   raw=$(ls "$main/research/natural_shadow/dataset/"*.ARW 2>/dev/null | head -1 || true)
+  # Without the dataset: the owner's Sony samples beside the main checkout (FilmLab-samples/owner/sony-a7r5, as leak_check.sh finds them).
+  [[ -n "$raw" ]] || raw=$(ls "$main/../FilmLab-samples/owner/sony-a7r5/"*.ARW 2>/dev/null | head -1 || true)
 fi
 home=$(mktemp -d "${TMPDIR:-/tmp}/variant-check-home.XXXXXX")
 suite="spk.variant-check.$(basename "$home")"
@@ -74,7 +78,7 @@ else
 fi
 start=$(date +%s)
 set +e
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --variant-check "$out/run1" "${args[@]}" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --variant-check "$out/run1" "${args[@]}" \
   --library-check-exit > "$out/run1.log" 2>&1
 s1=$?
 # Between the runs, 2.3.2 (its own library coder: tools/variant_keep_old.sh) reads the scratch library, changes every
@@ -93,7 +97,7 @@ if [[ $s1 -eq 0 ]] && "$here/tools/variant_keep_old.sh" > "$out/old-build.log" 2
 else
   echo "variant-check: 2.3.2's coder not built or run 1 failed: its pass skipped (see $out/old-build.log)"
 fi
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --variant-check "$out/run2" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --variant-check "$out/run2" \
   --variant-check-relaunch "$out/run1" ${old[@]+"${old[@]}"} --library-check-exit > "$out/run2.log" 2>&1
 s2=$?
 # Run 2b: a library as this branch wrote it before variants.json (variant frames inside library.json) is read whole
@@ -110,7 +114,7 @@ json.dump(lib, open(d + "/library.json", "w"), sort_keys=True)
 os.remove(d + "/variants.json")
 print(f"variant-check: 2b folded {len(shelf['frames'])} variant frames into library.json")
 PY
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --variant-check "$out/run2b" \
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --variant-check "$out/run2b" \
     --variant-check-relaunch "$out/run1" ${old[@]+"${old[@]}"} --library-check-exit > "$out/run2b.log" 2>&1
   s2b=$?
   moved=$(python3 -I -c 'import json,sys,os; d=sys.argv[1]; l=json.load(open(d+"/library.json")); v=os.path.exists(d+"/variants.json") and json.load(open(d+"/variants.json"))["frames"] or []; print(sum("variant" in f for f in l["frames"]), sum("variant" in f for f in v))' "$(dirname "$lib")")
@@ -138,7 +142,7 @@ if [[ $keys -eq 1 ]]; then
   args3+=(--variant-acts-keys 20)
   swiftc -O "$here/tools/post_keys.swift" -o "$here/build/tools/post_keys" 2> "$out/post-keys-build.log" || { cat "$out/post-keys-build.log"; exit 1; }
 fi
-CFFIXED_USER_HOME="$home3" "$bin" --library real --defaults-suite "$suite3" --variant-acts-check "$out/run3" "${args3[@]}" \
+CFFIXED_USER_HOME="$home3" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite3" --variant-acts-check "$out/run3" "${args3[@]}" \
   --library-check-exit > "$out/run3.log" 2>&1 &
 app3=$!
 if [[ $keys -eq 1 ]]; then

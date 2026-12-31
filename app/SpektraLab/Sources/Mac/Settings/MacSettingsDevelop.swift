@@ -87,14 +87,12 @@ struct MacSettingsDevelop: View {
 
     private var defaults: some View {
         MacSettingsGroup(title: nil) {
-            MacSettingsRow(label: L("Default EDR"), last: !hdr.showsHDR) {
-                MacSettingsCheckbox(label: L("Default EDR"), on: Binding(get: { settings.edrByDefault }, set: { settings.edrByDefault = $0 }))
-            }
+            MacSettingsSwitchRow(label: L("Default EDR"), last: !hdr.showsHDR,
+                                 on: Binding(get: { settings.edrByDefault }, set: { settings.edrByDefault = $0 }))
             .macSettingsItem("Enable EDR by Default")
             if hdr.showsHDR {
-                MacSettingsRow(label: L("Default HDR"), last: true) {
-                    MacSettingsCheckbox(label: L("Default HDR"), on: Binding(get: { settings.hdrByDefault }, set: { settings.hdrByDefault = $0 }))
-                }
+                MacSettingsSwitchRow(label: L("Default HDR"), last: true,
+                                     on: Binding(get: { settings.hdrByDefault }, set: { settings.hdrByDefault = $0 }))
                 .macSettingsItem("Enable HDR by Default")
             }
         }
@@ -116,10 +114,9 @@ struct MacSettingsDevelop: View {
                                  allowed: { $0 == .system || LibRawDecode.isAvailable })
             }
             .macSettingsItem("RAW decoder")
-            MacSettingsRow(label: L("Crop re-maps the frame"), last: true) {
-                MacSettingsCheckbox(label: L("Crop re-maps the frame"), on: Binding(get: { settings.cropRemapsFrame },
-                    set: { settings.cropRemapsFrame = $0; model.cropRemapsFrameChanged() }))
-            }
+            MacSettingsSwitchRow(label: L("Crop re-maps the frame"), last: true,
+                                 on: Binding(get: { settings.cropRemapsFrame },
+                                             set: { settings.cropRemapsFrame = $0; model.cropRemapsFrameChanged() }))
             .macSettingsItem("Crop re-maps the frame")
         }
     }

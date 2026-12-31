@@ -38,14 +38,25 @@ final class FilmEdgeScanFinish {
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: longEdge / look.softnessDivisor])
                 .cropped(to: extent)
             : image
-        // Separate small integer parts avoid losing every low bit of a 31-bit seed in CI's float.
-        let bits = UInt32(truncatingIfNeeded: seed)
         guard let result = finish.apply(extent: extent, arguments: [image, softened, bloom,
             CIVector(x: extent.minX, y: extent.minY), longEdge / 2600, longEdge / 6,
-            Double(bits & 0xffff), Double(bits >> 16), look.lift, look.noise, look.glow]) else {
+            Self.offset(seed, 0), Self.offset(seed, 1), look.lift, look.noise, look.glow]) else {
             throw Failure.imageUnavailable
         }
         return result
+    }
+
+    /// Where one of the finish's two noises starts for `seed` (`use` 0 the grain, 1 the broad lift): three fractions
+    /// from an integer mixer (SplitMix64's), so every bit of the 32-bit seed moves all of them. Twenty bits each: held
+    /// exactly in CI's float, with room for the cells' own fractions.
+    private static func offset(_ seed: Int, _ use: UInt64) -> CIVector {
+        func part(_ i: UInt64) -> CGFloat {
+            var z = (UInt64(UInt32(truncatingIfNeeded: seed)) &* 8 &+ use &* 4 &+ i) &+ 0x9E3779B97F4A7C15
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return CGFloat((z ^ (z >> 31)) >> 44) / CGFloat(1 << 20)
+        }
+        return CIVector(x: part(0), y: part(1), z: part(2))
     }
 
     private static let highlights = CIColorKernel(source: """
@@ -56,9 +67,40 @@ final class FilmEdgeScanFinish {
     }
     """)
 
-    private static let finish = CIColorKernel(source: """
+    /// `cellNoise`: one number in 0…1 for a whole-numbered cell, no two cells' alike. Products of small numbers, two
+    /// rounds (after D. Hoskins' "hash without sine"), because it runs in 32-bit floats: the usual
+    /// `fract(sin(dot(q, …)) * 43758.5453)`, here until 2026-12-26, keeps only the sine's last few bits there, and
+    /// its grain ran together into near-vertical streaks over every dark part of the picture, the film and its holes
+    /// (the owner, of 明显: 「这个条纹是为什么」): one frequency of its spectrum stood 1,028 times over the mean
+    /// where white noise's highest is 17, and a line of it varied 4.9 times as much as white noise's. This one, over
+    /// the same 6 sizes and 49 seeds: 17.5 and 1.2, white noise's own (`tools/scan_finish_selftest.swift`).
+    private static let cellNoise = """
+    float cellNoise(vec2 q, vec3 start) {
+        vec3 a = fract(vec3(q.x, q.y, q.x) * vec3(0.1031, 0.1030, 0.0973) + start);
+        a += dot(a, a.yzx + 33.33);
+        a = fract((a.xxy + a.yzz) * a.zyx);
+        a += dot(a, a.yzx + 33.33);
+        return fract((a.x + a.y) * a.z);
+    }
+
+    """
+
+    #if SCAN_FINISH_SELFTEST
+    /// The self-test's broken rule: the noise as it was, which must turn it red.
+    nonisolated(unsafe) static var streaks = false
+    private static let streaky = CIColorKernel(source: """
+    float cellNoise(vec2 q, vec3 start) { return fract(sin(dot(q, vec2(12.9898, 78.233)) + start.x * 850.0) * 43758.5453); }
+
+    """ + scanFinish)
+    private static var finish: CIColorKernel? { streaks ? streaky : sound }
+    private static let sound = CIColorKernel(source: cellNoise + scanFinish)
+    #else
+    private static let finish = CIColorKernel(source: cellNoise + scanFinish)
+    #endif
+
+    private static let scanFinish = """
     kernel vec4 scanFinish(__sample p, __sample soft, __sample bloom, vec2 origin, float cell, float broadCell,
-                          float seedLo, float seedHi, float lift, float noise, float glow) {
+                          vec3 grainStart, vec3 broadStart, float lift, float noise, float glow) {
         float y = dot(p.rgb, vec3(0.28804, 0.71187, 0.00009));
         float softY = dot(soft.rgb, vec3(0.28804, 0.71187, 0.00009));
         float soften = 1.0 - smoothstep(0.25, 0.55, softY);
@@ -69,24 +111,21 @@ final class FilmEdgeScanFinish {
         float dark = 1.0 - smoothstep(0.0, 0.12, y);
         vec2 at = destCoord() - origin;
         vec2 q = floor(at / max(cell, 0.0001));
-        float seed = seedLo * 0.013 + seedHi * 0.071;
-        float n = fract(sin(dot(q, vec2(12.9898, 78.233)) + seed) * 43758.5453) - 0.5;
+        float n = cellNoise(q, grainStart) - 0.5;
 
         // Smooth value noise from four corners: very broad variation, without another image/filter.
         vec2 uv = at / max(broadCell, 0.0001);
         vec2 i = floor(uv), f = fract(uv);
         f = f * f * (3.0 - 2.0 * f);
-        vec4 corners = fract(sin(vec4(dot(i, vec2(12.9898, 78.233)),
-            dot(i + vec2(1.0, 0.0), vec2(12.9898, 78.233)),
-            dot(i + vec2(0.0, 1.0), vec2(12.9898, 78.233)),
-            dot(i + vec2(1.0, 1.0), vec2(12.9898, 78.233))) + seed + 17.345) * 43758.5453);
+        vec4 corners = vec4(cellNoise(i, broadStart), cellNoise(i + vec2(1.0, 0.0), broadStart),
+                            cellNoise(i + vec2(0.0, 1.0), broadStart), cellNoise(i + vec2(1.0, 1.0), broadStart));
         float broad = mix(mix(corners.x, corners.y, f.x), mix(corners.z, corners.w, f.x), f.y);
         float variedLift = lift * (1.0 + 0.3 * (2.0 * broad - 1.0));
         rgb += variedLift * dark * vec3(1.0, 0.99, 0.97) + vec3(noise * dark * n);
         rgb += bloom.rgb * vec3(1.0, 0.93, 0.82) * glow * (1.0 - smoothstep(0.0, 0.5, y));
         return vec4(clamp(rgb, 0.0, 1.0), p.a);
     }
-    """)
+    """
 
     #if SPK_ENGINE
     /// A new working-space result, before any destination, watermark or full-render cache. The

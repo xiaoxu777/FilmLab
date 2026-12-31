@@ -1,10 +1,10 @@
-// layers_selftest.swift — the 图层 (Layers) panel as rules (design/layers/LAYERS-SPEC.md §4, §5, §11).
+// layers_selftest.swift — the 蒙版 page's rows, and a pair's and a double's pictures, as rules (design/layers/LAYERS-SPEC.md §4, §5, §11).
 //
 // Compiled with the model, `Features/Double/DoubleRules.swift` and `Features/Layers/LayerRules.swift`
 // (tools/selftest.sh): which rows a piece has, in which order and under which names; the pick held across a
 // mode switch and across pieces; where ↑ and ↓ land; the eye's three states, and an emptied layer clearing it;
-// Balance in the panel exactly when a double is filled; the card's heights; what a picked row's page holds in
-// 冲洗 and 编辑, a double's held against `DoublePanelKind.of` tab by tab so the two rules cannot drift; which
+// Balance exactly when a double is filled; when the column is the page, what it lists and which row it opens on; what a
+// picked row's page holds in 冲洗 and 编辑, a double's held against `DoublePanelKind.of` tab by tab so the two rules cannot drift; which
 // picture 裁剪 arranges; and the refusal's words exactly when a piece will not export.
 //
 //   --self-test  each rule broken on purpose, to see it caught.
@@ -20,17 +20,26 @@ extension Color {
 @main struct LayersSelftest {
     /// The rules broken one at a time by `--self-test`: each must be caught.
     static let rules = ["the film is not the first row", "a double lists its bottom before its top",
-                        "a turned pair keeps the level names", "the pick is moved to the film when Edit opens",
+                        "a turned pair keeps the level names", "Grading opens on the row picked before",
                         "the arrows run past the ends", "the lit eye does not put both back",
                         "an emptied layer keeps its exposure alone", "a pair has Balance",
-                        "a single frame's panel unfolds", "an exposure's page shows the whole's print",
+                        "返回 leaves a double's page up", "an exposure's page shows the whole's print",
                         "the whole's white balance leads nowhere", "an empty layer exports",
                         "Crop on the whole of a double depends on the pick",
                         "Combine lays its pictures in the grid's order", "the two shares need not add to 100",
                         "the watermarks are listed bottom first", "a watermark row is held after its mark goes",
-                        "a pair lists its edit's watermarks"]
+                        "a pair lists its edit's watermarks", "the page lists 胶片", "a double's page opens on its bottom"]
 
     static func main() {
+        // These are 专业版's rules. Since FilmLab's simple window (2026-11-22) the mask layers follow 专业版
+        // (`FeatureFlags.maskLayers = !simpleWindow`), read from UserDefaults.standard, which a test does not own
+        // (trap 24): without this, a single photograph had no 蒙版 page and its mask rows were
+        // gone. Set in the argument domain, for this process alone: nothing is written to any preferences file.
+        let defaults = UserDefaults.standard
+        var argued = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        argued[FeatureFlags.showAdvancedKey] = true
+        defaults.setVolatileDomain(argued, forName: UserDefaults.argumentDomain)
+        guard FeatureFlags.maskLayers else { print("FAIL: 专业版 could not be set: the mask layers are off"); exit(1) }
         if CommandLine.arguments.contains("--self-test") {
             var caught = 0
             for rule in rules { if checks(rule, quiet: true) > 0 { caught += 1 } else { print("  NOT CAUGHT: \(rule)") } }
@@ -103,10 +112,21 @@ extension Color {
                "a double with a layer empty: an empty row, no shares, no eyes")
         expect(rows(.double(double), has: { $0 != b })[1].content == .missing(b), "a photograph gone from the library: a row that says so")
 
-        // The pick: held across the modes, and given back to 胶片 only where the piece has no such row.
-        func entering(_ pick: LayerPick, _ mode: LayerMode) -> LayerPick { on(3) && mode == .edit ? .film : pick }
-        expect(entering(LayerRules.held(.exposure(.top), in: .double(double)), .edit) == .exposure(.top), "the pick survives the switch to Edit")
-        expect(entering(LayerRules.held(.frame(.right), in: .pair(pair)), .edit) == .frame(.right), "a pair's pick survives it too")
+        // The pick: 二级调色 opens on 胶片 whatever row was picked (the owner, 2026-12-26), 冲洗 gets its row back when
+        // grading is left, and a pick made while grading is kept. Given back to 胶片 also where the piece has no such row.
+        func entering(_ pick: LayerPick) -> LayerPick { on(3) ? pick : LayerRules.gradingEntry(pick) }
+        let masked = LocalLayers(items: [LocalLayer(name: "天空 1", stage: .finished)])
+        let stamp = WatermarkPlacement(mark: c, dx: 0.1, dy: 0.1, size: 0.2)
+        expect(LayerRules.page(entering(.mask(masked.items[0].id)), piece: .single, mode: .edit, has: all, layers: masked) == .film,
+               "二级调色 opens on the whole picture with a mask layer picked")
+        expect(LayerRules.page(entering(.watermark(stamp.id)), piece: .single, mode: .edit, has: all, marks: [stamp]) == .film,
+               "and with a watermark picked")
+        expect(page(entering(.exposure(.top)), .double(double), .edit) == .film && page(entering(.frame(.right)), .pair(pair), .edit) == .film,
+               "and with a double's exposure or a pair's frame picked: Adjust, not the tools standing down")
+        expect(LayerRules.gradingExit(LayerRules.gradingEntry(.frame(.right)), left: .frame(.right)) == .frame(.right)
+               && LayerRules.gradingExit(.film, left: nil) == .film,
+               "冲洗 → 二级调色 → 冲洗 keeps the pick")
+        expect(LayerRules.gradingExit(.exposure(.top), left: .exposure(.bottom)) == .exposure(.top), "a row picked while grading is kept")
         expect(LayerRules.held(.frame(.left), in: .double(double)) == .film && LayerRules.held(.exposure(.top), in: .single) == .film,
                "a row the piece does not have is 胶片")
 
@@ -120,7 +140,7 @@ extension Color {
         expect(step(.exposure(.bottom), 1, dr) == .exposure(.bottom) && step(.film, -1, dr) == .film, "the arrows stop at the ends")
         expect(LayerRules.step(.exposure(.top), by: -1, in: dr, among: LayerRules.arrangeable) == .exposure(.top),
                "in 摆放 the arrows move between the two exposures only")
-        expect(LayerRules.summary(.exposure(.top), in: dr) == "Top" && LayerRules.summary(.film, in: dr) == "Film", "the folded head names the picked row")
+        expect(LayerRules.name(of: .exposure(.top), in: dr) == "Top" && LayerRules.name(of: .mask(a), in: dr) == "", "the picked row's name; none for a row that is not there")
 
         // The eye: both, top alone, bottom alone.
         func tapped(_ p: DoubleExposure.Position, _ alone: DoubleExposure.Position?) -> DoubleExposure.Position? {
@@ -140,14 +160,26 @@ extension Color {
         func balance(_ piece: LayerPiece) -> Bool { if on(7), case .pair = piece { return true }; return LayerRules.showsBalance(piece) }
         expect(balance(.double(double)) && !balance(.double(one)) && !balance(.pair(pair)) && !balance(.single),
                "Balance: a filled double, and nothing else")
-        // Since M1c the mask layers are in every build (`FeatureFlags.maskLayers`): a single photograph's panel unfolds
-        // (MASKS-SPEC §3), 140 with no mask layer; before, it was one line, 32.
-        func oneLine(_ piece: LayerPiece) -> Bool { on(8) ? true : LayerRules.isOneLine(piece) }
-        expect(!oneLine(.single) && !oneLine(.pair(pair)) && !oneLine(.double(double)), "no panel is one line: a single frame's unfolds")
-        expect(LayerRules.height(.single, folded: false) == 140 && LayerRules.height(.double(double), folded: true) == 32, "32 folded; a single frame's 140 with no mask layer")
-        expect(LayerRules.height(.pair(pair), folded: false) == 128, "a pair: 128")
-        expect(LayerRules.height(.double(double), folded: false) == 172.5, "a double: 172.5")
-        expect(LayerRules.height(.double(one), folded: false) == 128, "a double with a layer empty: no Balance")
+
+        // The page (方案 A, 2026-12-26): a picture picked is on it however it was opened, and 胶片 — where 返回 and Esc lead —
+        // is the mode's own column, so the way back can never lead nowhere.
+        func shows(_ piece: LayerPiece, _ pick: LayerPick, open: Bool = false, tool: Bool = false) -> Bool {
+            if on(8), pick == .film, case .double = piece { return open }
+            return LayerRules.showsPage(piece, pick: pick, open: open, tool: tool)
+        }
+        expect(shows(.double(double), .exposure(.top)) && shows(.pair(pair), .frame(.right)), "a picture picked: its page")
+        expect(!shows(.double(double), .film, open: true) && !shows(.pair(pair), .film, open: true) && !shows(.pair(pair), .film, tool: true),
+               "a pair or a double with 胶片 picked: the mode's own column, whatever was open")
+        func listed(_ r: [LayerRow]) -> [LayerPick] { (on(18) ? r : LayerRules.listed(r)).map(\.pick) }
+        expect(listed(rows(.double(double))) == [.exposure(.top), .exposure(.bottom)] && listed(rows(.pair(pair))) == [.frame(.left), .frame(.right)],
+               "the page lists the pictures, and not 胶片, which is behind it")
+        func entry(_ r: [LayerRow], last: LayerPick? = nil) -> LayerPick? { on(19) && last == nil ? r.last?.pick : LayerRules.entry(r, last: last) }
+        expect(entry(rows(.double(double))) == .exposure(.top) && entry(rows(.pair(pair))) == .frame(.left), "it opens on the first picture")
+        expect(entry(rows(.double(double)), last: .exposure(.bottom)) == .exposure(.bottom) && entry(rows(.pair(pair)), last: .exposure(.top)) == .frame(.left),
+               "or on the one it was last on, where the piece still has it")
+        let down = LayerRules.listed(rows(.double(double)))
+        expect(LayerRules.step(.exposure(.top), by: -1, in: down) == .exposure(.top) && LayerRules.step(.exposure(.top), by: 1, in: down) == .exposure(.bottom),
+               "↑ stops at the first picture: it does not leave the page")
 
         // What a picked row scopes.
         for piece in [LayerPiece.single, .pair(pair), .double(double)] {
@@ -248,15 +280,14 @@ extension Color {
                    "a watermark's page is its own in 冲洗 and 编辑")
             expect(LayerRules.step(.watermark(high.id), by: 1, in: r) == .watermark(low.id)
                    && LayerRules.step(.film, by: 1, in: r) == .watermark(lost.id), "↑ ↓ walk the watermark rows as any row")
-            expect(LayerRules.summary(.watermark(high.id), in: r) == "3 watermarks" + Fmt.dot + "1 masks" + Fmt.dot + "Logo"
-                   || LayerRules.summary(.watermark(high.id), in: r).hasSuffix("Logo"), "the folded head counts them and names the pick")
+            expect(LayerRules.listed(r).map(\.pick) == [.mask(layers.items[0].id)], "the 蒙版 page lists no watermark: they are 个性化's")
             r = on(17) ? LayerRules.rows(.single, marks: marks, has: all) : LayerRules.rows(.pair(pair), marks: marks, has: all)
             expect(r.allSatisfy { $0.pick.watermarkID == nil }, "a pair lists no watermark (W5)")
             expect(!LayerPick.watermark(a).isPicture && LayerPick.watermark(a).watermarkID == a && LayerPick.watermark(a).key == "watermark",
                    "a watermark row is no picture of its own")
         }
 
-        if !quiet { print("Layers panel: \(passed) passed, \(failed) failed") }
+        if !quiet { print("Layers: \(passed) passed, \(failed) failed") }
         return failed
     }
 }

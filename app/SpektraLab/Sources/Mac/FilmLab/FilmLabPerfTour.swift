@@ -7,6 +7,7 @@ import Observation
 import SwiftUI
 import UIKit
 import os.signpost
+import notify
 
 private typealias TourFields = [String: any Sendable]
 
@@ -39,6 +40,14 @@ private final class TourWatch: @unchecked Sendable {
     private var occupied: [String: UInt64] = [:]
     private var over50 = 0
     private var worst: [(ms: Double, fields: TourFields)] = []
+
+    /// The shortest hold of the main thread that gets a row: 34 ms, or `--filmlab-perf-tour-stall-ms N` (a menu's
+    /// frames are 8 ms each: what holds one is far under 34).
+    private static let floor: Double = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--filmlab-perf-tour-stall-ms"), i + 1 < args.count, let n = Double(args[i + 1]), n > 0 else { return 34 }
+        return n
+    }()
 
     func start(writer: PerfWriter, origin: UInt64) {
         lock.withLock { self.origin = origin; self.writer = writer }
@@ -89,7 +98,7 @@ private final class TourWatch: @unchecked Sendable {
         pending = nil
         defer { occupied.removeAll(keepingCapacity: true) }
         let ms = TourClock.seconds(sent, now) * 1000
-        guard ms >= 34 else { return }
+        guard ms >= Self.floor else { return }
         if ms > 50 { over50 += 1 }
         let activity = occupied.max { $0.value < $1.value }?.key ?? "unmarked"
         var fields: TourFields = ["step": step, "name": name, "label": activity, "ms": ms,
@@ -237,11 +246,27 @@ private final class TourWatch: @unchecked Sendable {
     private var exportFolder: String?
     private var sampleSpeed: ((UInt64) -> Void)?
     private var speedFields: TourFields = [:]
+    /// Full-size pictures landed (`fullView` jobs done), the last one's moment and its seconds (`zoom:100`, `pan`).
+    private var fullViews = 0
+    private var fullViewAt: UInt64 = 0
+    private var fullViewSeconds = 0.0
+    /// Milliseconds since this process was started (the kernel's own start time): a launch's measure.
+    static func sinceLaunch() -> Double {
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return -1 }
+        let began = info.kp_proc.p_starttime
+        var now = timeval(); gettimeofday(&now, nil)
+        return Double(now.tv_sec - began.tv_sec) * 1000 + Double(now.tv_usec - began.tv_usec) / 1000
+    }
     private var usedValues: [String: Set<String>] = [:]
     private var finishing = false
     private var attempts: [String: Int] = [:]
     private var summaries: [String: [[String: Double]]] = [:]
     private var jobReads: [Task<Void, Never>] = []
+    /// Writes to any defaults store during the step: each re-runs the views that hold a dotted `@AppStorage` key.
+    private var defaultsChanges = 0
+    private var defaultsWatch: NSObjectProtocol?
 
     private init(_ model: AppServices, _ writer: PerfWriter) {
         self.model = model
@@ -323,8 +348,13 @@ private final class TourWatch: @unchecked Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) } ?? Self.defaults
         let repeats = Int(FilmLabCheckArgs.value("--filmlab-perf-tour-repeat") ?? "1") ?? 0
         Self.watch?.start(writer: writer, origin: origin)
+        defaultsWatch = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated { self?.defaultsChanges += 1 }
+        }
         link = FilmLabModeProbe.frameClock { [weak self] _ in self?.frame() }
-        line("start", ["steps": names, "repeat": repeats, "pro": ProMode.shared.on,
+        line("start", ["steps": names, "repeat": repeats, "pro": ProMode.shared.on, "since_launch_ms": Self.sinceLaunch(),
+                       "costs_kept": model.scheduler.costsKept, "defaults_standard": model.defaults === UserDefaults.standard,
                        "mach_seconds_per_tick": TourClock.secondsPerTick, "quiet_s": 2.5])
         guard repeats > 0, names.allSatisfy({ Self.defaults.contains($0) || SpeedStep($0) != nil }) else {
             finish(error: "Unknown step or invalid repeat count"); return
@@ -440,7 +470,7 @@ private final class TourWatch: @unchecked Sendable {
         default:
             switch SpeedStep(name) {
             case .open: destination = .library
-            case .edit, .cards, .go, .export: destination = .develop
+            case .edit, .drag, .twin, .cards, .go, .export: destination = .develop
             default: return
             }
         }
@@ -487,6 +517,8 @@ private final class TourWatch: @unchecked Sendable {
         os_signpost(.begin, log: tourLog, name: "Step", signpostID: id, "%{public}d %{public}@", step, name)
         began = mach_absolute_time()
         previous = began
+        defaultsChanges = 0
+        let panelMounts = StockPanelMounts.count
         line("begin", ["round": round], at: began)
         if let speed = SpeedStep(name) { await perform(speed, selected: selected) }
         else { await perform(name, selected: selected, stripRows: stripRows) }
@@ -509,7 +541,9 @@ private final class TourWatch: @unchecked Sendable {
                                   "max_gap_ms": max(tail, gaps.max() ?? 0),
                                   "frames_over_34": gaps.filter { $0 > 34 }.count + (tail > 34 ? 1 : 0),
                                   "frames_over_50": gaps.filter { $0 > 50 }.count + (tail > 50 ? 1 : 0), "stalls_over_50": stalls,
-                                  "status": status, "actual_mode": mode?.rawValue ?? "pending"]
+                                  "status": status, "actual_mode": mode?.rawValue ?? "pending",
+                                  "defaults_changes": defaultsChanges,
+                                  "stock_panel_mounts": StockPanelMounts.count - panelMounts]
         if let target {
             result["file"] = target.fileName
             if let full = stages["full"] { result["settle_ms"] = full }
@@ -521,6 +555,12 @@ private final class TourWatch: @unchecked Sendable {
         if status == "incomplete" { incomplete += 1 }
         if status == "skipped" { skipped += 1 }
         began = 0
+        // `--filmlab-perf-tour-shots` (with `--capture-window DIR`): the window as each step leaves it, by the app's own
+        // drawing, so two runs' pages can be held against each other (`NN-step.png`).
+        if CommandLine.arguments.contains("--filmlab-perf-tour-shots") {
+            await pause(1.0)
+            MacWindowCapture.capture(named: String(format: "%02d-", step) + name.replacingOccurrences(of: ":", with: "_"))
+        }
         for read in jobReads { await read.value }
         jobReads.removeAll(keepingCapacity: true)
         line("step", result, at: now)
@@ -849,9 +889,26 @@ private extension FilmLabPerfTour {
     }
 }
 
+/// Counts the times `OpenFrameSession.edit` tells its readers of a change (`FilmLabPerfTour.drag`).
+@MainActor private final class DragTold {
+    var count = 0
+    var watching = true
+    func watch(_ s: OpenFrameSession) {
+        withObservationTracking { _ = s.edit } onChange: { [weak self, weak s] in
+            Task { @MainActor in
+                guard let self, let s, self.watching else { return }
+                self.count += 1
+                self.watch(s)
+            }
+        }
+    }
+}
+
 private enum SpeedStep {
-    case open(String), go(String), edit(String), cards(paper: Bool), thumbs
+    case open(String), go(String), edit(String), drag(String), cards(paper: Bool), thumbs, twin
+    case zoom(String), pan, crop, filter(FilmLabRollFilter), window(String), gridFill, cardsScroll
     case export(ExportRecipe.Format, edge: Bool, hdr: Bool), batch(Int, ExportRecipe.Format)
+    case menu(String)
 
     var exports: Bool {
         switch self { case .export, .batch: true; default: false }
@@ -863,6 +920,11 @@ private enum SpeedStep {
             switch name {
             case "cards", "paper-cards": self = .cards(paper: name == "paper-cards")
             case "thumbs": self = .thumbs
+            case "twin": self = .twin
+            case "pan": self = .pan
+            case "crop": self = .crop
+            case "gridfill": self = .gridFill
+            case "cards-scroll": self = .cardsScroll
             default: return nil
             }
             return
@@ -874,12 +936,25 @@ private enum SpeedStep {
             return ExportRecipe.Format(rawValue: value.uppercased())
         }
         switch pair[0] {
+        case "menu": self = .menu(arg)
         case "open", "goto":
             guard !arg.contains("/") else { return nil }
             self = pair[0] == "open" ? .open(arg) : .go(arg)
         case "edit":
             guard ["exposure", "wb", "film", "paper", "grain", "halation", "wheel"].contains(arg) else { return nil }
             self = .edit(arg)
+        case "drag":
+            guard FilmLabPerfTour.dragKinds.contains(arg) else { return nil }
+            self = .drag(arg)
+        case "zoom":
+            guard ["100", "fit"].contains(arg) else { return nil }
+            self = .zoom(arg)
+        case "filter":
+            guard let kind = FilmLabRollFilter(rawValue: arg) else { return nil }
+            self = .filter(kind)
+        case "window":
+            guard ["resize", "move"].contains(arg) else { return nil }
+            self = .window(arg)
         case "export":
             let parts = arg.components(separatedBy: "+"), flags = Set(parts.dropFirst())
             guard let fmt = format(parts[0]), flags.isSubset(of: ["edge", "hdr"]), flags.count == parts.count - 1 else { return nil }
@@ -942,7 +1017,7 @@ private extension FilmLabPerfTour {
             folderID = source.id
             // open() awaits selection. A different source here means selection was superseded.
             guard requireIsolatedLibrary() else { return false }
-            line("source", ["folder": folderSource, "catalog": source.libraryPath ?? "", "rows": store.images.count])
+            line("source", ["folder": folderSource, "catalog": source.libraryPath ?? "", "rows": store.images.count, "since_launch_ms": Self.sinceLaunch()])
             return true
         } catch {
             finish(error: error.localizedDescription)
@@ -961,6 +1036,9 @@ private extension FilmLabPerfTour {
             previous?(record)
             guard let self, self.began != 0 else { return }
             let now = mach_absolute_time()
+            if record.kind == "fullView", record.outcome == "done" {
+                self.fullViews += 1; self.fullViewAt = now; self.fullViewSeconds = record.measuredSeconds ?? 0
+            }
             var fields: TourFields = ["job_id": record.jobID.uuidString, "kind": record.kind, "tier": record.tier,
                                       "megapixels": record.megapixels, "outcome": record.outcome, "waits": record.waits]
             fields["ran"] = record.ran
@@ -1016,8 +1094,18 @@ private extension FilmLabPerfTour {
             routeStart = mach_absolute_time()
             MacDevelopOpening.open(row, store: store, into: dev.open)
         case .edit(let kind): await timedEdit(kind)
+        case .drag(let kind): await drag(kind)
         case .cards(let paper): await cards(paper: paper)
+        case .twin: await twin()
         case .thumbs: await thumbs()
+        case .zoom(let to): await zoom(to)
+        case .pan: await pan()
+        case .crop: await crop()
+        case .filter(let kind): await filter(kind)
+        case .window(let kind): await window(kind)
+        case .gridFill: await gridFill()
+        case .cardsScroll: await cardsScroll()
+        case .menu(let what): await menu(what)
         case .export(let format, let edge, let hdr): await export(format, edge: edge, hdr: hdr, count: nil)
         case .batch(let count, let format): await export(format, edge: false, hdr: false, count: count)
         }
@@ -1096,6 +1184,602 @@ private extension FilmLabPerfTour {
             }
             s.ended()
         }
+    }
+
+    /// `twin`: the page's picture drawn by its twin for the screen (`DisplayPicture`) and drawn itself, as 2.8.3 drew
+    /// it, each on the page at rest and the window read back through the render server (`drawHierarchy`, extended
+    /// range), compared a channel at a time over the picture's place: the twin must be the same picture on the screen.
+    func twin() async {
+        guard mode == .develop, let s = session, let frame = s.frame, !frame.isComposite else {
+            miss("Expected an open single photograph"); return
+        }
+        let settle = CACurrentMediaTime() + 60
+        while s.developed == nil || s.isCatchingUp {
+            if CACurrentMediaTime() >= settle { miss("Initial develop did not settle"); return }
+            await pause(0.025)
+        }
+        await pause(1.0)
+        func canvas() -> FilmLabPerfPixels.Marker? {
+            FilmLabPerfPixels.Marker.mounted.allObjects
+                .filter { $0.frameID == frame.id && $0.visible && $0.picture == s.developed?.picture }
+                .max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
+        }
+        func read() -> (w: Int, h: Int, px: [UInt16], rect: CGRect)? {
+            guard let marker = canvas(), let window = marker.window else { return nil }
+            let format = UIGraphicsImageRendererFormat.preferred()
+            format.preferredRange = .extended
+            format.opaque = true
+            let shot = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            guard let cg = shot.cgImage, let p3 = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+            let w = cg.width, h = cg.height
+            var px = [UInt16](repeating: 0, count: w * h * 4)
+            let drew: Bool = px.withUnsafeMutableBytes { buf in
+                guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 16, bytesPerRow: w * 8, space: p3,
+                                          bitmapInfo: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+                ctx.interpolationQuality = .none
+                ctx.setBlendMode(.copy)
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            guard drew else { return nil }
+            let k = CGFloat(w) / max(window.bounds.width, 1)
+            let r = marker.convert(marker.bounds, to: window)
+            // A point inside its edge: the picture's own pixels, none of its neighbours'.
+            let rect = CGRect(x: r.minX * k, y: r.minY * k, width: r.width * k, height: r.height * k).insetBy(dx: 4, dy: 4).integral
+            return (w, h, px, rect.intersection(CGRect(x: 0, y: 0, width: w, height: h)))
+        }
+        guard let picture = s.developedCGImage, picture.bitsPerComponent == 16, DisplayPicture.of(picture) != nil else {
+            miss("The page's picture carries no twin for the screen"); return
+        }
+        // The same two as a shot takes them (`MacWindowCapture`: the window drawn at the default format), 8 bits in sRGB.
+        func shot() -> (w: Int, px: [UInt8])? {
+            guard let window = canvas()?.window else { return nil }
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+            guard let cg = image.cgImage else { return nil }
+            var px = [UInt8](repeating: 0, count: cg.width * cg.height * 4)
+            px.withUnsafeMutableBytes { b in
+                let c = CGContext(data: b.baseAddress, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: cg.width * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                c?.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            }
+            return (cg.width, px)
+        }
+        let drew = DisplayPicture.draws
+        defer { DisplayPicture.draws = drew; s.redrawDeveloped() }
+        // The twin on the canvas, then the 16-bit picture itself.
+        DisplayPicture.draws = true
+        guard s.redrawDeveloped() else { miss("No picture to draw again"); return }
+        await pause(1.0)
+        guard let twinned = read(), twinned.rect.width > 64, twinned.rect.height > 64 else { miss("No picture on the canvas to read"); return }
+        let shotTwin = shot()
+        DisplayPicture.draws = false
+        s.redrawDeveloped()
+        await pause(1.0)
+        if let a = shotTwin, let b = shot(), a.px.count == b.px.count {
+            var hist = [Int](repeating: 0, count: 8)
+            let r = twinned.rect
+            for y in Int(r.minY)..<Int(r.maxY) { for x in Int(r.minX)..<Int(r.maxX) {
+                let i = (y * a.w + x) * 4
+                let d = max(abs(Int(a.px[i]) - Int(b.px[i])), abs(Int(a.px[i + 1]) - Int(b.px[i + 1])), abs(Int(a.px[i + 2]) - Int(b.px[i + 2])))
+                hist[min(d, 7)] += 1
+            } }
+            speedFields["twin_shot_hist"] = hist
+            speedFields["twin_shot_differing"] = hist.dropFirst().reduce(0, +)
+        }
+        guard let plain = read(), plain.w == twinned.w, plain.h == twinned.h, plain.rect == twinned.rect else {
+            miss("The 16-bit picture did not reach the canvas"); return
+        }
+        var worst = 0, sum = 0, differing = 0, count = 0, lo = 65535, hi = 0
+        var over1 = 0, over2 = 0, over8 = 0, worstAt = (x: 0, y: 0), worstPlain = [0, 0, 0], worstTwin = [0, 0, 0]
+        let x0 = Int(plain.rect.minX), x1 = Int(plain.rect.maxX), y0 = Int(plain.rect.minY), y1 = Int(plain.rect.maxY)
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let i = (y * plain.w + x) * 4
+                var most = 0
+                for c in 0..<3 {
+                    let a = Int(plain.px[i + c]), b = Int(twinned.px[i + c])
+                    let d = abs(a - b)
+                    most = max(most, d); sum += d; count += 1
+                    if d > 0 { differing += 1 }
+                    lo = min(lo, a); hi = max(hi, a)
+                }
+                if most > 257 { over1 += 1 }
+                if most > 514 { over2 += 1 }
+                if most > 2056 { over8 += 1 }
+                if most > worst {
+                    worst = most; worstAt = (x - x0, y - y0)
+                    worstPlain = (0..<3).map { Int(plain.px[i + $0]) / 257 }; worstTwin = (0..<3).map { Int(twinned.px[i + $0]) / 257 }
+                }
+            }
+        }
+        speedFields["twin_pixels_over_1"] = over1
+        speedFields["twin_pixels_over_2"] = over2
+        speedFields["twin_pixels_over_8"] = over8
+        speedFields["twin_worst_at"] = [worstAt.x, worstAt.y]
+        speedFields["twin_worst_plain"] = worstPlain
+        speedFields["twin_worst_twin"] = worstTwin
+        speedFields["file"] = frame.fileName
+        speedFields["twin_px"] = [x1 - x0, y1 - y0]
+        speedFields["twin_max_255"] = Double(worst) / 257
+        speedFields["twin_mean_255"] = Double(sum) / Double(max(count, 1)) / 257
+        speedFields["twin_differing"] = Double(differing) / Double(max(count, 1))
+        speedFields["twin_range_255"] = [Double(lo) / 257, Double(hi) / 257]
+    }
+
+    /// A shortcut pressed as its key would press it (`MacShortcutRegistry.perform`): false where nothing takes it.
+    private func key(_ shortcut: MacShortcut) -> Bool {
+        guard let spec = shortcut.bindings.first else { return false }
+        let before = MacShortcutRegistry.shared.canPerform(UIKeyCommand(title: "", action: #selector(UIResponder.selectAll(_:)), input: spec.input, modifierFlags: spec.flags))
+        guard before else { return false }
+        MacShortcutRegistry.shared.perform(UIKeyCommand(title: "", action: #selector(UIResponder.selectAll(_:)), input: spec.input, modifierFlags: spec.flags))
+        return true
+    }
+
+    /// `zoom:100` / `zoom:fit`: the canvas to actual size (its key) and back: the spring's frames, and for 100 % how
+    /// long until the full-size picture of what is on screen has landed (`fullView`).
+    func zoom(_ to: String) async {
+        guard mode == .develop, let s = session, s.frame != nil else { miss("Expected an open photograph"); return }
+        let settle = CACurrentMediaTime() + 60
+        while s.developed == nil || s.isCatchingUp {
+            if CACurrentMediaTime() >= settle { miss("Initial develop did not settle"); return }
+            await pause(0.025)
+        }
+        let start = mach_absolute_time(), jobs = fullViews
+        guard key(to == "100" ? .actualSize : .fit) else { miss("The zoom key is not taken"); return }
+        speedFields["action_mach"] = start
+        guard to == "100" else { await pause(0.6); return }
+        // A full-size picture already made for this place is shown again without a job: nothing lands then.
+        let deadline = CACurrentMediaTime() + 45, kept = CACurrentMediaTime() + 4
+        while fullViews == jobs, CACurrentMediaTime() < deadline {
+            if CACurrentMediaTime() > kept, model.scheduler.isIdle { break }
+            await pause(0.025)
+        }
+        if fullViews == jobs { speedFields["full_view_kept"] = true; return }
+        speedFields["full_view_ms"] = elapsed(start, fullViewAt)
+        speedFields["full_view_seconds"] = fullViewSeconds
+        // The part on screen is drawn after the render lands; the pass that draws it is made then, once — after the
+        // engine has answered for its numbers, which waits behind whatever the engine is at (a frame's cards, an
+        // import's develop: 2 s and more, seen 2026-12-22). Waited for, not guessed at.
+        let made = CACurrentMediaTime() + 12
+        while FullDetail.madeOnMain == nil, CACurrentMediaTime() < made { await pause(0.05) }
+        await pause(0.5)
+        if let onMain = FullDetail.madeOnMain { speedFields["full_detail_on_main"] = onMain }
+    }
+
+    /// `gridfill`: the library's grid made again with the thumbnails' memory let go (as `thumbs` does), and how long
+    /// until the pictures it shows are in memory again: the first, and the last before two seconds without another.
+    func gridFill() async {
+        guard mode == .library else { miss("Expected the library"); return }
+        let browser = MacLibraryBrowser.shared, previous = browser.fullGrid
+        defer { browser.fullGrid = previous }
+        browser.fullGrid = false
+        await pause(0.15)
+        ThumbnailStore.shared.trim()
+        browser.fullGrid = true
+        let start = mach_absolute_time()
+        speedFields["action_mach"] = start
+        var held = 0, first: Double?, last = 0.0, quiet = CACurrentMediaTime() + 2
+        let deadline = CACurrentMediaTime() + 40
+        while CACurrentMediaTime() < min(deadline, quiet) {
+            let now = model.macLibrary.actionRows.filter { ThumbnailStore.shared.cachedAny(.file($0.url)) != nil }.count
+            if now > held {
+                held = now; last = elapsed(start); quiet = CACurrentMediaTime() + 2
+                if first == nil { first = last }
+            }
+            await pause(1.0 / 120)
+        }
+        speedFields["thumbs_in_memory"] = held
+        speedFields["source_cells"] = model.macLibrary.actionRows.count
+        if let first { speedFields["first_thumb_ms"] = first; speedFields["last_thumb_ms"] = last }
+        else { miss("No thumbnail came back") }
+    }
+
+    /// `cards-scroll`: two seconds of the film grid scrolled down and back, as a wheel scrolls it (the column's first
+    /// scroll view with more cards than it shows).
+    func cardsScroll() async {
+        guard mode == .develop, session?.frame != nil, let window = FilmLabPerfPixels.Marker.mounted.allObjects.compactMap(\.window).first else {
+            miss("Expected an open photograph"); return
+        }
+        var found: [UIScrollView] = []
+        func walk(_ view: UIView) {
+            if let scroll = view as? UIScrollView {
+                if scroll.contentSize.height > scroll.bounds.height + 80, scroll.bounds.height > 120 { found.append(scroll) }
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(window)
+        // The one with the most under it: the film grid (every film's card), not the column that holds it.
+        guard let grid = found.max(by: { $0.contentSize.height < $1.contentSize.height }) else { miss("No film grid to scroll"); return }
+        speedFields["scroll_content"] = [Double(grid.contentSize.width), Double(grid.contentSize.height)]
+        let top = grid.contentOffset.y, room = min(grid.contentSize.height - grid.bounds.height, 900)
+        speedFields["scroll_room"] = Double(room)
+        speedFields["scroll_views"] = found.count
+        let start = CACurrentMediaTime()
+        while CACurrentMediaTime() - start < 2 {
+            let t = CACurrentMediaTime() - start
+            let k = t < 1 ? t : 2 - t
+            grid.setContentOffset(CGPoint(x: grid.contentOffset.x, y: top + room * CGFloat(k)), animated: false)
+            await pause(1.0 / 120)
+        }
+        grid.setContentOffset(CGPoint(x: grid.contentOffset.x, y: top), animated: false)
+    }
+
+    /// `menu:…`: one press in 个性化's or 导出's column, by the closure or the binding the control's own tap runs, so
+    /// the step's display frames after `menu_action_ms` are the menu opening as a hand feels it (the owner, 2026-12-26:
+    /// 「加片边怎么没有丝滑的动画了」「开关也都变得有点卡卡的不跟手」).
+    ///   menu:sw:film-edge:on|off (also date-back, watermark)   个性化's section switches
+    ///   menu:fold:edge.all · menu:filter:NAME                  画幅's 全部 / 收起 by its button's own act; its filter
+    ///   menu:frames:TAG                                        画幅's 全部 / 收起, drawn as it moves
+    ///   menu:format:RAW · menu:view · menu:all                 a film format's card; 整条 / 细边; 画幅's 全部 / 收起
+    ///   menu:fold:export.frame (export.creditMark, export.cameraCaption, …)   a section header's own tap
+    ///   menu:x:border|mark|caption:on|off · menu:x:layout:NAME · menu:x:place:NAME   导出's switches and choices
+    ///   menu:hand:hover|click|hold:X:Y                         a posted pointer at a point of the window (debug builds)
+    ///   menu:x:purpose:KIND · menu:x:preset:N                 用在哪儿's rows: 普通版's places, 专业版's saved recipes
+    ///   menu:scroll                                            two seconds of the column scrolled down and back
+    func menu(_ what: String) async {
+        let parts = what.components(separatedBy: ":")
+        guard let mode, mode != .library, let s = session, let frame = s.frame else { miss("Expected an open photograph"); return }
+        let reduce = FilmLabMotionFlight.current?.reduce ?? UIAccessibility.isReduceMotionEnabled
+        let defaults = UserDefaults.standard
+        var act: (() -> Void)?
+        switch parts[0] {
+        case "scroll": await columnScroll(); return
+        case "scrollto":
+            // The column left at this offset (in its own points), for a shot of what is under the first screen.
+            guard parts.count == 2, let y = Double(parts[1]), let column = pageColumn() else { miss("No column to scroll"); return }
+            let foot = max(0, column.contentSize.height - column.bounds.height)
+            column.setContentOffset(CGPoint(x: column.contentOffset.x, y: min(CGFloat(y), foot)), animated: false)
+            speedFields["scroll_content"] = [Double(column.contentSize.width), Double(column.contentSize.height)]
+            return
+        #if targetEnvironment(macCatalyst) && DEBUG
+        case "hand":
+            // A pointer's own events in the app's own queue (`MacHIDPost`: nothing comes to the front), at a point of the
+            // window: `hover`, `click`, or `hold` — pressed for a second and a half, the window captured under it.
+            guard parts.count == 4, let x = Double(parts[2]), let y = Double(parts[3]) else { miss("Expected menu:hand:WHAT:X:Y"); return }
+            let at = CGPoint(x: x, y: y)
+            let reached: Bool
+            switch parts[1] {
+            case "hover": reached = await MacHIDPost.hover(at)
+            case "click": reached = await MacHIDPost.press(at, moves: 6)
+            case "hold":
+                async let held = MacHIDPost.press(at, moves: 6, hold: 1500)
+                await pause(0.9)
+                MacWindowCapture.capture(named: "held-\(Int(x))-\(Int(y))")
+                reached = await held
+            default: miss("Unknown hand"); return
+            }
+            if !reached { miss("The pointer reached nothing") }
+            return
+        #endif
+        case "sw":
+            guard parts.count == 3, let binding = FilmLabTourHooks.switches[parts[1]] else { miss("No such switch mounted"); return }
+            let on = parts[2] == "on"
+            guard binding.wrappedValue != on else { skip("Switch already there"); return }
+            act = { binding.wrappedValue = on }
+        case "format":
+            guard parts.count == 2, let format = FilmEdgeFormat(rawValue: parts[1]), format != s.edit.filmEdge.format else {
+                skip("No such format, or already chosen"); return
+            }
+            let a = frame.originalSize.aspect
+            let aspect = s.edit.geometry.quarterTurns % 2 == 0 ? a : 1 / max(a, 0.0001)
+            act = { FilmLabEdgeSection.pick(format, session: s, pictureAspect: aspect) }
+        case "all":
+            // 画幅's 全部 / 收起: the kept choice its button toggles.
+            let key = "filmlab.personalize.edge.allFormats"
+            act = { defaults.set(!defaults.bool(forKey: key), forKey: key) }
+        case "filter":
+            // 画幅's filter, as its segments set it (`FilmEdgeFormat.Filter`: all, 135, 120, wide, cine).
+            guard parts.count == 2, let next = FilmEdgeFormat.Filter(rawValue: parts[1]) else { miss("No such filter"); return }
+            act = { DevelopPanelPrefs.shared.filmEdgeFilter = next }
+        case "frames":
+            // `menu:frames:TAG`: 画幅's 全部 / 收起 pressed and the window drawn sixteen times as it moves (with
+            // `--capture-window DIR` and `--filmlab-mode-slow N`), `TAG-NN.png`: the unfolding, to be looked at.
+            guard parts.count == 2 else { miss("Expected menu:frames:TAG"); return }
+            let key = "filmlab.personalize.edge.allFormats", began = CACurrentMediaTime()
+            MacWindowCapture.capture(named: parts[1] + "-00")
+            defaults.set(!defaults.bool(forKey: key), forKey: key)
+            for n in 1...16 {
+                await pause(0.02)
+                MacWindowCapture.capture(named: String(format: "%@-%02d", parts[1], n))
+            }
+            speedFields["frames_seconds"] = CACurrentMediaTime() - began
+            return
+        case "view":
+            let next: FilmEdgeView = s.edit.filmEdge.view == .strip ? .filed : .strip
+            act = { s.change { $0.filmEdge.mode = next } }
+        case "fold":
+            guard parts.count == 2, let hook = FilmLabTourHooks.folds[parts[1]] else { miss("No such section mounted"); return }
+            act = { withAnimation(FilmLabSectionMotion.animation(reduce), hook.toggle) }
+        case "x":
+            guard parts.count == 3 else { miss("Expected menu:x:WHAT:VALUE"); return }
+            let on = parts[2] == "on"
+            switch parts[1] {
+            case "border":
+                guard FilmLabFrameBorderSettings.shared.choice.enabled != on else { skip("Already there"); return }
+                act = { FilmLabFrameBorderSettings.shared.choice.enabled = on; if on { defaults.set(false, forKey: "filmlab.export.fold.frame") } }
+            case "mark":
+                guard FilmLabCreditMarkSettings.shared.enabled != on else { skip("Already there"); return }
+                act = { FilmLabCreditMarkSettings.shared.enabled = on; if on { defaults.set(false, forKey: "filmlab.export.fold.creditMark") } }
+            case "place":
+                guard let place = ExportCreditMark.Placement(rawValue: parts[2]), place != FilmLabCreditMarkSettings.shared.placement else {
+                    skip("No such place, or already chosen"); return
+                }
+                act = { FilmLabCreditMarkSettings.shared.placement = place }
+            case "caption":
+                guard FilmLabCameraCaptionSettings.shared.enabled != on else { skip("Already there"); return }
+                act = { FilmLabCameraCaptionSettings.shared.enabled = on; if on { defaults.set(false, forKey: "filmlab.export.fold.cameraCaption") } }
+            case "layout":
+                guard let layout = ExportCameraCaption.Layout(rawValue: parts[2]), layout != FilmLabCameraCaptionSettings.shared.layout else {
+                    skip("No such layout, or already chosen"); return
+                }
+                act = { FilmLabCameraCaptionSettings.shared.layout = layout }
+            case "purpose":
+                // 普通版's 用在哪儿: another place's row.
+                guard let kind = FilmLabExportPurpose.Kind(rawValue: parts[2]), kind != FilmLabExportPurposeUI.shared.kind else {
+                    skip("No such place, or already chosen"); return
+                }
+                act = { FilmLabExportPurposeCards.choose(kind) }
+            case "preset":
+                // 专业版's: the saved recipe at this place in the list, as its row takes it.
+                let kept = model.recipes.recipes
+                guard let i = Int(parts[2]), kept.indices.contains(i) else { skip("No such preset"); return }
+                let recipe = FilmLabExportRecipe.binding(model.settings, model.recipes)
+                guard recipe.wrappedValue.id != kept[i].id else { skip("Already chosen"); return }
+                act = { withAnimation(.easeOut(duration: 0.15)) { recipe.wrappedValue = ExportRecipe.opening(kept[i]) } }
+            default: miss("Unknown export control"); return
+            }
+        default: miss("Unknown menu step"); return
+        }
+        guard let act else { return }
+        // A frame of rest first, so the press is not charged for whatever the step's start left.
+        await pause(0.3)
+        let now = mach_absolute_time()
+        speedFields["menu_action_ms"] = elapsed(began, now)
+        speedFields["action_mach"] = now
+        let developedBefore = s.developed?.stamp
+        act()
+        speedFields["menu_act_ms"] = elapsed(now)
+        // The picture the press asks for (a film edge is the engine's): when it is the page's. And when the library is
+        // told of the tap (`OpenFrameSession.writeEditAtRest`) — with `--filmlab-perf-tour-input S`, a hand kept at
+        // work in the window for S seconds after the press (`MacInputClock`), which that write waits out.
+        let working = FilmLabCheckArgs.value("--filmlab-perf-tour-input").flatMap(Double.init) ?? 0
+        let awaited = s.editAwaitsLibrary
+        let pressed = CACurrentMediaTime()
+        let until = pressed + max(1.5, working > 0 ? working + 1.5 : 0)
+        while CACurrentMediaTime() < until {
+            if speedFields["menu_developed_ms"] == nil, s.developed?.stamp != developedBefore { speedFields["menu_developed_ms"] = elapsed(now) }
+            if awaited, speedFields["menu_library_ms"] == nil, !s.editAwaitsLibrary { speedFields["menu_library_ms"] = elapsed(now) }
+            if CACurrentMediaTime() - pressed < working { MacInputClock.shared.noteInput() }
+            await pause(1.0 / 120)
+        }
+        if awaited, speedFields["menu_library_ms"] == nil { speedFields["menu_library_waits"] = s.editAwaitsLibrary }
+    }
+
+    /// `menu:scroll`: two seconds of the page's left column scrolled down and back at every display frame, as a wheel
+    /// scrolls it: the widest-content scroll view standing at the window's left edge.
+    /// The page's column of controls: the leftmost scroll view on show with more under it than it shows.
+    func pageColumn() -> UIScrollView? {
+        guard let window = FilmLabPerfPixels.Marker.mounted.allObjects.compactMap(\.window).first
+                ?? UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.windows.first }).first else { return nil }
+        var found: [UIScrollView] = []
+        func shown(_ view: UIView) -> Bool {
+            var v: UIView? = view
+            while let at = v { if at.isHidden || at.alpha < 0.01 { return false }; v = at.superview }
+            return true
+        }
+        func walk(_ view: UIView) {
+            if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height + 80, scroll.bounds.height > 200, shown(scroll) {
+                let r = scroll.convert(scroll.bounds, to: window)
+                if r.width < 620, r.intersects(window.bounds) { found.append(scroll) }
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(window)
+        speedFields["scroll_views"] = found.count
+        return found.min(by: { $0.convert($0.bounds, to: window).minX < $1.convert($1.bounds, to: window).minX })
+    }
+
+    func columnScroll() async {
+        guard let column = pageColumn(), let window = column.window else { miss("No column to scroll"); return }
+        let at = column.convert(column.bounds, to: window)
+        speedFields["scroll_rect"] = [Double(at.minX), Double(at.minY), Double(at.width), Double(at.height)]
+        speedFields["scroll_content"] = [Double(column.contentSize.width), Double(column.contentSize.height)]
+        speedFields["scroll_bounds"] = [Double(column.bounds.width), Double(column.bounds.height)]
+        let top = column.contentOffset.y, room = min(column.contentSize.height - column.bounds.height, 900)
+        speedFields["scroll_room"] = Double(room)
+        await pause(0.3)
+        let began0 = mach_absolute_time()
+        speedFields["menu_action_ms"] = elapsed(began, began0)
+        let start = CACurrentMediaTime()
+        var moves = 0
+        while CACurrentMediaTime() - start < 2 {
+            let t = CACurrentMediaTime() - start
+            let k = t < 1 ? t : 2 - t
+            column.setContentOffset(CGPoint(x: column.contentOffset.x, y: top + room * CGFloat(k)), animated: false)
+            moves += 1
+            await pause(1.0 / 120)
+        }
+        column.setContentOffset(CGPoint(x: column.contentOffset.x, y: top), animated: false)
+        speedFields["scroll_moves"] = moves
+        speedFields["menu_scroll_ms"] = elapsed(began0)
+    }
+
+    /// `pan`: two seconds of a hand moving the picture at the zoom it is at (the transitions check's own move, at every
+    /// display frame: across and back), then what it asks for is waited out.
+    func pan() async {
+        guard mode == .develop, session?.frame != nil else { miss("Expected an open photograph"); return }
+        let jobs = fullViews, start = CACurrentMediaTime()
+        var moves = 0
+        while CACurrentMediaTime() - start < 2 {
+            let t = CACurrentMediaTime() - start
+            let by: CGFloat = t < 1 ? -6 : 6
+            NotificationCenter.default.post(name: DevelopCanvas.checkPan, object: CGSize(width: by, height: by * 0.5))
+            moves += 1
+            await pause(1.0 / 120)
+        }
+        speedFields["pan_moves"] = moves
+        await pause(1.5)
+        speedFields["full_views_asked"] = fullViews - jobs
+    }
+
+    /// `crop`: the crop page opened by its key, a second on it, and left as Cancel leaves it.
+    func crop() async {
+        guard mode == .develop, session?.frame != nil else { miss("Expected an open photograph"); return }
+        let start = mach_absolute_time()
+        guard key(.crop) else { miss("The crop key is not taken"); return }
+        speedFields["action_mach"] = start
+        let deadline = CACurrentMediaTime() + 5
+        while model.router.inlineCrop == nil, CACurrentMediaTime() < deadline { await pause(0.01) }
+        guard model.router.inlineCrop != nil else { miss("The crop page did not open"); return }
+        speedFields["crop_open_ms"] = elapsed(start)
+        await pause(1.2)
+        model.router.inlineCrop = nil
+        await pause(0.8)
+    }
+
+    /// `filter:<kind>`: the library narrowed to a kind of picture (and `filter:all` back).
+    func filter(_ kind: FilmLabRollFilter) async {
+        guard mode == .library else { miss("Expected the library"); return }
+        let before = FilmLabRollFilterState.shared.apply(store.images, library: model.library).count
+        speedFields["action_mach"] = mach_absolute_time()
+        FilmLabRollFilterState.shared.current = kind
+        await pause(0.8)
+        speedFields["rows_before"] = before
+        speedFields["rows_after"] = FilmLabRollFilterState.shared.apply(store.images, library: model.library).count
+    }
+
+    /// `window:resize` / `window:move`: the window's own sweep (`FilmLabResizeProbe`: four seconds of a new size, or a
+    /// new place, at every display frame), on whichever page is in front; the step's frames are the measure.
+    func window(_ kind: String) async {
+        speedFields["action_mach"] = mach_absolute_time()
+        notify_post("com.filmlab.check.window-probe." + kind)
+        await pause(5.5)
+    }
+
+    /// `drag:<kind>`: two seconds of a hand on one control, a write at every display frame through the control's own
+    /// binding (out and back, as `exposure`), and how the picture kept up: the pictures that landed while it moved
+    /// and the time from the lift to the picture of the last value. Film-side (`exposure`, `grain`), the decode's
+    /// (`wb`: a RAW's temperature, as `ScenePanel` writes it), print-side (`print`), Edit's layer (`light`).
+    nonisolated static let dragKinds = ["exposure", "grain", "wb", "print", "light"]
+    func drag(_ kind: String) async {
+        guard mode == .develop, let s = session, let frame = s.frame, !frame.isComposite else {
+            miss("Expected an open single photograph"); return
+        }
+        guard kind == "light" || s.edit.appliesFilm, kind != "wb" || frame.isRAW,
+              kind != "print" || !StockCatalog.shared.isSlide(s.edit.params.filmStock) else { skip("Control inactive for this photo"); return }
+        let settle = CACurrentMediaTime() + 60
+        while s.developed == nil || s.isCatchingUp {
+            if CACurrentMediaTime() >= settle { miss("Initial develop did not settle"); return }
+            await pause(0.025)
+        }
+        // `--filmlab-perf-tour-hdr`: the drags with the photograph's Enable HDR on (the page then draws its rendition,
+        // `HDRImage`), switched before the measured hand and left on.
+        if CommandLine.arguments.contains("--filmlab-perf-tour-hdr"), s.edit.appliesFilm, !s.edit.hdr {
+            s.switchHDR(true)
+            let until = CACurrentMediaTime() + 20
+            await pause(0.3)
+            while s.isCatchingUp, CACurrentMediaTime() < until { await pause(0.025) }
+            await pause(2.0)
+        }
+        speedFields["hdr"] = s.edit.hdr
+        speedFields["headroom_shown"] = HDRScreen.shared.shown
+        guard requireIsolatedLibrary(), self.session === s, uncovered else { miss("Open frame changed during setup"); return }
+        let seconds = 2.0, rate = 60.0, steps = Int(seconds * rate)
+        let write: (Double) -> Void, lift: () -> Void
+        let shown: () -> AnyHashable?
+        switch kind {
+        case "light":
+            let saved = s.edit.adjustments.exposure
+            s.beganEdit()
+            write = { f in s.moveEdit { $0.exposure = saved + (saved > 2 ? -1 : 1) * f } }
+            lift = { s.endedEdit() }
+            let live = s.layer2
+            shown = { live.shown.map { AnyHashable(ObjectIdentifier($0)) } }
+        case "wb":
+            let saved = s.edit.decode, kelvin = saved.temperature
+            s.began(.shoot)
+            write = { f in s.change(underControl: true) { $0.decode.setTemperature(kelvin + (kelvin > 8000 ? -600 : 600) * f) } }
+            // Back as it was kept (As Shot stays As Shot), then the lift.
+            lift = { s.change(underControl: true) { $0.decode = saved }; s.ended() }
+            shown = { s.developed.map { AnyHashable($0.stamp) } }
+        default:
+            let path: WritableKeyPath<FrameEdit, Double>, layer: ParamLayer, span: Double
+            switch kind {
+            case "exposure": (path, layer, span) = (\.params.exposureCompensationEV, .shoot, 1)
+            case "grain": (path, layer, span) = (\.params.effects.grain, .shoot, 0.5)
+            default: (path, layer, span) = (\.params.printBrightnessStops, .print, 1)
+            }
+            let binding = s.binding(path), editing = s.editing(layer)
+            let saved = binding.wrappedValue
+            let sign: Double = kind == "grain" ? (saved > 0.5 ? -1 : 1) : (saved > 2 ? -1 : 1)
+            editing(true)
+            write = { f in binding.wrappedValue = saved + sign * span * f }
+            lift = { editing(false) }
+            shown = { s.developed.map { AnyHashable($0.stamp) } }
+        }
+        // How often the page was told the edit had changed while the hand moved (`OpenFrameSession.edit`): each time
+        // is a pass over every view that reads it.
+        let told = DragTold()
+        told.watch(s)
+        let stampBefore = s.developed?.stamp
+        let start = CACurrentMediaTime()
+        var sample = 0, writes = 0, pictures = 0, last = shown(), landed: [Double] = []
+        func look() {
+            let now = shown()
+            if now != last { last = now; pictures += 1; landed.append((CACurrentMediaTime() - start) * 1000) }
+        }
+        while sample < steps {
+            let delay = start + Double(sample + 1) / rate - CACurrentMediaTime()
+            if delay > 0 { await pause(delay) }
+            look()
+            // A stalled UI coalesces drag events. Never burst missed writes into one main turn.
+            sample = min(steps, max(sample + 1, Int((CACurrentMediaTime() - start) * rate)))
+            // Out and back, never the same value twice in a row but at the turn.
+            write(Double(min(sample, steps - sample)) / Double(steps / 2))
+            writes += 1
+        }
+        let during = pictures, moved = CACurrentMediaTime()
+        let twinDuring = s.developedCGImage.flatMap(DisplayPicture.of) != nil
+        told.watching = false
+        let toldDuring = told.count
+        lift()
+        // The picture of the value the hand left: the last one to land once nothing is owed.
+        var caughtUp = moved
+        let deadline = moved + 10
+        while CACurrentMediaTime() < deadline {
+            await pause(0.004)
+            let before = pictures
+            look()
+            if pictures != before { caughtUp = CACurrentMediaTime() }
+            if !s.isCatchingUp, CACurrentMediaTime() - max(caughtUp, moved) > 0.6 { break }
+        }
+        let gaps = zip(landed.dropFirst(), landed).map { $0 - $1 }.sorted()
+        speedFields["file"] = frame.fileName
+        speedFields["drag_writes"] = writes
+        speedFields["drag_seconds"] = moved - start
+        speedFields["pictures_during"] = during
+        speedFields["pictures_per_second"] = Double(during) / max(moved - start, 0.001)
+        speedFields["first_picture_ms"] = landed.first ?? -1
+        speedFields["picture_gap_p50_ms"] = gaps.isEmpty ? -1 : gaps[gaps.count / 2]
+        speedFields["picture_gap_max_ms"] = gaps.last ?? -1
+        speedFields["after_lift_ms"] = pictures > during ? (caughtUp - moved) * 1000 : 0
+        speedFields["pictures_after"] = pictures - during
+        speedFields["edit_told_during"] = toldDuring
+        // The picture the page is left with is the one of the edit it is left with (the hand comes back to where it
+        // began, so it is also the picture from before the drag).
+        let wanted = s.shownEdit
+        speedFields["stamp_wanted"] = model.darkroom.stamp(frame, edit: wanted, longEdge: frame.previewDevelopLongEdge(wanted)) ?? ""
+        speedFields["stamp_after"] = s.developed?.stamp ?? ""
+        speedFields["stamp_before"] = stampBefore ?? ""
+        speedFields["edit_is_shown_edit"] = s.edit == wanted
+        // The canvas draws the picture's twin for the screen (`DisplayPicture`), under the hand and after it; the picture
+        // itself stays the 16-bit one.
+        speedFields["twin_during"] = twinDuring
+        speedFields["twin_after"] = s.developedCGImage.flatMap(DisplayPicture.of) != nil
+        speedFields["bits_after"] = s.developedCGImage?.bitsPerComponent ?? 0
+        speedFields["caught_up"] = !s.isCatchingUp
     }
 
     func timedEdit(_ kind: String) async {

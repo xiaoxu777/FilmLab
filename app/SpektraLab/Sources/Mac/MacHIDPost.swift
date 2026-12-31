@@ -26,8 +26,25 @@ import UIKit
 enum MacHIDPost {
     /// The key window, in which a check's points are given.
     static var window: UIWindow? {
+        if let target, target.windowScene != nil { return target }
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         return windows.first(where: \.isKeyWindow) ?? windows.first { !$0.isHidden && $0.bounds.width > 200 } ?? windows.first
+    }
+
+    /// The window the acts go to where the app has two (`--stock-compare-check`: 胶片对比's own window); nil: the key one.
+    static weak var target: UIWindow?
+
+    /// A press and a lift at `p` with nothing before it but `moves` moves of the pointer onto it (0: the press is the
+    /// first the window hears of the pointer there), the lift `hold` ms after the press.
+    static func press(_ p: CGPoint, moves: Int = 0, from: CGPoint? = nil, hold: Int = 60) async -> Bool {
+        await act("press \(f(p)) after \(moves) moves") { w in
+            let a = from ?? CGPoint(x: p.x - 9, y: p.y)
+            if moves > 0 { for i in 1...moves { let t = CGFloat(i) / CGFloat(moves); await mouse(5, CGPoint(x: a.x + (p.x - a.x) * t, y: a.y + (p.y - a.y) * t), w) } }
+            await mouse(1, p, w)
+            try? await Task.sleep(for: .milliseconds(hold))
+            await mouse(2, p, w)
+            try? await Task.sleep(for: .milliseconds(120))
+        }
     }
 
     /// Why the acts stopped (an act that brought the app to the front), or nil.
@@ -145,6 +162,11 @@ enum MacHIDPost {
     /// points smaller, so by its aspect), the largest.
     private static func nsWindow(for ui: UIWindow) -> NSObject? {
         guard let all = nsApp?.value(forKey: "windows") as? [NSObject] else { return nil }
+        // Two windows of the app (胶片对比's): by the scene's title, which is the window's.
+        if target != nil, let title = ui.windowScene?.title, !title.isEmpty,
+           let named = all.first(where: { ($0.value(forKey: "isVisible") as? Bool) == true && ($0.value(forKey: "title") as? String) == title }) {
+            return named
+        }
         let aspect = ui.bounds.width / max(ui.bounds.height, 1)
         return all.filter { w in
             guard (w.value(forKey: "isVisible") as? Bool) == true, let f = (w.value(forKey: "frame") as? NSValue)?.cgRectValue, f.height > 0 else { return false }

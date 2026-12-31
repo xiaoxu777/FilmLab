@@ -1,5 +1,8 @@
 # The 图层 (Layers) panel, and the double exposure on the Mac: the design
 
+> **Since 2026-12-26 the panel is a page, 蒙版, with a way in and a way back: §16.** Where §2–§5, §7 and §9 describe the
+> 图层 card (its place under the histogram, its fold, its measures, its 胶片 row, its words), §16 is what runs.
+
 Status: **drawings and spec for the owner's approval. Nothing is built.** Date: 2026-11-11.
 Branch `mac/layers-2026-11-11` (off the integration branch at 5c5b890d). Brief: PRD-D §3.6, §3.7, §5b, §6
 (`PRD/PRD-D-lens-film-edge-double-layers-2026-11-11.md`).
@@ -177,6 +180,13 @@ model keeps once for the piece, so a picture has none: one line says so, 选择�
 the tool list stands down at 0.38. The eye and Balance work as in 冲洗. This replaces
 `DevelopWorkspace`'s two `onChange` handlers that move a pair's pick to 胶片 when Edit opens: the page no longer
 changes a selection the user made. When masks come, a mask layer has its own edits in this same place.
+
+**The way in (the owner, 2026-12-26: "进入二级调色时应当默认先在总的调整界面").** Going into 二级调色 from another mode (the
+mode row, its key, the library's 二级调色) opens the 调整 tab with 胶片 picked, whatever tab was last shown and whatever
+row was picked: `LayerRules.gradingEntry`, `FilmLabGradeState.enter`. The row is given back to the mode it came from
+when 二级调色 is left without another pick (`LayerRules.gradingExit`), so 冲洗 → 二级调色 → 冲洗 keeps the pick (check 6
+below) and no selection is lost. A row picked inside 二级调色 is kept as above; the stand-down line is what a picture's
+row picked *there* shows. The next photograph opened while grading keeps the tab.
 
 ### 5.3 裁剪 and Reset
 
@@ -767,3 +777,36 @@ make them, 不透明度 and the two buttons under the list; that design and how 
 is as above, with + and − dimmed and one line at its foot saying mask layers are a single photograph's for now. In
 every build since M1c (2026-11-13: 主体 · 背景 · 人, 组合蒙版, 完善蒙版…, the geometry mark; `FeatureFlags.maskLayers`),
 which also builds the composed sentence of §14's item 8 for a photograph's panel ("3 个图层，选中渐变 1").
+
+## 16. The 蒙版 page (方案 A, 2026-12-26)
+
+The owner, of the card over the column: 「图三，图层功能不明确，用户根本找不到怎么返回上级菜单。图层的显示方式请参考
+Lightroom」. Two sets of drawings were shown and **方案 A** was picked. The mechanism is unchanged (a pick scopes the
+column, §5; every act one step of Undo); how it is reached, left and drawn is new.
+
+**In.** 冲洗 and 二级调色 have one row under the histogram, 44 high with the column's own header look (`LayersEntryRow`,
+`layers.enter`): 「蒙版 只调照片的一部分 ›」, with masks 「蒙版 3 个 ›」; a pair 「半格组 2 张 ›」, a double 「多重曝光 2 张 ›」, in
+accent 「还差 1 张」 while one is lacking. The whole row is pressed. It opens on the row it was last on, else the first
+listed (`LayerRules.entry`). 二级调色's 局部 opens it too, `B` opens it with the brush lit, and a picture clicked on the
+canvas opens its own.
+
+**Back.** The page has 「‹ 返回冲洗」 or 「‹ 返回二级调色」 in the row's place, the whole width to press, Esc said at its end
+(`LayersBackBar`, `layers.back`). The two fade into each other; the column under them steps as between two modes
+(`FilmLabModeMotion.step`), and Reduce Motion takes both away. 胶片 is no longer a row: it is the column the page was
+entered from, and `layerPick == .film` still says so.
+
+**The page** (`LayersPage`; the measures are `LayerRowMetric`'s): rows 40 high with a 42 × 28 thumbnail, the picked one on a
+quiet ground (not the white capsule), ⋯ on the picked row, the eye at the end. A pair's or a double's: their pictures,
+平衡 under them, then the picked picture's controls in one run (`LayerPictureColumn`: 摆放, 测光, 曝光, 白平衡, 日期后背,
+照片) without folds. A photograph's: MASKS-SPEC §16. A watermark is not listed: its page is 个性化's.
+
+**When it closes by itself.** Another photograph keeps the page open where both are single photographs, as Lightroom's
+does; to or from a pair or a double it closes (`LayerRules.follows`). 二级调色 opened from another mode opens on the whole
+picture, and 冲洗 gets its row back when 二级调色 is left (`gradingEntry`, `gradingExit`). 个性化 and 导出 have no such page.
+
+**Keys.** Esc puts away one thing at a time: an open list, then the tool in the hand, then the page. ↑ ↓ move over the
+page's rows and stop at its ends. While 摆放 is open Esc does nothing here: it is left by its own 取消 or 完成.
+
+**Gone:** the card, its head and fold (`DevelopPanelPrefs.layersCollapsed`), its foot lines (what could not be done is
+said where it was asked for), the 胶片 row and the link back at a page's foot, the watermark rows
+(`WatermarkRows.swift`), the folds of a picture's page.

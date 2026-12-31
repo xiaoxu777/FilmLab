@@ -364,13 +364,20 @@ struct MacLibraryGrid: View, Equatable {
                 .onAppear {
                     browser.columns = layout.columns
                     // FilmLab (2026-11-24): a grid made again (the hidden page under 冲洗 is taken out while the window
-                    // is resized, `ShellContent`) opens on the photo in focus, not at the top.
-                    if let id = browser.focus, let i = rows.firstIndex(where: { $0.id == id }) {
+                    // is resized, `ShellContent`; a new quick filter, below) opens on the photo in focus, not at the top —
+                    // or, the focus filtered out, on the first chosen photo still shown (`MacFilterScroll.landing`).
+                    if let id = MacFilterScroll.landing(rows: rows.lazy.map(\.id), focus: browser.focus, selection: browser.selection),
+                       let i = rows.firstIndex(where: { $0.id == id }) {
                         proxy.scrollTo(MacRowLayout.RowID(i / max(layout.columns, 1)), anchor: .center)
                     }
                 }
                 .onChange(of: layout.columns) { _, n in browser.columns = n }
             }
+            // The roll's quick filters (留用, 不要, 精选, the dots, 隐藏不要的) narrow the rows after the store, so the
+            // resets above never saw them: the old offset outlived the shorter list and the grid looked empty (the
+            // owner, 2026-12-21). `scrollTo` could not undo it (SwiftUI kept its offset), so a new filter is a new
+            // scroll view, at the top, then `.onAppear` above (`MacFilterScroll`).
+            .id(FilmLabRollFilterState.shared.scrollScope(rowsRevision))
         }
         .onAppear { MacPerfProbe.shared?.gridLifecycle("gridMounted") }
         .onDisappear { MacPerfProbe.shared?.gridLifecycle("gridUnmounted") }

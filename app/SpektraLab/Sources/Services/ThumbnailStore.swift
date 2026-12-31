@@ -373,7 +373,8 @@ struct FramePicture: View {
                     if hdrLook != nil, shown.imageOrientation == .up, let cg = shown.cgImage {
                         HDRImage(image: measuringProof { GamutProof.shared.proofed(cg, gamutProof) }, contentMode: contentMode)
                     } else {
-                        Image(uiImage: measuringProof { GamutProof.shared.proofed(shown, gamutProof) }).resizable().aspectRatio(contentMode: contentMode)
+                        // Drawn by its twin for the screen where it carries one (`DisplayPicture`): a page's own picture.
+                        Image(uiImage: DisplayPicture.drawn(measuringProof { GamutProof.shared.proofed(shown, gamutProof) })).resizable().aspectRatio(contentMode: contentMode)
                     }
                 }
                 #if targetEnvironment(macCatalyst)
@@ -404,6 +405,22 @@ struct FramePicture: View {
                 loaded = (picture, made)
             }
         }
+    }
+}
+
+extension DisplayPicture {
+    nonisolated(unsafe) private static var drawnKey: UInt8 = 0
+
+    /// `image` as a view draws it: its twin for the screen where its picture carries one, else itself. Only for what is
+    /// put on the screen as it is (an `Image`, a `Canvas`'s draw): whatever reads or works on the pixels — a raster, a
+    /// filter, a check, an export — takes the picture itself, so the store hands out that and each view asks here.
+    /// The same `UIImage` each time for the same picture.
+    static func drawn(_ image: UIImage) -> UIImage {
+        guard let twin = image.cgImage.flatMap(DisplayPicture.of) else { return image }
+        if let kept = objc_getAssociatedObject(image, &drawnKey) as? UIImage, kept.cgImage === twin { return kept }
+        let made = UIImage(cgImage: twin, scale: image.scale, orientation: image.imageOrientation)
+        objc_setAssociatedObject(image, &drawnKey, made, .OBJC_ASSOCIATION_RETAIN)
+        return made
     }
 }
 

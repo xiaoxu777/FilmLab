@@ -1,23 +1,24 @@
-//  LayerRules.swift — the 图层 (Layers) panel as rules, with no view in them (design/layers/LAYERS-SPEC.md §4, §5).
+//  LayerRules.swift — the 蒙版 page and a composite's pictures as rules, with no view in them
+//  (design/layers/LAYERS-SPEC.md §3, §4, §5).
 //
-//  PRD-D §3.7 (the owner, 2026-11-11): one panel, 图层, in both 冲洗 and 编辑; 胶片 always on top, the pictures
-//  under it — a pair's 左格 · 右格 (上格 · 下格 turned), a double exposure's 上层 · 下层; a picked row scopes the
-//  column. What this file holds is everything of that which is not a drawing: which rows a piece has and in
-//  which order, what each is called, what a picked row's page holds in each mode, the eye's three states, where
-//  ↑ and ↓ land, and why a piece will not export. Foundation only, so `tools/layers_selftest.swift` compiles it
-//  on a Mac with the model and holds it, and the panel, the page and the live check read the same rule.
+//  A photograph, a pair and a double exposure have rows: 胶片 (the whole) always first, the pictures under it — a
+//  pair's 左格 · 右格 (上格 · 下格 turned), a double exposure's 上层 · 下层 — or a photograph's masks, newest first; the
+//  picked row scopes the column (PRD-D §3.7). Since 方案 A (the owner, 2026-12-26) 胶片 is not drawn as a row: it is the
+//  mode's own column, which the page was entered from and 返回 leads back to (`showsPage`, `listed`). What this file
+//  holds is everything of that which is not a drawing: which rows a piece has and in which order, what each is called,
+//  when the column is the page and which row it opens on, what a picked row's page holds in each mode, the eye's three
+//  states, where ↑ and ↓ land, and why a piece will not export. Foundation only, so `tools/layers_selftest.swift`
+//  compiles it on a Mac with the model and holds it, and the page and the live check read the same rule.
 //
-//  **A single photograph's mask layers are rows too** (MASKS-SPEC §3, §4, §11; PRD-E): 胶片, then the edit's mask
-//  layers newest first, each saying its stage in a word, its opacity when not 100 and its eye a real switch. M1 has
-//  them on a single photograph only (`takesMasks`); a pair's and a double's rows are today's, and their foot says why
-//  (`maskRefusal`). What a new layer is called, how many a stage holds and what each stage's page has are
+//  **A single photograph's masks** (MASKS-SPEC §3, §4, §11; PRD-E) each say their stage, their opacity when not 100
+//  and have an eye that is a real switch. M1 has them on a single photograph only (`takesMasks`; `maskRefusal` says why
+//  where one is asked for). What a new one is called, how many a stage holds and what each stage's page has are
 //  `MaskRules.swift`'s.
 //
 //  **A single photograph's watermarks are rows too** (PRD-8 on the Mac; the owner, 2026-11-15: "it is treated as a
-//  layer"): directly under 胶片, the topmost mark first (the model keeps them bottom first), above the mask layers; each
-//  says its stage in a word (成片 · 底片, as a mask row says its own), its opacity when not 100, and its eye a real
-//  switch; a mark the library no longer has says so. Single photographs only (`WatermarkRules`, W5): a pair's and a
-//  double's foot says why. A picked watermark row's page is its own in both modes (`LayerPage.watermark`).
+//  layer"), for the canvas and the history: directly under 胶片, the topmost mark first (the model keeps them bottom
+//  first). Their page is 个性化's (`WatermarkPage`), so the 蒙版 page lists none. Single photographs only
+//  (`WatermarkRules`, W5).
 //
 //  **A double's sections are derived, not written twice.** `DoublePanelKind.of` (`DoubleRules.swift`) is the
 //  rule for five tabs; a picture's page on the Mac is one scroll, so `sections` asks that rule
@@ -35,7 +36,7 @@ enum LayerPiece: Equatable, Sendable {
     var isSingle: Bool { self == .single }
 }
 
-/// One row of the panel: the film (the whole), or one of its pictures.
+/// One row: the film (the whole), or one of its pictures.
 enum LayerPick: Hashable, Sendable {
     case film
     /// A half-frame pair's frame.
@@ -94,7 +95,7 @@ enum LayerPick: Hashable, Sendable {
     }
 }
 
-/// A row as the panel draws it.
+/// A row as the page draws it.
 struct LayerRow: Equatable, Identifiable, Sendable {
     /// What the row holds.
     enum Content: Equatable, Sendable {
@@ -184,7 +185,7 @@ enum LayerSection: String, CaseIterable, Sendable {
     case photograph
 }
 
-/// What the column shows under the panel for the picked row.
+/// What the column shows for the picked row.
 enum LayerPage: Equatable, Sendable {
     /// 胶片: the column as it is for a photograph, with the piece's own section in 格式.
     case film
@@ -204,7 +205,7 @@ enum LayerPage: Equatable, Sendable {
 enum LayerRules {
     // MARK: the rows
 
-    /// The panel's rows, top to bottom: 胶片 first, always; a pair's frames in the picture's order, a double's
+    /// The rows, top to bottom: 胶片 first, always; a pair's frames in the picture's order, a double's
     /// top before its bottom (the words say so, though the model's list is bottom first); a single photograph's mask
     /// layers newest first (`maskRows`). `lensCorrection`: the edit's, for the geometry mark; nil marks nothing.
     /// `lensWord`: whose correction it is (`OpenFrameSession.lensWord`).
@@ -281,7 +282,7 @@ enum LayerRules {
 
     // MARK: the pick
 
-    /// The pick as the panel holds it: a row the piece does not have is 胶片 (another frame opened on the page, a
+    /// The pick as the page holds it: a row the piece does not have is 胶片 (another frame opened on the page, a
     /// mask layer removed or undone away).
     static func held(_ pick: LayerPick, in piece: LayerPiece, layers: LocalLayers? = nil, marks: [WatermarkPlacement] = []) -> LayerPick {
         switch (pick, piece) {
@@ -292,6 +293,16 @@ enum LayerRules {
         }
     }
 
+    /// **The row 二级调色 opens on**, when the mode row (or ⌘3, or the library's 二级调色) goes there from another mode: 胶片,
+    /// the whole picture, whatever row was picked (the owner, 2026-12-26: "进入二级调色时应当默认先在总的调整界面"). A mask
+    /// layer's own page, a watermark's, a pair's frame or a double's exposure (whose page in 编辑 is the tools standing
+    /// down) are a click away behind the 蒙版 row; nothing is removed. Once inside, a pick is the person's, as before.
+    static func gradingEntry(_ pick: LayerPick) -> LayerPick { .film }
+
+    /// **The row 冲洗 gets back** when 二级调色 is left: the one `left` there on the way in, unless another row was
+    /// picked while grading. So 冲洗 → 二级调色 → 冲洗 still keeps the pick (LAYERS-SPEC §12, check 6).
+    static func gradingExit(_ pick: LayerPick, left: LayerPick?) -> LayerPick { pick == .film ? left ?? .film : pick }
+
     /// ↑ (−1) and ↓ (+1): the row before or after, stopping at the ends. `among` narrows the rows that can be
     /// landed on (摆放: the two exposures only).
     static func step(_ pick: LayerPick, by delta: Int, in rows: [LayerRow], among allowed: (LayerRow) -> Bool = { _ in true }) -> LayerPick {
@@ -300,16 +311,38 @@ enum LayerRules {
         return open[min(max(i + delta, 0), open.count - 1)]
     }
 
-    /// What the folded head says at its trailing edge: the picked row's name, after the count of mask layers where
-    /// there are any ("蒙版 3 · 渐变 1", MASKS-SPEC §3).
-    static func summary(_ pick: LayerPick, in rows: [LayerRow]) -> String {
-        let name = rows.first { $0.pick == pick }?.name ?? L("Film")
-        let masks = rows.filter { $0.pick.maskID != nil }.count
-        let marks = rows.filter { $0.pick.watermarkID != nil }.count
-        let counted = (marks == 0 ? [] : [marks == 1 ? L("1 watermark") : L("\(marks) watermarks", as: "on a photo")])
-            + (masks == 0 ? [] : [L("\(masks) masks")])
-        return (counted + [name]).joined(separator: Fmt.dot)
+    // MARK: the page (方案 A, the owner's pick 2026-12-26: "图层的显示方式请参考 Lightroom")
+
+    /// **Whether the column is the 蒙版 page** — a photograph's masks, or a pair's or a double's pictures — and not the
+    /// mode's own column. A mask or a picture picked is on it whatever opened it; with 胶片 picked a photograph's page is
+    /// open only where it was opened (`open`: nothing picked yet, a new mask being made) or while a mask tool is lit, so a
+    /// tool in the hand always has its page, and its way back, on screen. A pair and a double have nothing to show with
+    /// 胶片 picked.
+    static func showsPage(_ piece: LayerPiece, pick: LayerPick, open: Bool, tool: Bool) -> Bool {
+        switch pick {
+        case .mask: takesMasks(piece)
+        case .frame, .exposure: true
+        case .watermark: false
+        case .film: takesMasks(piece) && (open || tool)
+        }
     }
+
+    /// The rows the page lists: all but 胶片, which is the column the page was entered from (返回 leads back to it).
+    static func listed(_ rows: [LayerRow]) -> [LayerRow] { rows.filter { $0.pick != .film && $0.pick.watermarkID == nil } }
+
+    /// What the picked row is called; nothing where there is no such row.
+    static func name(of pick: LayerPick, in rows: [LayerRow]) -> String { rows.first { $0.pick == pick }?.name ?? "" }
+
+    /// **The row the page opens on**: the one it was last on while that is still there, else the first listed — a
+    /// photograph's newest mask, a double's top, a pair's first frame. Nil: a photograph with no mask yet.
+    static func entry(_ rows: [LayerRow], last: LayerPick?) -> LayerPick? {
+        let open = listed(rows).map(\.pick)
+        return last.flatMap { open.contains($0) ? $0 : nil } ?? open.first
+    }
+
+    /// Whether the page stays open from one photograph to the next (Lightroom's does): from a photograph's masks to
+    /// another photograph's. Anything else opens the next picture's own column.
+    static func follows(from: LayerPiece, to: LayerPiece, open: Bool) -> Bool { open && takesMasks(from) && takesMasks(to) }
 
     // MARK: the eye (LAYERS-SPEC §6.5)
 
@@ -325,28 +358,23 @@ enum LayerRules {
         eyes(double, has: has) ? alone : nil
     }
 
-    // MARK: what the panel holds
-
-    /// No panel is its head alone on the Mac (MASKS-SPEC §3): a single photograph's unfolds, for its mask layers and
-    /// the two rows that make them. (LAYERS-SPEC §4.1's one line was the single frame's before M1.)
-    /// While `FeatureFlags.maskLayers` is off (a release build until the mask tools land) a single frame's is, as it was.
-    static func isOneLine(_ piece: LayerPiece) -> Bool { FeatureFlags.maskLayers ? false : piece.isSingle }
+    // MARK: what the page holds
 
     /// Whether the piece takes mask layers: a single photograph, in M1 (PRD-E §3, MASKS-SPEC §4.4) — and only where the
-    /// panel shows them (`FeatureFlags.maskLayers`). A layer kept in an edit applies whatever this says.
+    /// page shows them (`FeatureFlags.maskLayers`). A layer kept in an edit applies whatever this says.
     static func takesMasks(_ piece: LayerPiece) -> Bool { FeatureFlags.maskLayers && piece.isSingle }
 
-    /// Why a pair or a double shows no mask layer, said at the panel's foot (MASKS-SPEC §4.4); nil for a photograph.
+    /// Why a pair or a double takes no mask, said where one is asked for (二级调色's 局部; MASKS-SPEC §4.4); nil for a photograph.
     static func maskRefusal(_ piece: LayerPiece) -> String? {
-        takesMasks(piece) ? nil : L("Mask layers are for single photographs for now")
+        takesMasks(piece) ? nil : L("Masks are for single photographs for now")
     }
 
-    /// Balance is in the panel exactly when there are two exposures to balance.
+    /// Balance is on the page exactly when there are two exposures to balance.
     static func showsBalance(_ piece: LayerPiece) -> Bool {
         if case .double(let double) = piece { double.balance != nil } else { false }
     }
 
-    /// **Why the piece will not export**, said at the panel's foot before it is asked (LAYERS-SPEC §6.8); nil
+    /// **Why the piece will not export**, said when it is asked (LAYERS-SPEC §6.8); nil
     /// when it will. The same sentences `ExportService` gives a refused item.
     static func refusal(_ piece: LayerPiece, has: (UUID) -> Bool) -> String? {
         switch piece {
@@ -360,42 +388,9 @@ enum LayerRules {
         }
     }
 
-    enum Metric {
-        static let head: CGFloat = 32
-        static let row: CGFloat = 30
-        static let underRows: CGFloat = 6
-        /// The rule, `ValueSlider`'s 40 and the 4 under it.
-        static let balance: CGFloat = 44.5
-        /// The selection row (主体 · 背景 · 人) and the tool row (MASKS-SPEC §2).
-        static let selectionRow: CGFloat = 36
-        static let toolRow: CGFloat = 36
-        /// 不透明度: where a double's Balance sits, the same 44.5.
-        static let opacity: CGFloat = 44.5
-        /// 组合蒙版 · 完善蒙版…: 2, the buttons' 28, 10.
-        static let buttons: CGFloat = 40
-        /// Past five rows (胶片 and four layers) the list scrolls within this (MASKS-SPEC §2, decision 7).
-        static let listCap: CGFloat = 150
-    }
-
-    /// The rows' list: 30 a row, scrolling inside 150 past five rows. `n`: the rows under 胶片 (mask layers and watermarks).
-    static func listHeight(masks n: Int) -> CGFloat { min(Metric.row * CGFloat(n + 1), Metric.listCap) }
-
-    /// The card's height without its foot note (which wraps, and is measured where it is drawn): 32 folded; a single
-    /// photograph 140 with no mask layer and 224.5 + 30 n with n (the card stopping at 344.5); 128 a pair, 172.5 a
-    /// double — today's, the two rows not shown there in M1 (MASKS-SPEC §2, §4.4).
-    static func height(_ piece: LayerPiece, masks n: Int = 0, folded: Bool) -> CGFloat {
-        guard !folded, !isOneLine(piece) else { return Metric.head }
-        guard takesMasks(piece) else {
-            return Metric.head + Metric.row * 3 + Metric.underRows + (showsBalance(piece) ? Metric.balance : 0)
-        }
-        let tools = Metric.selectionRow + Metric.toolRow
-        let list = listHeight(masks: n) + Metric.underRows
-        return Metric.head + tools + list + (n > 0 ? Metric.opacity + Metric.buttons : 0)
-    }
-
     // MARK: what a picked row scopes (LAYERS-SPEC §5)
 
-    /// The column under the panel for `pick`. A mask layer's page is its own in both modes (MASKS-SPEC §5).
+    /// The column for `pick`. A mask layer's page is its own in both modes (MASKS-SPEC §5).
     static func page(_ pick: LayerPick, piece: LayerPiece, mode: LayerMode, has: (UUID) -> Bool,
                      layers: LocalLayers? = nil, marks: [WatermarkPlacement] = []) -> LayerPage {
         let pick = held(pick, in: piece, layers: layers, marks: marks)

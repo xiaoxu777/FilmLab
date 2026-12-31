@@ -27,10 +27,16 @@ final class FilmLabFinish {
 }
 
 private struct FilmLabColumnStageKey: EnvironmentKey { static let defaultValue = Int.max }
+private struct FilmLabSectionOpeningKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     fileprivate var filmLabColumnStage: Int {
         get { self[FilmLabColumnStageKey.self] }
         set { self[FilmLabColumnStageKey.self] = newValue }
+    }
+    /// A section's body is being admitted a row a frame as it unfolds (`FilmLabSectionOpenStage`).
+    fileprivate var filmLabSectionOpening: Bool {
+        get { self[FilmLabSectionOpeningKey.self] }
+        set { self[FilmLabSectionOpeningKey.self] = newValue }
     }
 }
 
@@ -41,12 +47,15 @@ struct FilmLabStagedRow<Content: View>: View {
     let height: CGFloat
     @ViewBuilder var content: () -> Content
     @Environment(\.filmLabColumnStage) private var stage
+    @Environment(\.filmLabSectionOpening) private var opening
     @State private var seen = false
 
     var body: some View {
         Group {
-            if seen || order <= stage { FilmLabSwitchTiming.measure("personalize.row.body", content) }
-            else { Color.clear.accessibilityHidden(true) }
+            // While its section unfolds, a row waits for its own turn even in view: every row of the first screen is
+            // "seen" in the unfolding's first frame, which would make them all in the second.
+            if (seen && !opening) || order <= stage { FilmLabSwitchTiming.measure("personalize.row.body", content) }
+            else { Color.clear.accessibilityHidden(true).allowsHitTesting(false) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: height)
@@ -77,6 +86,42 @@ struct FilmLabColumnMount: ViewModifier {
     }
 }
 
+/// A section's body as its switch unfolds it: its rows admitted one a frame (`FilmLabStagedRow`), the chosen
+/// format's first, instead of all in the turn of the press. The film edge's body is eighteen pictures of this photo
+/// and five panels; made whole at the press it held the main thread 110 ms (Release, an M1 Max, the library's write
+/// already out of the press: `OpenFrameSession.commit`) before the unfolding and the edge's morph could draw a
+/// frame (the owner, 2026-12-26: 「加片边怎么没有丝滑的动画了」). Each row keeps its height from the first frame
+/// (`FilmLabStagedRow`'s placeholder), so nothing below it moves; the rows are all in by ~0.1 s, inside the
+/// unfolding's 0.3. A body mounted with its column (the page opened with the edge on) follows the column's own
+/// staging as before: the lesser of the two.
+/// `open` false: only what is of order 0 is made (画幅's one row, `FilmLabRowFold`), until it is true, which starts the
+/// rows' turns.
+struct FilmLabSectionOpenStage: ViewModifier {
+    var open = true
+    @Environment(\.filmLabColumnStage) private var outer
+    @State private var stage = 0
+    /// Mounted open while its column was still being staged (the page opened with the section on): the column's alone.
+    @State private var withColumn: Bool?
+
+    func body(content: Content) -> some View {
+        let last = FilmLabColumnMount.formatRows + 5
+        let column = withColumn ?? (outer < last)
+        content
+            .environment(\.filmLabColumnStage, !open ? 0 : column ? outer : min(outer, stage))
+            .environment(\.filmLabSectionOpening, !open || (!column && stage < last))
+            .onAppear { if withColumn == nil { withColumn = open && outer < last } }
+            .task(id: open) {
+                guard open else { stage = 0; withColumn = false; return }
+                guard !(withColumn ?? (outer < last)) else { return }
+                while stage < last {
+                    await withCheckedContinuation { continuation in AfterFrame.run { continuation.resume() } }
+                    guard !Task.isCancelled else { return }
+                    stage += 1
+                }
+            }
+    }
+}
+
 /// 个性化's column: 片边, 日期后背, 水印, and the row that puts them onto the rest of the batch.
 struct FilmLabPersonalizeColumn: View {
     let session: OpenFrameSession
@@ -100,14 +145,15 @@ struct FilmLabPersonalizeColumn: View {
 
     @State private var checkScrollRoom: CGFloat = 0
     @State private var watermarkTyping = false
-    @AppStorage("filmlab.personalize.edge.more") private var edgeMore = false
+    @KeptSetting("filmlab.personalize.edge.more") private var edgeMore = false
+    @KeptSetting("filmlab.personalize.edge.allFormats") private var edgeAll = false
 
     private var foldStates: [Bool] {
         let e = edit
         return [(e.appliesFilm || frame.allowsEdgeOnly) && e.filmEdge.active,
                 e.appliesFilm && e.dateBack.active && !FilmEdgeOptions.printsNothing(e.dateBack, e.filmEdge),
                 e.watermarks.contains { $0.on } || watermarkTyping,
-                !FeatureFlags.simpleWindow && edgeMore]
+                !FeatureFlags.simpleWindow && edgeMore, edgeAll]
     }
 
     private var checkScrollTarget: String? {
@@ -184,7 +230,9 @@ struct FilmLabPersonalizeSection<Content: View>: View {
     @Environment(\.filmLabColumnRising) private var columnRising
 
     var body: some View {
-        VStack(spacing: 0) {
+        // The perf tour flips the switch by its own binding (`FilmLabPerfTour`'s `menu:sw:`).
+        if FilmLabPerfTour.enabled { FilmLabTourHooks.switches[id] = $isOn }
+        return VStack(spacing: 0) {
             HStack(spacing: 11) {
                 Image(systemName: symbol)
                     .font(Theme.Font.ui(14, .medium))
@@ -205,7 +253,10 @@ struct FilmLabPersonalizeSection<Content: View>: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 60)
-            .contentShape(Rectangle())
+            // The title line has one thing to do — its switch — and does it wherever it is clicked (`View.switchRow`,
+            // 2026-12-26: only the switch took a click on a 60 pt line). Nothing where the switch itself is stood down
+            // (a camera that prints no date).
+            .switchRow($isOn, enabled: enabled)
             FilmLabFoldBody(open: isOn || FilmLabPersonalizeCheck.expands(id)) {
                 Group {
                     // The embedded WatermarkPage reads the live preview and session directly.
@@ -213,6 +264,7 @@ struct FilmLabPersonalizeSection<Content: View>: View {
                     if id == "watermark" { FilmLabLiveControls(content: content) }
                     else { content() }
                 }
+                    .modifier(FilmLabSectionOpenStage())
                     .padding(.bottom, 14)
                     .onAppear { FilmLabPersonalizeCheck.walkTrace("fold body appear id=\(id) open=\(isOn || FilmLabPersonalizeCheck.expands(id))") }
                     .onDisappear { FilmLabPersonalizeCheck.walkTrace("fold body disappear id=\(id) open=\(isOn || FilmLabPersonalizeCheck.expands(id))") }

@@ -238,6 +238,8 @@ def main() -> None:
         ("Resources/DIView-Cineon-to-ProPhoto.cube", "text"),
         # What the app reads of the system that Apple asks a reason for.
         ("Resources/PrivacyInfo.xcprivacy", "text.xml"),
+        # 导出 · 相机信息: the camera brands' logos, a folder the app reads by name (ExportCameraCaption.logoFolder).
+        ("Resources/CameraLogos", "folder"),
         # The app's words in Simplified and Traditional Chinese and Japanese (English is the key),
         # and its name in each: Xcode compiles each catalog into the `.lproj` folders
         # `Localization.swift` and the system read (LOCALIZATION.md).

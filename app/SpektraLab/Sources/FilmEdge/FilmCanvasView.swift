@@ -466,7 +466,8 @@ struct FilmPainter {
         p.concatenate(framing.outputToSourceTransform(imageSize: sourceSize).inverted())     // the source's pixels
         // The cut is made in the corrected frame (`Keystone`), which no affine map reaches: the
         // picture is re-projected first, as the host's cut re-projects the decode (`HostCut`).
-        let drawn = framing.hasPerspective ? Self.corrected(image, by: framing, sourceSize: sourceSize) : image
+        // Re-projected, the picture itself is worked on; drawn as it is, its twin for the screen (`DisplayPicture`).
+        let drawn = framing.hasPerspective ? Self.corrected(image, by: framing, sourceSize: sourceSize) : DisplayPicture.drawn(image)
         p.draw(Image(uiImage: drawn), in: CGRect(origin: .zero, size: sourceSize))
     }
 

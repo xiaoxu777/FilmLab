@@ -149,6 +149,10 @@ struct ExportRecipe: Codable, Equatable, Hashable, Sendable, Identifiable {
         /// widened as far as the mark needs (`ExportFrameLayout.make`), the other three keep `percent`. Nil in every
         /// border kept before 2026-12-20, and in one with the mark off or on the photograph.
         var markBand: Bool? = nil
+        /// 导出's 相机信息 on the paper below the picture: its layout's raw value ("bar", "label", "gallery";
+        /// `ExportCameraCaption.Layout`), the bottom edge widened for it as for the mark (`ExportCaptionMetrics.band`). Nil in
+        /// every border kept before 2026-12-21, and with the caption off or on the photograph.
+        var captionBand: String? = nil
         var fraction: Double { enabled ? Double(percent.clamped(to: 1...25)) / 100 : 0 }
 
         func inset(for picture: PixelSize) -> Int {
@@ -399,6 +403,36 @@ enum ExportCreditMetrics {
     }
 }
 
+/// 相机信息's sizes that the border's layout needs too (`ExportCameraCaption` draws it): shares of the finished picture's
+/// √(width × height) in the file (of the photograph's on the photograph), so a portrait and a landscape of one size carry
+/// the same words; the owner's second round of sheets (2026-12-21, "123 的方案都给到用户").
+enum ExportCaptionMetrics {
+    static func unit(_ width: Double, _ height: Double) -> Double { (width * height).squareRoot() }
+
+    /// 1 一行: the line's font; the logo's height.
+    static let lineText = 0.0145, lineLogo = 0.0153
+    /// 2 居中: the logo's height; the line's font; the film's; the gaps under the logo and between the lines.
+    static let centreLogo = 0.0178, centreText = 0.0137, centreSmall = 0.0120, centreGap = 0.0196, centreGap2 = 0.0122
+    /// 3 画廊标签: the logo's height; the model's font; the two lines'; the gap between the rows.
+    static let galleryLogo = 0.0137, galleryModel = 0.0137, galleryText = 0.0115, galleryGap = 0.0129
+    /// 照片上: the logo's height; the model's font; the line's; the gap.
+    static let photoLogo = 0.0150, photoModel = 0.0150, photoText = 0.0125, photoGap = 0.0110
+
+    /// The paper under the picture a layout needs (file pixels), for a picture of `width` × `height` in the file: the
+    /// sheets' (11, 17.6 and 14.3 % of the unit). One size per layout whatever a frame's file says, so every file of a
+    /// batch has the same sheet.
+    static func band(_ layout: String, width: Double, height: Double) -> Int {
+        let share: Double
+        switch layout {
+        case "bar": share = 0.110
+        case "label": share = 0.176
+        case "gallery": share = 0.143
+        default: return 0
+        }
+        return Int((share * unit(width, height)).rounded(.up))
+    }
+}
+
 /// Integer placement on the full sheet, followed by one centred fit for both the base and gain map.
 /// y down: `picture` is `frame`'s inset from its top and sides; a border with the FilmLab mark under it (`markBand`)
 /// has `footer` more paper below.
@@ -429,12 +463,14 @@ struct ExportFrameLayout: Equatable, Sendable {
     static func make(picture: PixelSize, frame border: ExportRecipe.FrameBorder?, platformPad: ExportPlatformPad?,
                      limit: ExportRecipe.Size) -> Self? {
         guard picture.width > 0, picture.height > 0 else { return nil }
-        guard let border, border.enabled, border.markBand == true else {
+        let caption = border?.captionBand.flatMap { ["bar", "label", "gallery"].contains($0) ? $0 : nil }
+        guard let border, border.enabled, border.markBand == true || caption != nil else {
             return make(picture: picture, frame: border, platformPad: platformPad, limit: limit, footer: 0)
         }
         // The mark's band is sized in the file's pixels, and the file's size comes from the sheet the band widens (at
         // full size the file grows with it, and with the file the code): widen until the band holds what the file it
-        // makes needs, never narrowing, then keep a pixel spare.
+        // makes needs, never narrowing, then keep a pixel spare. 相机信息's bar or label needs its own height (of the
+        // picture's size in the file); the band is the taller of the two.
         let inset = border.inset(for: picture)
         var footer = 0
         var made: Self?
@@ -442,7 +478,9 @@ struct ExportFrameLayout: Equatable, Sendable {
             guard let l = make(picture: picture, frame: border, platformPad: platformPad, limit: limit, footer: footer) else { return nil }
             made = l
             let scale = Double(l.scale)
-            let need = Double(ExportCreditMetrics.band(fileLong: Double(max(l.output.width, l.output.height))))
+            let qr = border.markBand == true ? Double(ExportCreditMetrics.band(fileLong: Double(max(l.output.width, l.output.height)))) : 0
+            let words = caption.map { Double(ExportCaptionMetrics.band($0, width: Double(l.pictureOutput.width), height: Double(l.pictureOutput.height))) } ?? 0
+            let need = max(qr, words)
             if Double(inset + footer) * scale >= need + 1 { break }
             footer = max(footer + 1, Int(((need + 1) / scale).rounded(.up)) - inset)
         }

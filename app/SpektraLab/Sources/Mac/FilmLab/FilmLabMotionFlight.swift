@@ -68,15 +68,20 @@ struct FilmLabFlightAsset {
         var asset = FilmLabFlightAsset(image: image, pictureRef: served)
         // The library can still be displaying the open session's bare develop after leaving Develop.
         // Its saved edit includes the edge. Register this bitmap using the edit that produced the displayed pixels.
-        var bitmapEdit = edit
+        var bitmapEdit = edit, printCrop = edit.printCrop
         if edit.filmEdge.effective, let made, let session = model.openSession(frame.id), !session.showsFilmEdge,
-           session.developed?.picture == made.picture, !session.isCatchingUp { bitmapEdit = session.shownEdit }
+           session.developed?.picture == made.picture, !session.isCatchingUp {
+            bitmapEdit = session.canvasEdit
+            printCrop = bitmapEdit.printCrop
+        } else if developed == nil, made != nil, edit.printCrop == frame.edit.printCrop {
+            printCrop = FollowedCrops.shared.onDevelop(frame)       // as the tile it takes off from draws it
+        }
         asset.imageToSource = made == nil ? .identity : model.finishedToSource(frame, edit: bitmapEdit)
         asset.carriesEdge = made != nil && bitmapEdit.filmEdge.effective
         if made != nil {
-            if !frame.isPair, !edit.printCrop.isIdentity {
-                asset.map = MaskFrame.view(finished: .identity, printCrop: edit.printCrop, finishedSize: base)
-                asset.displaySize = edit.printCrop.onFinished(base).outputSize(for: base)
+            if !frame.isPair, !printCrop.isIdentity {
+                asset.map = MaskFrame.view(finished: .identity, printCrop: printCrop, finishedSize: base)
+                asset.displaySize = printCrop.onFinished(base).outputSize(for: base)
             }
         } else {
             let geometry = edit.pictureGeometry(source: frame.originalSize)
@@ -398,7 +403,7 @@ final class FilmLabMotionFlight {
         var landing = source.asset.map
         if let id = row.develop?.frameID, let frame = model.library.frame(id), !frame.isComposite {
             var edit = model.openSession(id)?.edit ?? frame.edit
-            if !decorated { edit.filmEdge.active = false; edit.dateBack.active = false; edit.watermarks = [] }
+            if !decorated { edit = model.bareCanvasEdit(frame, edit: edit) }
             let size = (edit.filmEdge.effective ? model.filmEdge(for: frame, edit: edit)?.film : nil)
                 ?? frame.displaySizeUnder(edit.pictureGeometry(source: frame.originalSize))
             let base = CGSize(width: size.width, height: size.height)
@@ -947,7 +952,8 @@ final class FilmLabMotionFlight {
               opacity: Float = 1, preserveBackdrop: Bool = false) {
         columnSnapshot?.removeFromSuperview(); columnSnapshot = nil
         clear(preserveBackdrop: preserveBackdrop); isHidden = false; imageStage.isHidden = false
-        bitmap.image = asset.image; self.asset = asset
+        // The plate draws the picture's twin for the screen where it carries one (`DisplayPicture`), as the canvas does.
+        bitmap.image = DisplayPicture.drawn(asset.image); self.asset = asset
         originRect = rect; originClip = clip ?? bounds
         CATransaction.begin(); CATransaction.setDisableActions(true)
         aperture.frame = bounds
@@ -988,7 +994,7 @@ final class FilmLabMotionFlight {
         } else if next.identity == asset?.identity { return false }
         if alternate == nil { incoming.layer.opacity = 0 }
         alternate = next
-        incoming.image = next.image
+        incoming.image = DisplayPicture.drawn(next.image)
         if croppingGate, let a = asset?.imageToSource, let b = next.imageToSource, let gate = asset?.gate {
             revealMask.frame = incoming.bounds; revealMask.contentsScale = 1024
             revealMask.path = outline(b.inverted.after(a).after(gate))

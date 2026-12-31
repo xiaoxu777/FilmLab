@@ -7,7 +7,7 @@
 //
 //  - **Every tool is a folding section**, in one list: a click on its header unfolds it or folds it away; any
 //    number are open at once. The header is slim (32 pt): chevron, symbol, name (a menu of its two views while
-//    open: Tone, Curve), the accent dot while it holds something, Temperature's neutral-grey eyedropper while open,
+//    open: Tone, Curve), a dot while it holds something, Temperature's neutral-grey eyedropper while open,
 //    ↺ while edited, and the grip. No pills above to open them from: the list is both.
 //  - **Moving a tool** is dragging its header up or down: the section lifts and follows the pointer, and the
 //    others step round it as it passes half of each — the order is what is seen while dragging, nothing to aim
@@ -197,7 +197,7 @@ struct AdjustMoveMenu: View {
 }
 
 /// A section's header: the disclosure chevron, the tool's symbol and name (with its views' menu while open: Tone,
-/// Curve), the accent dot while it holds something, Temperature's eyedropper while open, ↺ while edited, and the
+/// Curve), a dot while it holds something, Temperature's eyedropper while open, ↺ while edited, and the
 /// grip. A click anywhere else on it folds or unfolds the tool; a drag moves it.
 struct AdjustSectionHeader: View {
     let session: OpenFrameSession
@@ -212,7 +212,8 @@ struct AdjustSectionHeader: View {
         // The chrome is the column's one folding header (`FoldHeader`), which Develop's sections share.
         FilmLabAdjustmentHeader(open: open, symbol: tool.symbol, toggle: toggle) {
             centre
-            if !atRest { Circle().fill(Theme.accent).frame(width: 5, height: 5).accessibilityHidden(true) }
+            // Something is set here: a fact, not something to act on, so in ink and not the accent (2026-12-26).
+            if !atRest { Circle().fill(Theme.secondaryText).frame(width: 5, height: 5).accessibilityHidden(true) }
         } accessory: {
             if open, tool == .temperature { NeutralPickButton(session: session, target: .print, diameter: 22) }
             if !atRest {

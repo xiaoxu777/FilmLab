@@ -27,24 +27,7 @@ struct QualitySliderRow: View {
                 Text(L("Quality")).font(Theme.Font.ui(14, .semibold)).foregroundStyle(Theme.text)
                     .fixedSize()
                     .rowEnabled(lossy)
-                if lossy {
-                    SliderTrack(value: Binding(get: { Double(recipe.quality) },
-                                               set: { recipe.quality = Int($0.rounded()).clamped(to: 1...100) }),
-                                range: 1...100, rest: 95, step: 1, showsRest: false)
-                        .frame(height: 28)
-                        .accessibilityLabel(L("Quality"))
-                        .accessibilityValue("\(recipe.quality)")
-                    SliderField(shown: "\(recipe.quality)", width: 46, parse: SliderField.number(from:),
-                                commit: { v in recipe.quality = Int(v.rounded()).clamped(to: 1...100) },
-                                scrub: .init(value: Double(recipe.quality), mapping: SliderMapping(range: 1...100, width: 1, step: 1),
-                                             began: {}, moved: { recipe.quality = Int($0.rounded()).clamped(to: 1...100) }, ended: {}))
-                } else {
-                    Spacer(minLength: 8)
-                    Text(L("\(recipe.format.bitDepth)-bit, lossless")).font(Theme.Font.ui(14, .medium))
-                        .foregroundStyle(Theme.secondaryText)
-                        .fixedSize()
-                        .rowEnabled(false)
-                }
+                QualityControl(recipe: $recipe)
             }
             .frame(minHeight: 46)
             if recipe.mayBand {
@@ -57,6 +40,37 @@ struct QualitySliderRow: View {
         }
         .padding(.horizontal, 14)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Quality's slider and its number, or what a lossless container keeps: the row above, and 导出's column, where the
+/// name before it is the column's own (`FilmLabExportFileRows`).
+struct QualityControl: View {
+    @Binding var recipe: ExportRecipe
+    /// The words where there is nothing to set.
+    var size: CGFloat = 14
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if recipe.format.takesQuality {
+                SliderTrack(value: Binding(get: { Double(recipe.quality) },
+                                           set: { recipe.quality = Int($0.rounded()).clamped(to: 1...100) }),
+                            range: 1...100, rest: 95, step: 1, showsRest: false)
+                    .frame(height: 28)
+                    .accessibilityLabel(L("Quality"))
+                    .accessibilityValue("\(recipe.quality)")
+                SliderField(shown: "\(recipe.quality)", width: 46, parse: SliderField.number(from:),
+                            commit: { v in recipe.quality = Int(v.rounded()).clamped(to: 1...100) },
+                            scrub: .init(value: Double(recipe.quality), mapping: SliderMapping(range: 1...100, width: 1, step: 1),
+                                         began: {}, moved: { recipe.quality = Int($0.rounded()).clamped(to: 1...100) }, ended: {}))
+            } else {
+                Spacer(minLength: 8)
+                Text(L("\(recipe.format.bitDepth)-bit, lossless")).font(Theme.Font.ui(size, .medium))
+                    .foregroundStyle(Theme.secondaryText)
+                    .fixedSize()
+                    .rowEnabled(false)
+            }
+        }
     }
 }
 

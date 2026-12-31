@@ -116,6 +116,84 @@ struct FilmLabFold<Content: View>: View {
     }
 }
 
+/// The stack receives the height of a window onto its one child: the whole child while open, `row` of it while closed.
+/// Between the two the window's top edge leaves the row for the child's own top as its foot leaves the row for the
+/// child's foot, so the row stays in it throughout and only ever moves one way.
+private struct FilmLabRowFoldLayout: Layout {
+    var fraction: CGFloat
+    /// The row's place in the child, from the child's top.
+    let row: (top: CGFloat, height: CGFloat)
+    /// Reduce Motion: the window as it is at one end or the other, never between.
+    let settled: Bool?
+    var animatableData: CGFloat { get { fraction } set { fraction = newValue } }
+
+    /// 0…1: a spring's overshoot opens the window no further than the child, and closes it no smaller than the row.
+    private var shown: CGFloat { settled.map { $0 ? 1 : 0 } ?? min(1, max(0, fraction)) }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let whole = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
+        return CGSize(width: proposal.width ?? whole.width, height: row.height + max(0, whole.height - row.height) * shown)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.minX, y: bounds.minY - row.top * (1 - shown)), anchor: .topLeading,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+
+/// A fold whose closed state is one row of its content, not nothing: opened, the content unfolds from that row — what
+/// stands over the row comes down from under the heading, what stands under it is uncovered below — and the row itself
+/// goes to its own place in it; closed, the same back. One copy of the content, so nothing in it is ever there twice.
+/// `content` is given whether the rest of it (all but the row) is wanted at all, and the end it is on its way to (1 shown,
+/// 0 not), for that rest to fade by with an animation of its own (`FilmLabBesideRow`); the row does not fade.
+struct FilmLabRowFold<Content: View>: View {
+    let open: Bool
+    let rowTop: CGFloat
+    let rowHeight: CGFloat
+    @ViewBuilder let content: (_ mounted: Bool, _ shown: CGFloat) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var mounted: Bool
+    @State private var progress: CGFloat
+    @State private var visit = 0
+
+    init(open: Bool, rowTop: CGFloat, rowHeight: CGFloat, @ViewBuilder content: @escaping (Bool, CGFloat) -> Content) {
+        self.open = open; self.rowTop = rowTop; self.rowHeight = rowHeight; self.content = content
+        _mounted = State(initialValue: open)
+        _progress = State(initialValue: open ? 1 : 0)
+    }
+
+    private var fadeOnly: Bool { reduce || FilmLabModeMotion.calmCheck }
+
+    var body: some View {
+        // In Reduce Motion the whole room is there from the press to the end of the fade, as `FilmLabFold`'s is.
+        let occupied = open || mounted
+        FilmLabRowFoldLayout(fraction: progress, row: (rowTop, rowHeight), settled: fadeOnly ? occupied : nil) {
+            VStack(spacing: 0) { content(occupied, progress) }
+                .transaction { $0.animation = nil }
+                .geometryGroup()
+        }
+        .clipped()
+        .contentShape(Rectangle())
+        .animation(FilmLabSectionMotion.animation(reduce), value: progress)
+        .transaction { $0.disablesAnimations = false }
+        .onChange(of: open) { _, next in reveal(next) }
+    }
+
+    private func reveal(_ next: Bool) {
+        visit += 1
+        let current = visit
+        if next { mounted = true }
+        withAnimation(FilmLabSectionMotion.animation(reduce), completionCriteria: .removed) {
+            progress = next ? 1 : 0
+        } completion: {
+            guard !next, current == visit, progress == 0 else { return }
+            var settled = Transaction(animation: nil)
+            settled.disablesAnimations = true
+            withTransaction(settled) { mounted = false }
+        }
+    }
+}
+
 struct FilmLabFoldChevron: View {
     let open: Bool
     @Environment(\.accessibilityReduceMotion) private var reduce

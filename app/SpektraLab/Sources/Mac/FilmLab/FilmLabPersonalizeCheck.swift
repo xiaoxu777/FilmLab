@@ -317,6 +317,8 @@ extension FilmLabPersonalizeCheck {
         let gap: Double
         let count: Int
     }
+    /// The walk is of the format filter, which stands with every format (`FilmLabEdgeSection.formats`).
+    static var walksFilter: Bool { walk?.row == "filter" }
     private static let walk: Walk? = {
         guard let parts = FilmLabCheckArgs.value("--filmlab-personalize-walk")?.split(separator: ","),
               parts.count == 4, ["view", "scan", "filter", "holes", "textstyle"].contains(String(parts[0])),

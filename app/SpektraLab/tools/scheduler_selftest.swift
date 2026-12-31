@@ -26,7 +26,8 @@ struct Mutation: Equatable {
                       "previews-not-coalesced",
                       "double-open-unpriced", "double-hook-ignored", "raw-double-priced-as-heif",
                       "raw-open-priced-as-heif", "prefetch-ignores-ram", "mac-allowance-constant",
-                      "idle-trims-at-once", "idle-never-trims", "mac-asked-starves", "scene-planes-free"].map(Mutation.init)
+                      "idle-trims-at-once", "idle-never-trims", "mac-asked-starves", "scene-planes-free",
+                      "costs-saved-every-job", "costs-kept-in-defaults"].map(Mutation.init)
 }
 
 @MainActor
@@ -543,6 +544,76 @@ func run(_ mutation: Mutation) async -> Checks {
         c.expect(await s.outcome(of: ids.last!) != .cancelled, "queue: the newest canvas edit is the one that renders")
         c.expect(finished <= 2, "queue: superseded canvas work is cancelled, not finished (\(finished) of 5 ran)")
         c.expect(s.isIdle, "queue: nothing is left behind")
+    }
+    // What the jobs teach the cost model is kept once the queue is quiet, not at every job (FilmLab, 2026-12-22): a write
+    // to the defaults re-runs every view that holds a dotted `@AppStorage` key, the window's root among them, and a
+    // save at each job's end was a pass over the whole window for every picture of a drag (`RenderQueue.saveCostsSoon`).
+    do {
+        let name = "spk.scheduler-selftest.costs.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+        let s = RenderQueue(engine: SimulatedEngine(policy: policy, speed: 50), policy: policy, defaults: suite)
+        s.readMemory = { reading(app: 6000, phone: 6000) }
+        s.replanInterval = 0.02
+        s.costSaveAfter = mutation.name == "costs-saved-every-job" ? 0 : 0.2
+        var writes = 0
+        let watch = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: suite, queue: nil) { _ in writes += 1 }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        for _ in 0..<6 {
+            let id = s.submit(job(.canvasReprint, canvas, tier: .live, layers: [.print]))
+            _ = await s.outcome(of: id)
+        }
+        let during = writes
+        c.expect(during == 0, "costs: six jobs back to back write nothing to the defaults while they run (\(during) writes)")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        c.expect(suite.data(forKey: CostModel.defaultsKey) != nil, "costs: what they taught is kept once the queue is quiet")
+        c.expect(writes - during <= 1, "costs: and kept once (\(writes - during) writes)")
+    }
+    // The app keeps them in a file of its own, and writes no defaults store for them at all (FilmLab, 2026-12-22): the
+    // one write left, two seconds after the queue went quiet, was still a pass over the whole window, on whatever page
+    // was in front by then. What an earlier version kept in the defaults is read where there is no file yet.
+    do {
+        let name = "spk.scheduler-selftest.costs-file.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        let file = folder.appendingPathComponent("scheduler-costs.json")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // An earlier version's corrections, in the defaults.
+        var old = CostModel(policy: policy)
+        let taught = job(.canvasReprint, canvas, tier: .live, layers: [.print])
+        for _ in 0..<5 { old.learn(taught, mode: .whole, measuredPeakBytes: 0, measuredSeconds: old.seed(taught, mode: .whole).seconds * 1.7) }
+        old.save(to: suite)
+        let oldData = suite.data(forKey: CostModel.defaultsKey)
+        let inDefaults = mutation.name == "costs-kept-in-defaults"
+        func queue() -> RenderQueue {
+            inDefaults ? RenderQueue(engine: SimulatedEngine(policy: policy, speed: 50), policy: policy, defaults: suite)
+                       : RenderQueue(engine: SimulatedEngine(policy: policy, speed: 50), policy: policy, defaults: suite, costs: file)
+        }
+        let s = queue()
+        c.expect(s.costModel.fileData == old.fileData, "costs file: with no file yet, an earlier version's corrections are read from the defaults")
+        s.readMemory = { reading(app: 6000, phone: 6000) }
+        s.replanInterval = 0.02
+        s.costSaveAfter = 0.2
+        var writes = 0
+        let watch = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in writes += 1 }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        for _ in 0..<6 {
+            let id = s.submit(job(.canvasReprint, canvas, tier: .live, layers: [.print]))
+            _ = await s.outcome(of: id)
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        await RenderQueue.costsWritten()
+        c.expect(writes == 0, "costs file: what the jobs taught is kept without a write to any defaults store (\(writes) writes)")
+        let kept = try? Data(contentsOf: file)
+        c.expect(kept != nil && kept == s.costModel.fileData, "costs file: it is in the file, as the model has it")
+        c.expect(suite.data(forKey: CostModel.defaultsKey) == oldData, "costs file: the earlier version's are left in the defaults as they were")
+        c.expect(kept != old.fileData, "costs file: and the file's are the newer ones")
+        let again = queue()
+        c.expect(again.costModel.fileData == kept, "costs file: the next launch reads the file, not the defaults' older ones")
+        // A file that cannot be read is no file: the defaults' are taken, nothing is thrown away.
+        try? Data("not json".utf8).write(to: file)
+        c.expect(queue().costModel.fileData == (inDefaults ? again.costModel.fileData : old.fileData), "costs file: a file that cannot be read falls back to the defaults'")
     }
     // An export gives way to a canvas edit, and still finishes.
     do {

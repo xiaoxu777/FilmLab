@@ -401,11 +401,16 @@ struct FrameEdit: Codable, Equatable, Sendable {
 
     struct FilmOff: Codable, Equatable, Sendable {
         /// The keys as they are written: renaming a property must not move its key.
-        enum CodingKeys: String, CodingKey { case filmEdgeActive = "filmEdgeActive", dateBackActive = "dateBackActive", liveEdgeVersion = "liveEdgeVersion" }
+        enum CodingKeys: String, CodingKey { case filmEdgeActive = "filmEdgeActive", dateBackActive = "dateBackActive", liveEdgeVersion = "liveEdgeVersion", cameraDeveloped = "cameraDeveloped" }
         var filmEdgeActive: Bool
         var dateBackActive: Bool
         /// Absent on old saves. Only version 1 records an explicit edge-only switch.
         var liveEdgeVersion: Int? = 0
+        /// **A JPEG** (the owner, 2026-12-27: "导入 jpeg … 只能加片边和基础二级调色。不能使用胶片模拟"): its camera has
+        /// developed it, so the film stays off for good. Written once, as the frame is made
+        /// (`ImportService.frame`); absent on every edit before the rule, so a JPEG already printed on a film keeps its
+        /// picture and its switch.
+        var cameraDeveloped: Bool? = nil
     }
 
     /// **Enable HDR** (the owner, 2026-11-03: a per-image toggle, chosen over an app-wide switch;
@@ -497,6 +502,15 @@ struct FrameEdit: Codable, Equatable, Sendable {
     /// Whether the film is applied: the switch's state.
     var appliesFilm: Bool { filmOff == nil }
 
+    /// The film can never be put on: a picture its camera developed (`FilmOff.cameraDeveloped`).
+    var filmLocked: Bool { filmOff?.cameraDeveloped == true }
+
+    /// Holds the film off for good: a new JPEG, and what a page writes over one (a reset, a revision, another's look).
+    mutating func lockFilm() {
+        setAppliesFilm(false)
+        filmOff?.cameraDeveloped = true
+    }
+
     /// Resolve the saved choice once the frame's original type is known (also after a paste).
     mutating func resolveFilmOffEdge(eligible: Bool) {
         if let prior = filmBeforePaste {
@@ -525,6 +539,7 @@ struct FrameEdit: Codable, Equatable, Sendable {
     }
 
     mutating func setAppliesFilm(_ on: Bool) {
+        if on, filmLocked { return }
         if on, let off = filmOff {
             if off.liveEdgeVersion != 1 { filmEdge.active = off.filmEdgeActive }
             dateBack.active = off.dateBackActive

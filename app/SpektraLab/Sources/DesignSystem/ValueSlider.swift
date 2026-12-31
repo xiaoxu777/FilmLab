@@ -10,7 +10,9 @@
 //
 //  The track maps the whole range across its width. `rest` is the value the
 //  knob is held at when a drag lands within 1.2 % of it (zero, one stop,
-//  1.00×), and is marked with a hairline.
+//  1.00×) — never as far as half the control's step (`SliderMapping.detentBand`) —
+//  and is marked with a hairline. ⌥ held while dragging the track moves the value a
+//  tenth as fast, with no detent (`SliderMapping.move`), as it does on the number box.
 //
 //  **The knob is where the pointer is** (2026-11-11, a user: "滑块有时不太准 然后卡卡的"; `SliderMapping`):
 //  a press on the knob takes it where it was pressed, a press anywhere else on the track brings it to the
@@ -234,8 +236,10 @@ struct SliderTrack: View {
                 #endif
                 onEditingChanged(true)
             }
-            guard let drag else { return }
-            let next = m.value(drag, at: g.location.x)
+            guard var moving = drag else { return }
+            // ⌥ held: a tenth of the rate, from where the value is (`SliderMapping.move`).
+            let next = m.move(&moving, to: g.location.x, fine: g.modifiers.contains(.alternate), current: live ?? value)
+            if moving != drag { drag = moving }
             if next != (live ?? value) {
                 live = next
                 writes.write { value = next }

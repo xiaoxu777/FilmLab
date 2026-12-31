@@ -1,5 +1,5 @@
 //  MaskGeometry.swift — the tools on the picture as arithmetic, with no view in them (design/masks/MASKS-SPEC.md §6.2,
-//  §6.3; RFC-052 §3, §4.1): the brush's settings and their keys' steps, the tool's pill's words, and both gradients'
+//  §6.3; RFC-052 §3, §4.1): the brush's settings and their keys' steps, the tool's words, and both gradients'
 //  handles — where they are, which one the pointer is on, and what a drag of each does to the part.
 //
 //  **Everything a tool stores is in the photograph's own coordinates.** Points in S (normalised, top-left origin);
@@ -30,7 +30,7 @@ struct MaskMetric: Equatable, Sendable {
     func source(_ m: CGPoint) -> MaskPoint { MaskPoint(Double(m.x) / ax, Double(m.y) / ay) }
 }
 
-/// The four tools of the tool row (MASKS-SPEC §2): 画笔, 线性渐变, 径向渐变 | 橡皮.
+/// The four drawn tools (MASKS-SPEC §2): 画笔, 线性渐变, 径向渐变 | 橡皮.
 enum MaskTool: String, CaseIterable, Sendable {
     case brush, linear, radial, eraser
 
@@ -63,7 +63,7 @@ enum MaskTool: String, CaseIterable, Sendable {
 }
 
 /// A brush's settings (MASKS-SPEC §6.2, RFC-052 §4.1): the radius metric, hardness h and flow F in 0…1. What the
-/// popover's 大小, 硬度 and 流量 show; kept by the page across pictures (`MaskTools.brushes`).
+/// tool block's 大小, 硬度 and 流量 show; kept by the page across pictures (`MaskTools.brushes`).
 struct BrushSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case radius = "radius", hardness = "hardness", flow = "flow" }
     /// Metric: a share of the long edge. 0.01 is a 120 px brush (its diameter) on a 6,000 px photograph.
@@ -81,7 +81,7 @@ struct BrushSettings: Codable, Equatable, Sendable {
     func harder() -> BrushSettings { var b = self; b.hardness = min(((hardness * 100).rounded() + 10) / 100, 1); return b }
     func softer() -> BrushSettings { var b = self; b.hardness = max(((hardness * 100).rounded() - 10) / 100, 0); return b }
 
-    /// 大小 as the pill and the popover say it: the brush's diameter in the photograph's own pixels.
+    /// 大小 as its slider says it: the brush's diameter in the photograph's own pixels.
     func sizePixels(longEdge: Int) -> Int { max(1, Int((radius * 2 * Double(max(longEdge, 1))).rounded())) }
     /// The radius for a diameter of `pixels` on a photograph of `longEdge`.
     static func radius(pixels: Double, longEdge: Int) -> Double {
@@ -95,31 +95,9 @@ struct BrushSettings: Codable, Equatable, Sendable {
 }
 
 extension MaskRules {
-    /// The tool's pill (MASKS-SPEC §2, §7): shown while a tool with settings, or a join other than 加, is lit. Its
-    /// words: the join when it is not the tool's own, the tool, and a brush's size — "减去 · 画笔 · 大小 120". Nil: no
-    /// pill (a gradient lit as 加).
-    static func pill(_ tool: MaskTool, join: MaskPart.Join, sizePixels: Int?) -> String? {
-        let ownJoin = join == tool.join
-        guard tool.isBrush || !ownJoin else { return nil }
-        var words: [String] = []
-        if !ownJoin { words.append(word(join)) }
-        words.append(tool.title)
-        if tool.isBrush, let sizePixels { words.append(L("Size", as: "a brush's") + " \(sizePixels)") }
-        return words.joined(separator: " · ")
-    }
-
-    /// The pill's words, longest first, for a row too narrow for them all (`ViewThatFits`): the whole line, then the
-    /// line without the tool's name — the lit slot beside it says the tool. Nothing is cut inside a word ("…" is never
-    /// drawn): a part is left off whole, as the info strip does. Measured: "Subtract · Brush · Size 1200" is 173 units
-    /// in the window where the pill has 152 (the four slots, the divider and the pill's own glyph and chevron take
-    /// the rest of the card), "Subtract · Size 1200" 115.
-    static func pillLines(_ tool: MaskTool, join: MaskPart.Join, sizePixels: Int?) -> [String] {
-        guard let full = pill(tool, join: join, sizePixels: sizePixels) else { return [] }
-        var words: [String] = []
-        if join != tool.join { words.append(word(join)) }
-        if tool.isBrush, let sizePixels { words.append(L("Size", as: "a brush's") + " \(sizePixels)") }
-        let short = words.joined(separator: " · ")
-        return short.isEmpty || short == full ? [full] : [full, short]
+    /// What is in the hand, in words: the join when it is not the tool's own, then the tool — "减去 · 画笔", "线性渐变".
+    static func title(_ tool: MaskTool, join: MaskPart.Join) -> String {
+        join == tool.join ? tool.title : word(join) + " · " + tool.title
     }
 
     /// The tag on the picture while the mask is shown alone: "蒙版 · 主体 1".

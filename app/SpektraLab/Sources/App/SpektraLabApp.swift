@@ -42,6 +42,10 @@ struct SpektraLabApp: App {
             // (MacEditCommands.swift).
             MacEditCommands()
         }
+        // 胶片对比's own window (`StockCompareWindow`): opened by 对比 on the develop page, one at a time.
+        WindowGroup(id: StockCompareWindow.sceneID) {
+            StockCompareWindowRoot().appEnvironment(model)
+        }
     }
 }
 
@@ -65,6 +69,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             exit(0)
         }
         MacWindowCapture.startIfAsked()      // `--capture-window <dir>` (Sources/Mac)
+        StockCompareWindow.discardKept()     // a 胶片对比 window the system kept from the last run: never an empty window
         FilmLabTelemetry.launched()
         return true
     }

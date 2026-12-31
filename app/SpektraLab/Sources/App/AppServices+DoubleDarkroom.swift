@@ -129,6 +129,7 @@ extension AppServices {
     /// double composed, its negative cached — stays the engine's editing session, so the next edit of the
     /// double still reprints from it. Nil where there is nothing to develop, or no engine.
     func developAlone(_ id: LibraryFrame.ID, _ position: DoubleExposure.Position) async -> CGImage? {
+        layDoubleAgain(id)
         guard let item = library.frame(id), item.double?[position] != nil else { return nil }
         let look = openSession(id)?.edit ?? item.edit
         let canvas = item.canvas(look)
@@ -182,7 +183,7 @@ extension AppServices {
     /// True when it was done.
     @discardableResult
     func replaceDouble(_ id: LibraryFrame.ID, _ position: DoubleExposure.Position, with photo: LibraryFrame.ID) -> Bool {
-        guard let was = library.frame(id)?.double, let chosen = library.frame(photo), !chosen.isComposite,
+        guard let was = library.frame(id)?.double, let chosen = library.frame(photo), chosen.mayCombine,
               was.mayChange(position) || library.frame(was[position]?.frame) == nil else { return false }
         let exposure = DoubleExposure.Exposure(frame: chosen.id, sourceEdit: chosen.edit, sourceGeometry: chosen.pictureGeometry)
         var after = was

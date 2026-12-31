@@ -1,11 +1,14 @@
 //  MaskRules.swift — a photograph's mask layers as rules, with no view in them (design/masks/MASKS-SPEC.md §4, §5,
 //  §11; PRD-E §4, §9).
 //
-//  What the panel's mask rows, the layer's page and the session's layer acts share and that is not a drawing: what
-//  a new layer is called and how it is numbered within its kind, how many a stage may hold and why one more is
-//  refused, which controls each stage's page has and their travel, when a stage switch says its line, and the
-//  words for a part ("加 · 主体"). Foundation only, so `tools/masks_selftest.swift` compiles it with the model and
-//  holds it, and the panel, the page, the session and `--masks-check` read the same rule.
+//  What the page's mask rows, the picked mask's controls and the session's layer acts share and that is not a drawing:
+//  what a new mask is called and how it is numbered within its kind, how many a stage may hold and why one more is
+//  refused, which controls each stage has and their travel, when a stage switch says its line, and the words for a
+//  part ("加 · 主体"). Foundation only, so `tools/masks_selftest.swift` compiles it with the model and holds it, and the
+//  page, the session and `--masks-check` read the same rule.
+//
+//  **In the app a mask layer is 蒙版, and its stage 冲洗前 or 冲洗后** (方案 A, 2026-12-26). 图层, 场景 and 成片 are the
+//  model's words (`LocalLayer`, `LayerStage`), kept in the code and the files; on screen they told nobody what they did.
 //
 //  **Names are numbered within their kind by the smallest number not in use** (主体 1, 主体 2; a layer renamed or
 //  removed frees its number). MASKS-SPEC §4.1 names the kinds; it is silent on reuse, and Capture One's Layers tool
@@ -16,19 +19,20 @@ import Foundation
 enum MaskRules {
     // MARK: names
 
-    /// How a layer was made, for its name (MASKS-SPEC §4.1): + makes 图层 1 with an empty mask.
+    /// How a layer was made, for its name (MASKS-SPEC §4.1): 空白蒙版 makes 蒙版 1 with an empty mask.
     enum Made: String, CaseIterable, Sendable {
-        case empty, subject, background, person, allPeople, gradient, brush
+        case empty, subject, background, person, allPeople, sky, gradient, brush
 
         /// "主体 3": the kind's word and its number, as the catalogue spells it. 全部人物 is its own name, numbered only
         /// from its second (MASKS-SPEC §4.1 names 人物 n; the brief: "全部人物 for all").
         func name(_ n: Int) -> String {
             switch self {
             case .allPeople: n == 1 ? L("All People") : L("All People") + " \(n)"
-            case .empty: L("Layer \(n)")
+            case .empty: L("Mask \(n)")
             case .subject: L("Subject \(n)")
             case .background: L("Background \(n)")
             case .person: L("Person \(n)")
+            case .sky: L("Sky \(n)")
             case .gradient: L("Gradient \(n)")
             case .brush: L("Brush \(n)")
             }
@@ -71,7 +75,7 @@ enum MaskRules {
     /// Why one more layer of `stage` cannot be made, or nil when it can.
     static func refusal(adding stage: LayerStage, to layers: LocalLayers?) -> String? {
         (layers ?? LocalLayers()).canAdd(stage) ? nil : stage == .finished
-            ? L("A photograph holds at most 8 Finished layers.") : L("A photograph holds at most 8 Scene layers.")
+            ? L("A photograph holds at most 8 masks after film.") : L("A photograph holds at most 8 masks before film.")
     }
 
     /// The stage a new layer is made in: the mode in front's (冲洗 → 场景, 编辑 → 成片; MASKS-SPEC §4.3).
@@ -157,31 +161,24 @@ enum MaskRules {
         }
     }
 
-    /// The stage's word, as a row's trailing word and the switch's segment say it.
+    /// The stage's word, as the switch's segment says it: when the mask's adjustments happen, before the film is
+    /// developed or after.
     static func word(_ stage: LayerStage) -> String {
         switch stage {
-        case .scene: L("Scene")
-        case .finished: L("Finished")
+        case .scene: L("Before Film")
+        case .finished: L("After Film")
         case .enlarger: L("Enlarger")
         }
     }
 
-    /// The one line under the switch.
+    /// What the stage means: the switch's tip under the pointer, and what VoiceOver says after it.
     static func note(_ stage: LayerStage) -> String {
-        // Shortened from MASKS-SPEC §10's English, which takes two lines at 11.5 in the running window: UIKit's width of
-        // a line under Catalyst is ~4.9 % past AppKit's (368 and 376 against 351 and 359, measured in the window
-        // 2026-11-13), and the room is 361 (`--masks-check`). These are 346 and 355 there.
         stage == .finished ? L("Changes the finished picture. The film and print stay as made.")
             : L("Changes the light reaching the film. The film develops again.")
     }
 
-    /// The page's foot row, leading back to 胶片.
-    static func foot(_ stage: LayerStage) -> String {
-        stage == .finished ? L("Curve, wheels, HSL, channels and lens are Film’s") : L("Film, paper and effects belong to Film")
-    }
-
-    /// The menu's switch: "改为作用于成片" with "调整从零开始" under it.
-    static func switchTitle(to stage: LayerStage) -> String { stage == .finished ? L("Work on Finished") : L("Work on Scene") }
+    /// The menu's switch: "改为冲洗后调整" with "调整从零开始" under it.
+    static func switchTitle(to stage: LayerStage) -> String { stage == .finished ? L("Adjust After Film") : L("Adjust Before Film") }
 
     // MARK: parts (MASKS-SPEC §5)
 
@@ -193,7 +190,10 @@ enum MaskRules {
         }
     }
 
-    /// The join's glyph in its 18 disc.
+    /// The join as a button under the mask says it: what pressing it will do.
+    static func action(_ join: MaskPart.Join) -> String { join == .add ? L("Add") : word(join) }
+
+    /// The join's glyph.
     static func symbol(_ join: MaskPart.Join) -> String {
         switch join {
         case .add: "plus"
@@ -202,7 +202,7 @@ enum MaskRules {
         }
     }
 
-    /// The part's own word: 主体, 背景, 人物 n, 全部人物, 线性渐变, 径向渐变, 画笔.
+    /// The part's own word: 主体, 背景, 人物 n, 全部人物, 天空, 线性渐变, 径向渐变, 画笔.
     static func word(_ part: MaskPart) -> String {
         switch part.kind {
         case .linear: return L("Linear Gradient")
@@ -215,6 +215,7 @@ enum MaskRules {
             case .subject: return L("Subject")
             case .person: return L("Person \(f.instance + 1)")
             case .people: return L("All People")
+            case .sky: return L("Sky")
             }
         }
     }
@@ -225,16 +226,9 @@ enum MaskRules {
         case .linear: "linear"
         case .radial: "radial"
         case .brush: "paintbrush.pointed"
-        case .found: part.found?.invert == true ? "photo" : part.found?.what == .subject ? "person.crop.rectangle" : "person.fill"
+        case .found: part.found?.invert == true ? "photo" : part.found?.what == .subject ? "person.crop.rectangle"
+            : part.found?.what == .sky ? "cloud.sun" : "person.fill"
         }
-    }
-
-    /// "加 · 主体".
-    static func title(_ part: MaskPart) -> String { word(part.join) + " · " + word(part) }
-
-    /// The 蒙版 section's folded head: what its parts are, in order ("主体", "线性渐变 · 画笔").
-    static func summary(_ layer: LocalLayer) -> String {
-        layer.parts.isEmpty ? "" : layer.parts.map(word).joined(separator: " · ")
     }
 
     /// 羽化's largest σ, as a share of the long edge: 0.05 (shown 50). MASKS-SPEC and RFC-052 name the unit and not the
@@ -242,7 +236,7 @@ enum MaskRules {
     /// (300–410 px), and a larger σ over a 4096 plane is a blur of most of the frame.
     static let maxFeather = 0.05
 
-    /// 羽化's value as its pill shows it: the metric σ as a share of the long edge, in hundredths (0 … 100).
+    /// 羽化's value as its slider shows it: the metric σ as a share of the long edge, in hundredths (0 … 100).
     static func featherText(_ feather: Double) -> String { String(Int((feather * 1000).rounded())) }
 
     /// A row's opacity, said only when not 100 (MASKS-SPEC §2).

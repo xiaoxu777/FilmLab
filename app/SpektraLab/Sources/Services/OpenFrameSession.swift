@@ -11,7 +11,12 @@
 //    latest wins (§3.5, R6).
 //  - **Film-side edits** (stock, exposure, placement, effects, white balance,
 //    crop) develop the negative again — 203-216 ms — so they are asked for when
-//    the finger pauses for 150 ms, or lifts.
+//    the finger pauses for 150 ms, or lifts. **On the Mac's standard and high
+//    tiers they follow the finger too** (2026-12-22, `DevicePolicy.filmSideFollowsDrag`:
+//    57-68 ms of engine at 1,920 px on an M1 Max): one develop out at a time,
+//    the next asked as it lands — where the step reads the pixels the engine
+//    already has (`followsDrag`); one that opens the frame again (a RAW's white
+//    balance, a crop) still waits for the rest.
 //
 //  The picture on the page is always the last finished develop: never blank,
 //  never half drawn. The status line says what is catching up.
@@ -158,7 +163,62 @@ final class OpenFrameSession {
     #endif
 
     /// What the controls bind to. Set it through `change`, so the session sees it.
-    private(set) var edit: FrameEdit
+    ///
+    /// **Under a slider's drag it is written without telling SwiftUI** (`quietEdit`; FilmLab, 2026-12-22, the owner on
+    /// an M1 Max: "主要解决下现在渲染还有卡顿的问题"). Every view of the page reads the edit — the column's every section,
+    /// the strips, the bar, the info strip — so a write at each step of a drag made SwiftUI go over the whole page
+    /// again: `sample` of a Film Exposure drag in a Release build had the main thread 64 % in the graph's update and
+    /// 22 % in the commit, none of it the app's own code, and the owner's own log of 2.8.3 (145 reprints under a
+    /// print-side drag) had 18 ms of engine a step and ~110 ms from a job's start to its end. The slider draws its own
+    /// knob and number while it moves (`ValueSlider.live`) and the picture comes with the develop, which the page
+    /// observes on its own (`developed`): so a step that owes the picture a render is stored here, asked of the
+    /// engine as before, and said to SwiftUI once, when the finger lifts (`ended`, `publishEdit`). Edit's own controls
+    /// have done the same since 2026-11-11 (`moveEdit`). A step that owes no render (Peak Brightness, which the canvas
+    /// draws itself) is published as it always was.
+    private(set) var edit: FrameEdit {
+        get { access(keyPath: \.edit); return editStore }
+        set {
+            if quietEdit {
+                editStore = newValue
+                editUnpublished = true
+            } else {
+                editUnpublished = false
+                withMutation(keyPath: \.edit) { editStore = newValue }
+            }
+        }
+    }
+    @ObservationIgnored private var editStore: FrameEdit
+    /// True for the one write of a drag's step (`commit`).
+    @ObservationIgnored private var quietEdit = false
+    /// The edit has moved under a drag and SwiftUI has not been told (`publishEdit`).
+    @ObservationIgnored private var editUnpublished = false
+    /// A check copy's switch back to a write told at every step, for before and after in one binary
+    /// (`--filmlab-perf-off quietdrag`).
+    static let quietDrags: Bool = {
+        #if targetEnvironment(macCatalyst)
+        !FilmLabPerfSwitch.off("quietdrag")
+        #else
+        true
+        #endif
+    }()
+
+    /// The edit under a drag, said to everything that reads it: once, as the finger lifts — or after half a second
+    /// with no step (`settle`; `publishEditSoon` where the page keeps no visit).
+    private func publishEdit() {
+        publishing?.cancel(); publishing = nil
+        guard editUnpublished else { return }
+        editUnpublished = false
+        withMutation(keyPath: \.edit) {}
+    }
+    @ObservationIgnored private var publishing: Task<Void, Never>?
+    private func publishEditSoon() {
+        publishing?.cancel()
+        publishing = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.publishEdit()
+        }
+    }
 
     /// FilmLab (the owner, 2026-11-24: "只有在导出界面才可以看到加上片边的效果"): whether the page shows the film edge and the
     /// date back — and, since 个性化 (2026-11-25), the watermarks: everything 个性化 adds. The develop page sets it, true
@@ -185,14 +245,82 @@ final class OpenFrameSession {
     }()
 
     /// The edit as the page shows it: `edit`, with 片边 and 日期后背 off and no watermark while `showsFilmEdge` is false.
+    /// What the page develops. Its 成片 crop is the stored one, of the finished picture; what is laid out on the page is
+    /// `canvasEdit`.
     var shownEdit: FrameEdit {
-        Self.shownEdit(edit, showsFilmEdge: showsFilmEdge)
+        guard let frame else { return showsFilmEdge ? edit : edit.withoutPersonalize }
+        return Self.shownEdit(edit, of: frame, showsFilmEdge: showsFilmEdge)
     }
 
-    static func shownEdit(_ edit: FrameEdit, showsFilmEdge: Bool) -> FrameEdit {
+    static func shownEdit(_ edit: FrameEdit, of frame: LibraryFrame, showsFilmEdge: Bool) -> FrameEdit {
         if Self.edgeCheck, showsFilmEdge, edit.appliesFilm, !edit.filmEdge.active { var e = edit; e.filmEdge.active = true; return e }
-        return showsFilmEdge ? edit : edit.withoutPersonalize
+        guard !showsFilmEdge else { return edit }
+        var e = edit.withoutPersonalize
+        // A crop of the finished picture can take in photograph the photo's own cut leaves out (`FilmFraming`: the gate is
+        // cut without it). The page has to have it to show it: what is in the gate is developed then, in the cut's place.
+        if e.filmEdge.heldBack, !frame.isPair, HeldEdgePlace.cuts(edit.printCrop) {
+            let source = CGSize(width: frame.originalSize.width, height: frame.originalSize.height)
+            let framing = edit.pictureGeometry(source: frame.originalSize)
+            if !HeldEdgePlace.holds(framing, in: e.geometry, source: source) { e.geometry = framing }
+        }
+        return e
     }
+
+    /// **Where the picture on the page lies on the finished one**, while it is the photograph without the film edge its
+    /// edit has (`HeldEdgePlace`): 冲洗's and 二级调色's own, and 个性化's until the develop with its edge has landed. It is
+    /// of the picture there is, not of the page: a frame opens on its kept develop, edge and all, and Edit's crop is laid
+    /// on that as it is stored. Nil then, with no film edge, and for a pair (which has no such crop).
+    var heldPlace: HeldEdgePlace? {
+        guard edit.appliesFilm, edit.filmEdge.effective, let frame, !frame.isPair else { return nil }
+        let made: FrameEdit
+        if developed != nil {
+            guard let of = pictureOf else { return nil }
+            made = of
+        } else if frame.shownDevelop == nil, !showsFilmEdge {
+            made = shownEdit                // no develop at all: the camera's picture through the cut the page asked
+        } else { return nil }
+        guard !made.filmEdge.effective else { return nil }
+        return heldEdge(frame, edit, made.geometry)
+    }
+    /// The frame's own film-edge layout as such a place (`AppServices.heldEdgePlace`). Set by the app's model.
+    @ObservationIgnored var heldEdge: (LibraryFrame, FrameEdit, Geometry) -> HeldEdgePlace? = { _, _, _ in nil }
+
+    /// A double exposure sized again where its photographs were cut again since (`AppServices.layDoubleAgain`), before a
+    /// develop of it is priced; whether it was. Set by the app's model.
+    @ObservationIgnored var laysAgain: () -> Bool = { false }
+
+    /// **The edit the page's canvas is laid out by**: `shownEdit`, with Edit's crop where it is on the picture the page
+    /// has (the owner, 2026-12-27: 「以导出为准，修」). Stored, it is a share of the finished picture, film and all; cut out
+    /// of the bare photograph, the same share is another part of it, and 冲洗 and the file disagreed.
+    var canvasEdit: FrameEdit {
+        guard HeldEdgePlace.cuts(edit.printCrop) else { return shownEdit }
+        var e = shownEdit
+        guard let place = heldPlace else {
+            // The edge has just been switched, and the page still has the picture from before: the crop where it lay on that.
+            if let crop = cropBeforeSwitch { e.printCrop = crop }
+            return e
+        }
+        // The film's settings are not of this picture yet: laid out by them, a mask or the original would be put in a gate
+        // the picture has not got.
+        if showsFilmEdge { e = edit.withoutPersonalize; e.geometry = pictureOf?.geometry ?? e.geometry }
+        // Just switched on, on a page that will show it: nothing moves until the develop with the edge is there.
+        e.printCrop = (showsFilmEdge ? cropBeforeSwitch : nil) ?? place.onBare(edit.printCrop)
+        return e
+    }
+
+    /// Edit's crop on the page's picture while that is of another film edge than the edit's: a switch, a format, whose
+    /// develop has not landed. Nil otherwise.
+    private var cropBeforeSwitch: Geometry? {
+        guard developed != nil, let frame, !frame.isPair, let made = pictureOf else { return nil }
+        return cropOnPicture(frame, edit, made)
+    }
+    /// Whether the crop is anywhere but where it is stored on the page's picture.
+    var laysCropElsewhere: Bool { HeldEdgePlace.cuts(edit.printCrop) && (heldPlace != nil || cropBeforeSwitch != nil) }
+
+    /// Edit's crop after a change that switched the film edge or took another film (`AppServices.cropFollowing`), and the
+    /// crop on a picture made before one (`AppServices.cropOnPicture`). Set by the app's model.
+    @ObservationIgnored var cropFollows: (LibraryFrame, FrameEdit, FrameEdit) -> FrameEdit = { $2 }
+    @ObservationIgnored var cropOnPicture: (LibraryFrame, FrameEdit, FrameEdit) -> Geometry? = { _, _, _ in nil }
 
     /// A check's launch only (`--filmlab-edge-check`, for `--capture-window`): the page shows the film edge on where it is
     /// shown at all, so 导出 can be seen with it and 冲洗 without, on a library none of whose frames has one. Only what the
@@ -340,7 +468,7 @@ final class OpenFrameSession {
             if pair.isFilled || (pair.left == nil && pair.right == nil) { layer = .film }
             else { layer = pair.left == nil ? .left : .right }
         }
-        edit = current
+        editStore = current
         rendered = current
         renderedPair = kept?.pair
         renderedDouble = kept?.double?.developed
@@ -616,7 +744,7 @@ final class OpenFrameSession {
     /// A setting moved and put back is still one the visit touched; a ruler
     /// dragged is one note, not one a frame.
     private func touched() {
-        guard visit != nil else { return }
+        guard visit != nil else { if editUnpublished { publishEditSoon() }; return }
         visit?.settling?.cancel()
         visit?.settling = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -626,6 +754,9 @@ final class OpenFrameSession {
     }
 
     private func settle() {
+        // A hand that holds a control still for half a second, or a drag whose lift never came (its control left
+        // the page under the finger): what the drag has reached is said now (`edit`).
+        publishEdit()
         guard var v = visit else { return }
         let piece = pair
         if v.settled != edit || v.settledPair != piece {
@@ -645,7 +776,11 @@ final class OpenFrameSession {
         if bringing != nil { return DevelopStatus(text: L("Reading the original from Photos"), busy: true, progress: nil) }
         if let notBrought { return DevelopStatus(text: L(shown: notBrought), busy: false, progress: nil) }
         let snapshot = scheduler.snapshot(frameID: frameID) { $0.kind.isCanvas }
-        let base = DevelopStatus.of(snapshot, frame: frame, thermal: scheduler.frontend.thermal,
+        // The line names what the page's edit has ("Film edge on"), which the library's frame may not have yet
+        // (`commit`: a tap of 个性化's is the library's once the page rests).
+        var shown = frame
+        shown.edit = edit
+        let base = DevelopStatus.of(snapshot, frame: shown, thermal: scheduler.frontend.thermal,
                                     engineIsSimulated: !scheduler.engine.makesPictures,
                                     hasDevelop: developed != nil || frame.shownDevelop != nil,
                                     engineFailure: darkroom?.failure)
@@ -822,6 +957,15 @@ final class OpenFrameSession {
         layer2.show(picture: Layer2Live.picture(for: frame, developed: developed, edit: edit))
     }
 
+    /// A check's (`FilmLabPerfTour`'s `twin` step): the page's picture put up again as it is, so the canvas draws it
+    /// afresh (after `DisplayPicture.draws` was switched). False where the page has none.
+    @discardableResult func redrawDeveloped() -> Bool {
+        guard let image = developedImage, let stamp = developed?.stamp else { return false }
+        setDeveloped(image, stamp: stamp)
+        layer2.show(picture: Layer2Live.picture(for: frame, developed: developed, edit: edit))
+        return true
+    }
+
     /// True while the edit on the page is ahead of the picture on it: something
     /// a render would show has changed since the last one landed.
     var isCatchingUp: Bool { !owed(to: shownEdit).isEmpty }
@@ -869,14 +1013,16 @@ final class OpenFrameSession {
     }
 
     /// A control moved, or was tapped.
-    func change(_ mutate: (inout FrameEdit) -> Void) {
+    /// `underControl`: the write of a control's own binding (`binding`), which under a drag is not said to SwiftUI
+    /// until the finger lifts (`edit`).
+    func change(underControl: Bool = false, _ mutate: (inout FrameEdit) -> Void) {
         #if targetEnvironment(macCatalyst) && SPK_ENGINE
         MacDevelopProxyPrefetch.current?.editing(frameID)
         #endif
         let before = historySnapshot()
         var next = edit
         mutate(&next)
-        commit(next, pieceMoved: false)
+        commit(next, pieceMoved: false, underControl: underControl)
         recordHistory(from: before)
     }
 
@@ -1172,17 +1318,22 @@ final class OpenFrameSession {
     /// The one place an edit lands. `pieceMoved`: a half-frame pair's piece
     /// was changed with it (`pieceChanged`), so there is something to ask for
     /// even where the look is as it was.
-    private func commit(_ wanted: FrameEdit, pieceMoved: Bool) {
+    private func commit(_ wanted: FrameEdit, pieceMoved: Bool, underControl: Bool = false) {
         // Whatever wrote it — a card, a paste, another page, ↺ — a slide film
         // is scanned, not printed (`Stock.swift`, "the film decides"), and the
         // film's long edge is this photograph's (`FilmParams.heldToItsPhoto`).
         var next = wanted.held(to: frame?.originalSize ?? PixelSize(width: 0, height: 0))
+        // Whatever wrote it, a JPEG's film stays off (`FrameEdit.filmLocked`).
+        if edit.filmLocked, !next.filmLocked { next.lockFilm() }
         if let frame { next.resolveFilmOffEdge(eligible: frame.allowsEdgeOnly) }
         if let pair = frame?.pair {
             next = next.asPairLook
             pair.hold(&next.params)
         }
         if frame?.isDouble == true { next = next.asDoubleLook }
+        // The film edge switched, or another film: Edit's crop goes with the photograph. Not where a state is put back
+        // (Undo, Go to This Step): that is the state as it was.
+        if !replayingHistory, let frame { next = cropFollows(frame, edit, next) }
         guard next != edit || pieceMoved else { return }
         // The picture under the placement moves on: a measurement that is out
         // is of another (`measure`).
@@ -1208,9 +1359,16 @@ final class OpenFrameSession {
         // Enable HDR turned on, or its peak moved (the curve's H, PRD-B): the curve asked again, alone — no develop.
         let hdrTurnedOn = next.hdr && (!edit.hdr || next.hdrPeakStops != edit.hdrPeakStops)
         // The stage switch's line goes with the next change (drawing 11); the act that sets it sets it after this.
-        stageNotice = nil
+        // (Written only when there is one: an observed write of nil over nil re-ran its readers at every step.)
+        if stageNotice != nil { stageNotice = nil }
         let lensMoved = next.decode.lensFields != edit.decode.lensFields
+        // A drag's step that the engine will answer with a picture: stored, and said when the finger lifts (`edit`).
+        quietEdit = underControl && dragging != nil && Self.quietDrags && !pieceMoved
+            && !ChangeDescriber.layers(from: edit, to: next).isEmpty
+        // A tap of 个性化's own (`restsTap`), told to the library when the page has come to rest.
+        let rests = dragging == nil && !pieceMoved && Self.restsTaps && Self.restsTap(from: edit, to: next)
         edit = next
+        quietEdit = false
         touched()
         // 镜头校正 moved: its answer now (a chosen lens is read at once), and the whole one off the main actor.
         if lensMoved { resolveLens() }
@@ -1219,7 +1377,29 @@ final class OpenFrameSession {
         // measured on a 3FR (`sample` of a Film Exposure drag) that kept the main thread for 100–555 ms a step, so the
         // slider fell behind the finger and the canvas was never asked for a develop until the drag stopped. The
         // page itself follows `edit`, which is set above at every step.
-        if dragging != nil { unwrittenEdit = next } else { unwrittenEdit = nil; library.update(frameID) { $0.edit = next } }
+        //
+        // **A tap of 个性化's is told to the library when the page has come to rest** (FilmLab, 2026-12-26, the owner on
+        // the film edge's switch: 「现在加片边怎么没有丝滑的动画了？变得一卡一卡的」). The page has two sources of the same
+        // edit: `edit` here, and the library's frame, which every view of the page is handed whole. A switch, a format's
+        // card, 整条 / 细边 wrote both in one turn, so the frame's change went down the whole page in the very pass
+        // that was to start the edge's 0.35 s morph: 160-180 ms of the main thread at the press where `edit` alone is
+        // 30-55 (a Debug build, the write held by a switch; the official 2.8.3 and the build after it both held the
+        // press 100-260 ms in Release), and the morph was shown from its middle. So such a tap is the page's at once
+        // and the library's once the picture it asked for has landed and nothing moves (`writeEditAtRest`): what
+        // 个性化 sets is drawn by the page from `edit`, and the library's own readers (a cell's thumbnail, the strip)
+        // show it when the preview is made again, which is later than this either way. Whoever needs the library
+        // current sooner asks (`settleEdit`: an export's start, a quit; `close` and a drag's lift write as they did).
+        if dragging != nil {
+            resting?.cancel(); resting = nil
+            unwrittenEdit = next
+        } else if rests {
+            unwrittenEdit = next
+            writeEditAtRest()
+        } else {
+            resting?.cancel(); resting = nil
+            unwrittenEdit = nil
+            library.update(frameID) { $0.edit = next }
+        }
         // Enable HDR on: the curve of the edit as it stands (a print develops nothing for it).
         if hdrTurnedOn { askCurve() }
         // Layer 2 follows the edit at once: it is the GPU's pass, not a render.
@@ -1240,13 +1420,54 @@ final class OpenFrameSession {
             request()                                   // print-side: follows the finger
         } else {
             pause?.cancel()                             // film-side: when the finger rests
-            pause = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(Self.filmSidePause * 1_000_000_000))
-                guard !Task.isCancelled else { return }
-                self?.request()
+            // FilmLab (2026-12-22): where the device develops fast enough (`DevicePolicy.filmSideFollowsDrag`),
+            // a film-side drag is followed too — one develop out at a time, the next asked as it lands
+            // (`ask`'s end asks for whatever is still owed), so the picture moves with the hand at the engine's own
+            // rate instead of standing still until the hand does. Nothing is asked while one is out: a develop is not
+            // a reprint, and one cancelled for every step would never land. Not on a host that is running hot
+            // (§6.7), and not for a step that opens the frame again (a RAW's white balance, 镜头校正, a crop: other
+            // pixels, a decode of the file for every value the hand passes and a proxy kept of each): there the
+            // develop waits for the hand's rest, as it always did.
+            if asked == nil, followsDrag {
+                request()
+            } else {
+                pause = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.filmSidePause * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.request()
+                }
             }
         }
     }
+
+    /// A check copy's switch back to the settings written at every job (`--filmlab-perf-off settingswrites`).
+    static let writesSettingsOnChange: Bool = {
+        #if targetEnvironment(macCatalyst)
+        !FilmLabPerfSwitch.off("settingswrites")
+        #else
+        true
+        #endif
+    }()
+
+    /// Whether a film-side step of a drag is developed as the hand moves (`commit`): where the device follows, it is
+    /// not running hot, and the develop reads the pixels the engine's session already has.
+    private var followsDrag: Bool {
+        guard scheduler.costModel.policy.filmSideFollowsDrag, Self.followsFilmSide,
+              scheduler.frontend.thermal == .nominal || scheduler.frontend.thermal == .fair,
+              let frame, let darkroom else { return false }
+        let target = developTarget
+        guard let source = darkroom.sourceKey(frame, edit: target, longEdge: frame.previewDevelopLongEdge(target)) else { return false }
+        return source == renderedSource && source == askedSource
+    }
+
+    /// A check copy's switch back to a develop at the hand's rest alone (`--filmlab-perf-off filmfollow`).
+    static let followsFilmSide: Bool = {
+        #if targetEnvironment(macCatalyst)
+        !FilmLabPerfSwitch.off("filmfollow")
+        #else
+        true
+        #endif
+    }()
 
     // MARK: a half-frame pair
 
@@ -1371,11 +1592,85 @@ final class OpenFrameSession {
         commit(look, pieceMoved: true)
     }
 
-    /// The edit a drag reached, written to the library now (`unwrittenEdit`).
+    /// The edit a drag reached — or a tap of 个性化's (`commit`) — written to the library now (`unwrittenEdit`).
     private func writeEdit() {
+        resting?.cancel(); resting = nil
         guard let e = unwrittenEdit else { return }
         unwrittenEdit = nil
         library.update(frameID) { $0.edit = e }
+    }
+
+    /// Whoever reads this frame's edit from the library and must have it as the page has it: an export's start, a
+    /// quit (`AppServices.settleEdits`). Nothing where the library already has it.
+    func settleEdit() { writeEdit() }
+
+    /// Whether the library has yet to be told of the page's edit, for a check to read.
+    var editAwaitsLibrary: Bool { unwrittenEdit != nil }
+
+    /// A check copy's switch back to a tap written at the press (`--filmlab-perf-off taprest`), for before and after
+    /// in one binary.
+    static let restsTaps: Bool = {
+        #if targetEnvironment(macCatalyst)
+        !FilmLabPerfSwitch.off("taprest")
+        #else
+        true
+        #endif
+    }()
+
+    /// How long after the last such tap the library is told, where no picture is on its way: past the edge's morph
+    /// (0.35 s) and a section's unfolding.
+    static let tapRest = 0.9
+    /// How long the window has had no input before the library is told (`writeEditAtRest`), and the longest it waits
+    /// for that: the library's own readers (the cell's badge, the strip) follow by then whatever the hand does.
+    static let tapStill = 0.5
+    static let tapRestLongest = 8.0
+
+    /// A change that is 个性化's alone: the film edge, the date back, the watermarks, the advance's seed (and the
+    /// switch an edge's own switch releases, `FrameEdit.setFilmEdgeActive`). Everything else is written as it was.
+    nonisolated static func restsTap(from old: FrameEdit, to new: FrameEdit) -> Bool {
+        var same = old
+        // The crop goes with the photograph when the edge is switched (`cropFollows`): the same tap.
+        if old.filmEdge != new.filmEdge { same.printCrop = new.printCrop }
+        same.filmEdge = new.filmEdge
+        same.dateBack = new.dateBack
+        same.watermarks = new.watermarks
+        same.frameSeed = new.frameSeed
+        same.filmOff = new.filmOff
+        return same == new
+    }
+
+    @ObservationIgnored private var resting: Task<Void, Never>?
+
+    /// The library told of a tap (`commit`) once the page rests: `tapRest` after the last one, and where the tap
+    /// asked for a picture, not before that has landed and the stand-in has faded off it (0.22 s, `DevelopCanvas`).
+    /// A new tap starts the wait again; a drag, `close` and `settleEdit` end it.
+    private func writeEditAtRest() {
+        resting?.cancel()
+        #if targetEnvironment(macCatalyst)
+        _ = MacInputClock.shared.sinceLastInput     // the clock runs from the first tap, not from its first reading
+        #endif
+        resting = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.tapRest * 1_000_000_000))
+            var waited = 0.0
+            while !Task.isCancelled, let self, self.isCatchingUp, waited < 3 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                waited += 0.1
+            }
+            if waited > 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
+            // …and not while the hand is at work: the write is a pass over the whole page (every view of it is handed
+            // the library's frame whole: 93-152 ms, no one view's), so it waits for half a second with no click, key,
+            // wheel or pointer move in the window, for at most `tapRestLongest` more.
+            #if targetEnvironment(macCatalyst)
+            var held = 0.0
+            while !Task.isCancelled, MacInputClock.shared.sinceLastInput < Self.tapStill, held < Self.tapRestLongest {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                held += 0.1
+            }
+            #endif
+            guard !Task.isCancelled, let self, self.dragging == nil else { return }
+            self.resting = nil
+            self.writeEdit()
+        }
     }
 
     /// The finger lifted: whatever is outstanding is asked for now.
@@ -1383,6 +1678,7 @@ final class OpenFrameSession {
         writeEdit()
         adjusting = false
         dragging = nil
+        publishEdit()
         if scheduler.frontend.interaction != .idle { scheduler.frontend.interaction = .idle }
         pause?.cancel(); pause = nil
         request()
@@ -1529,6 +1825,7 @@ final class OpenFrameSession {
         if layerMoving { layerMoving = false; Layer2Copies.shared.release(frameID) }
         pause?.cancel()
         dragging = nil
+        publishEdit()
         // Written only when it changes (the queue's own `didSet` ignores a write of the same state): an observed write
         // notifies every reader, and this one runs in the page's `onDisappear`, inside SwiftUI's update, where it made
         // the graph flush again — ~190 ms of a switch to another variant from the browser on 45 MP (2.4.0 A2, `sample`).
@@ -1583,8 +1880,13 @@ final class OpenFrameSession {
     /// pick is; nil is 胶片. A pick whose layer has gone (removed, undone away) reads as 胶片 (`LayerRules.held`), and
     /// comes back with it.
     var maskPick: UUID? {
-        // One row is picked: a mask layer picked is no watermark picked.
-        didSet { if maskPick != nil, watermarkPick != nil { watermarkPick = nil } }
+        didSet {
+            guard maskPick != nil else { return }
+            // One row is picked: a mask layer picked is no watermark picked.
+            if watermarkPick != nil { watermarkPick = nil }
+            // A mask made, duplicated or picked is on the 蒙版 page, and the page stays when it is removed again.
+            LayersStage.shared.holds(self)
+        }
     }
     /// A single photograph's picked watermark (PRD-8 on the Mac: a layer of 图层): the page's state, as `maskPick` is;
     /// nil is no watermark row. While one is picked the canvas draws the marks itself (`watermarkOverlayLive`).
@@ -1611,7 +1913,8 @@ final class OpenFrameSession {
     /// The layer whose stage was switched with adjustments that were not zero (drawing 11): the line under the switch
     /// with 撤销. Gone with the next change of the edit or the next pick.
     var stageNotice: UUID?
-    /// Why the last layer act was refused (8 a stage, an export holding the frame), at the panel's foot until the next.
+    /// Why the last layer act was refused (8 a stage, an export holding the frame), or what finding a mask came to: a line
+    /// on the 蒙版 page until the next.
     var maskNote: String?
     /// Whether an export batch is reading this frame (AGENTS.md trap 34: a layer act must not move the edit under the
     /// file being written). Set by the app's model; false where nothing set it (a check without an exporter).
@@ -1643,7 +1946,7 @@ final class OpenFrameSession {
     /// Refused while an export reads the frame: said at the panel's foot.
     private func layerActRefused() -> Bool {
         guard exportHolds() else { return false }
-        maskNote = L("This picture is being exported. Its layers wait until the export is done.")
+        maskNote = L("This picture is being exported. Change it when the export is done.")
         return true
     }
 
@@ -1909,11 +2212,20 @@ final class OpenFrameSession {
         }
     }
 
-    private func ask(_ frame: LibraryFrame, target: FrameEdit, layers: Set<ParamLayer>, opening: Bool) {
+    private func ask(_ given: LibraryFrame, target wanted: FrameEdit, layers: Set<ParamLayer>, opening: Bool) {
         #if targetEnvironment(macCatalyst)
         let perf = FilmLabPerfTour.begin("prepare canvas job")
         defer { FilmLabPerfTour.end(perf) }
         #endif
+        var frame = given, target = wanted
+        if given.isDouble, laysAgain(), let now = self.frame {
+            // Another shape, and the film's long edge is the shape's (`commit` holds every edit to it): the page's edit,
+            // what of it the library is still to be told, and this develop alike. Read, not set by a hand: no step.
+            frame = now
+            target = wanted.held(to: now.originalSize)
+            edit = edit.held(to: now.originalSize)
+            if unwrittenEdit != nil { unwrittenEdit = edit }
+        }
         // With a film edge the canvas is the film, not the picture, and is
         // priced as that (`FrameEdit.canvas`; a pair's piece, `LibraryFrame.canvas`).
         let canvas = frame.canvas(target)
@@ -1949,8 +2261,20 @@ final class OpenFrameSession {
         asked = (id, target, piece, double)
         askedSource = source
         if !opening {
-            settings.lastFilm = target.params.filmStock
-            settings.lastPaper = target.params.printStock
+            // Written when they change, never at every job (FilmLab, 2026-12-22). Each write saves the whole of the
+            // settings — 21 keys, the export recipe encoded — and any write to the defaults re-runs every view that
+            // holds an `@AppStorage` whose key has a dot in it (SwiftUI cannot key-value observe those, so it listens
+            // for the store's any-change note): `RootView`, the window's layout and its bar among them, and with
+            // them a pass over the whole window. Two of them at every step of a drag (`sample`, a print-side drag
+            // in a Release build: 120 of the 156 samples under the control's write were these two saves).
+            let film = target.params.filmStock, paper = target.params.printStock
+            if Self.writesSettingsOnChange {
+                if settings.lastFilm != film { settings.lastFilm = film }
+                if settings.lastPaper != paper { settings.lastPaper = paper }
+            } else {
+                settings.lastFilm = film
+                settings.lastPaper = paper
+            }
         }
         Task { [weak self] in
             guard let self else { return }
@@ -2214,3 +2538,13 @@ private extension FrameEdit {
         return e
     }
 }
+
+#if SPK_ENGINE
+extension OpenFrameSession {
+    /// A full render of another edit of this frame, through the same scheduler and renders' cache as the page's own
+    /// (`fullView`): 胶片对比's candidates, each film at full size (`StockCompareFull`).
+    func fullView(of edit: FrameEdit) -> FullView {
+        FullView(frameID: frameID, library: library, scheduler: scheduler, darkroom: darkroom, edit: edit)
+    }
+}
+#endif

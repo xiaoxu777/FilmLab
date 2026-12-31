@@ -123,6 +123,19 @@ struct DecodeSection: View {
                         .padding(.leading, FoldHeader<EmptyView, EmptyView>.titleInset).padding(.trailing, 16)
                         .frame(height: Self.partHeader)
                         LayerWhiteBalanceLinks(session: session)
+                    } else if t == .exposure {
+                        // 亮度 (专业版's 胶片曝光) is one row, its ↺ at the row's end as 颗粒's is (`FilmLabSimpleGrain`): a
+                        // name line over it only said 亮度 twice, or 曝光 over 胶片曝光 (2026-12-26).
+                        HStack(spacing: 6) {
+                            part(t)
+                            RoundButton(diameter: 22, label: L("Reset") + " " + t.title, action: { reset(t.scope) }) {
+                                Icon(.reset, size: 13)
+                            }
+                            .rowEnabled(moved(t.scope))
+                            .accessibilityIdentifier("v5.decode.reset." + t.rawValue)
+                        }
+                        .padding(.trailing, 16)
+                        .rowEnabled(enabled(t))
                     } else {
                     // Each part's name under Decode's own (`FoldHeader.titleInset`), its controls Edit's 22 pt.
                     HStack(spacing: 6) {
@@ -186,11 +199,12 @@ struct DecodeSection: View {
                        value: session.binding(\.params.exposureCompensationEV),
                        range: -8...8, text: { Fmt.signed($0) + (FeatureFlags.simpleWindow ? " " + L("stops") : " EV") },
                        detentAtRest: true, editing: session.editing(.shoot))
-                .padding(.horizontal, 16)
-                .frame(height: Self.exposureHeight, alignment: .top)
+                // A wide window's row holds its ↺ after it and is centred on it (`stackedBody`).
+                .padding(.leading, 16).padding(.trailing, stacked ? 0 : 16)
+                .frame(height: stacked ? 44 : Self.exposureHeight, alignment: stacked ? .center : .top)
         case .whiteBalance:
             ScenePanel(session: session, frame: frame, tool: .constant(.whiteBalance),
-                       cameraWhiteBalance: cameraWhiteBalance, embedded: true)
+                       cameraWhiteBalance: cameraWhiteBalance, embedded: true, titled: stacked)
         case .curve:
             // A wide window's is Capture One's (RFC-035 §3.9): a plot about square, 300 pt at most.
             CurveTool(session: session, height: stacked ? CurveTool.wideHeight : Self.curveHeight, channel: $channel, target: .decode)

@@ -107,7 +107,16 @@ struct FilmStripBar: View, Equatable {
                     guard let id else { return }
                     withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
                 }
+                // The focus filtered out: the first chosen photo still shown (`MacFilterScroll.landing`); the
+                // focus itself is the `initial` change above.
+                .onAppear {
+                    let id = MacFilterScroll.landing(rows: rows.lazy.map(\.id), focus: browser.focus, selection: browser.selection)
+                    if let id, id != browser.focus { proxy.scrollTo(id, anchor: .center) }
+                }
             }
+            // A quick filter changed (the chips at the strip's start, the sidebar's): a new scroll view, at the start,
+            // so the shorter roll is not left off to the side of the old offset (`MacFilterScroll`, the owner 2026-12-21).
+            .id(FilmLabRollFilterState.shared.scrollScope(rowsRevision))
         }
         .frame(height: Self.height)
         .background(Theme.chrome)

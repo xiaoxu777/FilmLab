@@ -14,7 +14,8 @@
 # run1.log). `--keep` leaves the scratch home for a look.
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out="$here/build/history-check"; app="$here/build/DerivedData/Build/Products/Debug-maccatalyst/SpektraLab.app"; keep=0
+source "$here/tools/check_app.sh"   # check_app_built, check_app_bin, check_app_args, check_app_isolate
+out="$here/build/history-check"; app=$(check_app_built "$here"); keep=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out=$2; shift 2 ;;
@@ -25,10 +26,10 @@ while [[ $# -gt 0 ]]; do
 done
 # The app starts a check only for an absolute folder: a relative one is made absolute here (2026-11-14).
 mkdir -p "$out"; out=$(CDPATH= cd -- "$out" && pwd)
-bin="$app/Contents/MacOS/SpektraLab"
+bin=$(check_app_bin "$app")
 [[ -x "$bin" ]] || { echo "no app at $app (build Debug first)"; exit 2; }
 # A copy with a bundle identifier of this run's own: the build's preferences are never reachable (tools/check_app.sh).
-source "$here/tools/check_app.sh"; check_app_isolate "$app"
+check_app_isolate "$app"
 home=$(mktemp -d "${TMPDIR:-/tmp}/history-check-home.XXXXXX")
 suite="spk.history-check.$(basename "$home")"
 rm -rf "$out"; mkdir -p "$out/run1" "$out/run2" "$home/in"
@@ -42,16 +43,16 @@ for name in A B C D E F G H I J K L; do
 done
 start=$(date +%s)
 set +e
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --import "$home/in" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --import "$home/in" \
   --history-check "$out/run1" --history-check-exit > "$out/run1.log" 2>&1
 s1=$?
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" \
   --history-check "$out/run2" --history-check-relaunch "$out/run1" --history-check-exit > "$out/run2.log" 2>&1
 s2=$?
 # The 编辑历史 page and the paths that record a step (MacHistoryPageCheck.swift, PRD-F §4, §7.6), on what the relaunch
 # left; the page captured from the window as it stands, in English and 简体中文, into $out/captures.
 mkdir -p "$out/page" "$out/captures"
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" --capture-window "$out/captures" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" --capture-window "$out/captures" \
   --history-check "$out/page" --history-check-relaunch "$out/run1" --history-check-page --history-check-exit > "$out/page.log" 2>&1
 sp=$?
 # Quits (MacHistoryCheck.quit): ⌘Q's terminate: with forty steps in flight, with nothing pending, and with the store
@@ -59,13 +60,13 @@ sp=$?
 quitrun() {
   local kind=$1
   mkdir -p "$out/quit-$kind" "$out/after-$kind"
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" \
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" \
     --history-check "$out/quit-$kind" --history-check-relaunch "$out/run1" --history-check-quit "$kind" > "$out/quit-$kind.log" 2>&1
   local code=$?
   local gone; gone=$(python3 -c 'import time; print(time.time())')
   local took; took=$(python3 -c "import json; print(round(($gone - json.load(open('$out/quit-$kind/quit.json'))['terminate_at']) * 1000))" 2>/dev/null || echo "?")
   echo "history-check: Q: quit ($kind): exit $code, $took ms from terminate: to the process gone"
-  CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" \
+  CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" \
     --history-check "$out/after-$kind" --history-check-relaunch "$out/quit-$kind" --history-check-afterquit --history-check-exit > "$out/after-$kind.log" 2>&1
   local after=$?
   [[ $code -eq 0 && $after -eq 0 ]]
@@ -78,7 +79,7 @@ quitrun stuck; sq3=$?
 db="$home/Library/Application Support/$(defaults read "$app/Contents/Info.plist" CFBundleIdentifier)/EditHistory/history.sqlite"
 sqlite3 "$db" "PRAGMA user_version = 99; PRAGMA wal_checkpoint(TRUNCATE);" > /dev/null
 mkdir -p "$out/run3"
-CFFIXED_USER_HOME="$home" "$bin" --library real --defaults-suite "$suite" \
+CFFIXED_USER_HOME="$home" "$bin" "${check_app_args[@]}" --library real --defaults-suite "$suite" \
   --history-check "$out/run3" --history-check-relaunch "$out/run1" --history-check-newer --history-check-exit > "$out/run3.log" 2>&1
 s3=$?
 set -e

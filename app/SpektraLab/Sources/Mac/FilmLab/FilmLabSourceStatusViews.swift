@@ -65,6 +65,10 @@ struct FilmLabSourceBanner: View {
                 .font(MacMetric.font(12, .medium)).foregroundStyle(Theme.secondaryText)
                 .padding(.horizontal, MacMetric.pt(12)).frame(height: MacMetric.pt(30))
                 .background(bright ? Theme.card : Theme.chrome)
+                // The strip has one thing to do, so all of it does it (2026-12-26: only the word 重新连接… took a
+                // click). 已重新连接 has nothing to do and takes none.
+                .contentShape(Rectangle())
+                .onTapGesture { if back == nil { FilmLabReconnect.shared.present(source: source?.id) } }
                 .transition(reduce ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }

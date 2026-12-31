@@ -731,7 +731,7 @@ fields. Design and measurements: RFC-032 §26–§29 and RFC-031 (the date back)
 | field | path | type | default | range | meaning |
 |---|---|---|---|---|---|
 | `overscan_active` | `film_render.overscan.active` | bool | `false` | — | the switch; `false` dispatches nothing (byte-identical to the pre-RFC build) |
-| `overscan_format` | `…overscan.format` | str | `"135"` | `135` \| `135_half` \| `120_645` \| `120_6x6` \| `120_6x7` \| `120_6x8` \| `120_6x9` \| `135_xpan` \| `120_6x12` \| `120_6x17` \| `135_sprocket` (§21.4) \| `8_super` \| `16_super` \| `35_4perf` \| `65_5perf` \| `65_15perf` (the cine gauges, §24) | the film and its gate (`135_half`: 18 × 24 mm half frame, below). The panoramic long formats (2026-10-03, reversing "nothing larger than 6×9"): `135_xpan` 24 × 65 on 14 perforations, `120_6x12` 56 × 112, `120_6x17` 56 × 168; their gates are `square` until real strips are measured, and none carries a date. The cine gauges (2026-11-15, §24) print nothing at all on the film: no edge print, frame number, DX, stripes or date |
+| `overscan_format` | `…overscan.format` | str | `"135"` | `135` \| `135_half` \| `120_645` \| `120_6x6` \| `120_6x7` \| `120_6x8` \| `120_6x9` \| `135_xpan` \| `120_6x12` \| `120_6x17` \| `135_sprocket` (§21.4) \| `8_super` \| `16_super` \| `35_4perf` \| `65_5perf` \| `65_15perf` (the cine gauges, §24) | the film and its gate (`135_half`: 18 × 24 mm half frame, below). The panoramic long formats (2026-10-03, reversing "nothing larger than 6×9"): `135_xpan` 24 × 65 on 14 perforations, `120_6x12` 56 × 112, `120_6x17` 56 × 168; their gates are `square` until real strips are measured, and none carries a date. The cine gauges (2026-11-15, §24) print nothing at all on the film: no edge print, frame number, DX, stripes or date -- except `65_15perf`, which carries Kodak's edge code since 2026-12-27 (§24.1) |
 | `overscan_mode` | `…overscan.mode` | str | `"strip"` | `strip` \| `filed` | the whole film width, or a filed-out carrier's sliver of rebate |
 | `overscan_gate` | `…overscan.gate` | str | `"auto"` | `auto` \| `square` \| `rounded` \| `eared` \| `shouldered` \| `kicked` | the gate's shape family (RFC-032 §29.2, §30.2); `auto` lets the camera seed pick one the format's real cameras have. `shouldered` (6×8) also seats the gate at the stock-name edge, with its ears ~1.2 mm from it and the edge print in the recess between them |
 | `overscan_holes` | `…overscan.holes` | str | `"white"` | `white` \| `black` | what shows through the perforations (past the film's long edges is `overscan_carrier`'s). `white`: the picture's white (a scan's light). `black`: a black backing or a darkroom print. Either way the cut is not a perfectly vertical knife: a slight rounding of the base shows as a faint, patchy shoulder just outside each hole (1-6 % lift, ~0.03 mm), different on every hole, plus per-hole punch tolerances, roughness and burrs (RFC-032 §30.5, §31.5) |
@@ -1957,8 +1957,8 @@ existing format renders the engine of `cc20c683` byte for byte, film edge on and
 - **Nothing printed, ever:** `overscan_edge_text` and `overscan_frame_number` are accepted and print nothing; no DX,
   no stripes (a Fujifilm negative included); **a date is ignored** with the film edge on, as on the panoramic
   formats. (With the film edge off the date is the bare frame's, as for every format.) A real 16 mm or 35 mm camera
-  negative does carry the maker's latent KEYKODE numbers in its rebate; this engine draws none (a later
-  decision, one table row).
+  negative does carry the maker's latent KEYKODE numbers in its rebate; this engine draws none on Super 8, 16 mm and
+  35 mm (a later decision, one table row). **`65_15perf` draws them since 2026-12-27: §24.1.**
 - **`overscan_mode = filed` is accepted**, as on `135_sprocket`: the gate and 1.1 mm a side.
 - **Refused**, each naming its field, by the existing rules: `overscan_pair` (it needs `135_half`),
   `overscan_perforation = ks65` (it needs a 120 format). Every leak kind draws, film edge on or off.
@@ -1971,6 +1971,36 @@ existing format renders the engine of `cc20c683` byte for byte, film edge on and
 - Check: `engine/tests/cine_edge_checks.py` (every gauge's canvas, gate, holes, rows, pitch, lock, neighbours, nothing
   printed, refusals, the edge burn's rows; 16 mm against the owner's scan; `--base-dylib` byte identity);
   `film_effects_checks.py` (the spot at each gauge's scale, the edge burn on each gauge).
+
+### 24.1 Kodak's edge print on `65_15perf` (2026-12-27)
+
+The owner, of a 15-perf frame: "70mm 巨幕片边上就是没有字的吗" -- and, shown the marks, "加上". **No new field.**
+`65_15perf` alone (the decision; `65_5perf` is the same film and stays bare until it is decided too) prints Kodak's 120-perforation-repeat edge print (Kodak, "KODAK KEYKODE Numbers for KODAK 65 mm Camera and
+Intermediate Films"; "120 Perforation Repeat Edgeprint Format"; TI-2660 for the year letters) with the stock's edge
+light and exposure (`edge_look_for`), in the 2.97 mm margin outside the holes. Every other format, the three smaller
+cine gauges and `65_5perf` included, renders as before, byte for byte (`cine_edge_checks.py --base-dylib`).
+
+| at perforation (of 120) | on the t-high margin |
+|---|---|
+| 0 | the key number: the film's two letters, `PP PPPP` (printer 91 or 92 and the roll), `CCCC` (counts the repeats), the zero-frame dot, a bar code ~33 mm long |
+| 23 | the maker's line: `EASTMAN` and the product, emulsion, roll and part, printer, the year's two letters |
+| 40, 80 | the key number again with `+40` / `+80`, its letters half size, dot and bars |
+| 57, 66 | the two match-check symbols (a square, a triangle) |
+| every 5 | a dash; every third (every 15) a plus, the 15-perf frame's mark; a key every 8 (at 4 of 8). Left out where they would meet the rows above |
+
+The frame-reference markers alone also run in the t-low margin (a photograph of a 15/70 print shows them on both
+edges). Film letters and products are Kodak's table's: Vision3 50D `ER` 5203, 250D `EN` 5207, 200T `EQ` 5213, 500T
+`EJ` 5219. A stock Kodak never made in 65 mm prints the number without letters and `overscan_edge_text` in place of
+`EASTMAN` and the product. `overscan_frame_number` (when set) is the frame's place on the roll: frame *n* starts
+`(n − 1) × 15` perforations along the 120, from where the roll was loaded (camera seed); 0 is the frame seed's
+draw. The roll's numbers are the camera seed's. A date is still ignored with the film edge on.
+
+**Not measured (E):** the heights (numbers 1.26 mm, the maker's line 0.98 mm, bars 1.82 mm) and the print's distance
+from the edge are fitted to the margin from Kodak's diagram; no scan of a real 65 mm negative's edge has been held
+against them. The bars have USS-128's start and stop patterns and eleven modules a symbol, and do not decode.
+
+Check: `engine/tests/cine_edge_checks.py` (the same for the same seeds; every frame carries a marker; a frame with the
+key number carries more; Vision3 500T's own code; nothing inside the margins moves).
 
 ## 25. `extended_dynamic_range` under a film edge — the picture's only (2026-11-16, branch `mac/fullsize-edr-2026-11-16`)
 

@@ -175,11 +175,15 @@
     "Sources/Mac/Library/MacDoubleRows.swift",
     "Sources/Mac/Library/MacPairRows.swift",
     "tools/layers_check.sh",
+    "tools/layers_page_check.sh",
     "tools/double_check.sh",
     "tools/overscan_formats.json"
    ],
    "checks": [
-    "layers"
+    "layers",
+    "layers_page",
+    "double",
+    "edge_crop"
    ]
   },
   {
@@ -241,11 +245,14 @@
     "tools/variant_keep_old.sh",
     "tools/variant_keep_old.swift",
     "tools/variant_c1_fixture.py",
-    "tools/import_c1_check.sh"
+    "tools/import_c1_check.sh",
+    "tools/jpeg_rule_check.sh",
+    "Sources/Mac/FilmLab/FilmLabJPEG.swift"
    ],
    "checks": [
     "variant",
-    "import_c1"
+    "import_c1",
+    "jpeg_rule"
    ]
   },
   {
@@ -259,6 +266,8 @@
    "paths": [
     "Sources/Features/Develop/",
     "Sources/Features/Frame/",
+   "Sources/Model/AutoLevel.swift",
+   "Sources/Engine/AutoLevelPicture.swift",
     "Sources/Engine/Layer2*",
     "Sources/Engine/HDR*",
     "Sources/Engine/FinishedCut.swift",
@@ -266,10 +275,14 @@
     "Sources/Engine/ScenePlacement.swift",
     "Sources/Engine/NeutralPick.swift",
     "Sources/Services/OpenFrameSession.swift",
+    "Sources/Model/HeldEdgePlace.swift",
+    "Sources/Services/FollowedCrops.swift",
     "Sources/Services/StockPreview*",
     "Sources/Services/PresetStore.swift",
     "Sources/Services/LookTransactions.swift",
     "Sources/Mac/Layers/MacFinishedLayersCheck.swift",
+    "Sources/Mac/Layers/MacEdgeCropCheck.swift",
+    "Sources/Mac/Layers/MacEdgeSwitchCheck.swift",
     "Sources/Mac/Render/MacEditRefreshCheck.swift",
     "Sources/Mac/Export/MacHDRChoiceCheck.swift",
     "Sources/Mac/MacColourWheel.swift",
@@ -282,14 +295,19 @@
     "tools/edit_refresh_check.sh",
     "tools/hdr_choice_check.sh",
     "tools/finished_layers_check.sh",
+    "tools/edge_crop_check.sh",
     "Sources/Mac/FilmLab/FilmLabLeakCheck.swift",
-    "tools/leak_check.sh"
+    "tools/leak_check.sh",
+    "Sources/Mac/FilmLab/FilmLabPerfTour.swift",
+    "tools/drag_follow_check.sh"
    ],
    "checks": [
     "edit_refresh",
     "hdr_choice",
     "finished_layers",
-    "leak"
+    "edge_crop",
+    "leak",
+    "drag_follow"
    ]
   },
   {
@@ -395,9 +413,21 @@
    "run": "bash tools/layers_check.sh \"$raw1\" \"$raw2\"",
    "full": "bash tools/layers_check.sh \"$raw1\" \"$raw2\""
   },
+  "layers_page": {
+   "run": "bash tools/layers_page_check.sh",
+   "full": "bash tools/layers_page_check.sh"
+  },
+  "double": {
+   "run": "bash tools/double_check.sh --edited",
+   "full": "bash tools/double_check.sh"
+  },
   "finished_layers": {
    "run": "bash tools/finished_layers_check.sh \"$raw1\"",
    "full": "bash tools/finished_layers_check.sh \"$raw1\""
+  },
+  "edge_crop": {
+   "run": "bash tools/edge_crop_check.sh && bash tools/edge_crop_check.sh --switch --out build/edge-switch-check",
+   "full": "bash tools/edge_crop_check.sh && bash tools/edge_crop_check.sh --switch --out build/edge-switch-check"
   },
   "lens": {
    "run": "bash tools/lens_check.sh",
@@ -410,6 +440,10 @@
   "variant": {
    "run": "bash tools/variant_check.sh",
    "full": "bash tools/variant_check.sh"
+  },
+  "jpeg_rule": {
+   "run": "bash tools/jpeg_rule_check.sh",
+   "full": "bash tools/jpeg_rule_check.sh"
   },
   "import_c1": {
    "run": "bash tools/import_c1_check.sh",
@@ -436,6 +470,12 @@
   "credit_mark": {
    "run": "bash tools/credit_mark_check.sh",
    "full": "bash tools/credit_mark_check.sh"
+  },
+  "drag_follow": {
+   "run": "bash tools/drag_follow_check.sh",
+   "full": "bash tools/drag_follow_check.sh",
+   "selftest": "bash tools/drag_follow_check.sh --self-test",
+   "quiet": 240
   }
  },
  "untested": {

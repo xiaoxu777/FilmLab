@@ -8,14 +8,15 @@
 
 import SwiftUI
 
-/// A cine stock's mark on its card.
+/// A cine stock's mark on its card. What kind of stock it is, on every cine card: white, not the accent, which is
+/// for an action or a state that wants one (2026-12-26).
 struct CinePill: View {
     var body: some View {
         Text("CINE")
             .font(Theme.Font.ui(7.5, .bold))
-            .foregroundStyle(Theme.accent)
+            .foregroundStyle(Color.white.opacity(0.9))
             .frame(width: 30, height: 12)
-            .overlay(Capsule().strokeBorder(Theme.accent, lineWidth: 0.9))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.6), lineWidth: 0.9))
     }
 }
 

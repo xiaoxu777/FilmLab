@@ -70,10 +70,11 @@ struct DevelopMenuCommands: Commands {
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
             // 编辑历史 (PRD-F §4) under Undo and Redo, with no key: ⌥⌘H is Hide Others. The picture on the develop
-            // page in front, else the one picture chosen in the browser; nothing where there is neither, or where the
-            // page is up already.
+            // page in front, else the one picture chosen in the browser; nothing where there is neither, or where a
+            // sheet or a cover is up already (its own page too): it is never laid over another, as Import is not
+            // (`AppMenuCommands`; 2026-12-26: it used to open on top of Info or Copy Settings, or over Settings).
             Button(L("Edit History…")) {
-                guard let id = Self.historyFrame(model), model.router.sheets.last != .history(id) else { return }
+                guard let id = Self.historyFrame(model), model.router.cover == nil, model.router.sheets.isEmpty else { return }
                 model.router.present(.history(id))
             }
         }

@@ -38,6 +38,18 @@
    "run": "\"$out/library_browser_selftest\""
   },
   {
+   "id": "filter_scroll_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "$src/Mac/LibraryUI/MacFilterScroll.swift",
+    "$here/tools/filter_scroll_selftest.swift",
+    "-o",
+    "$out/filter_scroll_selftest"
+   ],
+   "run": "\"$out/filter_scroll_selftest\""
+  },
+  {
    "id": "scheduler_selftest",
    "build": [
     "-O",
@@ -125,6 +137,7 @@
     "$src/Services/KeptFileAside.swift",
     "$src/Engine/ExportWriter.swift",
     "$src/Engine/ExportCreditMark.swift",
+    "$src/Engine/ExportCameraCaption.swift",
     "$src/Engine/HDRGainMap.swift",
     "$src/Engine/HDRContainer.swift",
     "$src/Engine/HDRUltraHDR.swift",
@@ -138,6 +151,28 @@
    ],
    "run": "\"$out/crop_selftest\"",
    "component": "export"
+  },
+  {
+   "id": "auto_level_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/auto_level_selftest",
+    "$src/Model/Format.swift",
+    "$src/Model/Localization.swift",
+    "$src/Model/Geometry.swift",
+    "$src/Model/AutoLevel.swift",
+    "$src/Engine/AutoLevelPicture.swift",
+    "$here/tools/auto_level_selftest.swift"
+   ],
+   "run": "\"$out/auto_level_selftest\" && \"$out/auto_level_selftest\" --self-test",
+   "reads": [
+    "SampleSources/overscan/plain_bund.jpg",
+    "SampleSources/overscan/plain_street.jpg"
+   ],
+   "weight": 12,
+   "component": "develop"
   },
   {
    "id": "export_selftest",
@@ -156,6 +191,7 @@
     "$src/Engine/ExportPlan.swift",
     "$src/Engine/ExportWriter.swift",
     "$src/Engine/ExportCreditMark.swift",
+    "$src/Engine/ExportCameraCaption.swift",
     "$src/Engine/HDRGainMap.swift",
     "$src/Engine/HDRContainer.swift",
     "$src/Engine/HDRUltraHDR.swift",
@@ -204,9 +240,47 @@
     "$src/Engine/Layer2Kernel.swift",
     "$src/Engine/Layer2Local.swift",
     "$src/Engine/ExportCreditMark.swift",
+    "$src/Engine/ExportCameraCaption.swift",
     "$here/tools/export_credit_mark_selftest.swift"
    ],
    "run": "\"$out/export_credit_mark_selftest\" && \"$out/export_credit_mark_selftest\" --self-test",
+   "component": "export"
+  },
+  {
+   "id": "camera_caption_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-D",
+    "CAMERA_CAPTION_SELFTEST",
+    "-o",
+    "$out/camera_caption_selftest",
+    "$src/Model/Format.swift",
+    "$src/Model/Localization.swift",
+    "$src/Model/Geometry.swift",
+    "$src/Model/ExportRecipe.swift",
+    "$src/Services/ExportRecipeStore.swift",
+    "$src/Services/KeptFileAside.swift",
+    "$src/Engine/HostCut.swift",
+    "$src/Engine/ExportPlan.swift",
+    "$src/Engine/ExportWriter.swift",
+    "$src/Engine/HDRGainMap.swift",
+    "$src/Engine/HDRContainer.swift",
+    "$src/Engine/HDRUltraHDR.swift",
+    "$src/Model/Adjustments.swift",
+    "$src/Model/CurveMath.swift",
+    "$src/Model/LocalLayers.swift",
+    "$src/Model/MaskFrame.swift",
+    "$src/Engine/MaskBaker.swift",
+    "$src/Engine/MaskStore.swift",
+    "$src/Engine/SceneLayerWire.swift",
+    "$src/Engine/Layer2Kernel.swift",
+    "$src/Engine/Layer2Local.swift",
+    "$src/Engine/ExportCreditMark.swift",
+    "$src/Engine/ExportCameraCaption.swift",
+    "$here/tools/camera_caption_selftest.swift"
+   ],
+   "run": "\"$out/camera_caption_selftest\" && \"$out/camera_caption_selftest\" --self-test",
    "component": "export"
   },
   {
@@ -581,6 +655,33 @@
     "$here/tools/stock_personal_selftest.swift"
    ],
    "run": "\"$out/stock_personal_selftest\""
+  },
+  {
+   "id": "stock_compare_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/stock_compare_selftest",
+    "$src/Model/Format.swift",
+    "$src/Model/Localization.swift",
+    "$src/Model/FeatureFlags.swift",
+    "$src/Model/FilmParams.swift",
+    "$src/Model/FrameEdit.swift",
+    "$src/Model/Watermark.swift",
+    "$src/Model/LocalLayers.swift",
+    "$src/Model/Adjustments.swift",
+    "$src/Model/CurveMath.swift",
+    "$src/Model/Geometry.swift",
+    "$src/Model/FilmEdge.swift",
+    "$src/Model/LensEdge.swift",
+    "$src/Model/Stock.swift",
+    "$src/Services/StockPreviewRules.swift",
+    "$src/Services/StockPreviewGrid.swift",
+    "$src/Services/StockPreviewCompare.swift",
+    "$here/tools/stock_compare_selftest.swift"
+   ],
+   "run": "\"$out/stock_compare_selftest\""
   },
   {
    "id": "app_settings_selftest",
@@ -959,6 +1060,23 @@
    "run": "\"$out/mask_frame_selftest\""
   },
   {
+   "id": "held_edge_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/held_edge_selftest",
+    "$src/Model/Format.swift",
+    "$src/Model/Localization.swift",
+    "$src/Model/Geometry.swift",
+    "$src/Engine/HostCut.swift",
+    "$src/Model/MaskFrame.swift",
+    "$src/Model/HeldEdgePlace.swift",
+    "$here/tools/held_edge_selftest.swift"
+   ],
+   "run": "\"$out/held_edge_selftest\""
+  },
+  {
    "id": "mask_bake_selftest",
    "build": [
     "-O",
@@ -1095,6 +1213,57 @@
    "id": "found_mask_selftest",
    "run": "bash \"$here/tools/found_mask_selftest.sh\" | grep -E \"^(FAIL|ok    mutant|ok    2\\.3\\.2|[0-9]+ passed)\"",
    "weight": 30
+  },
+  {
+   "id": "sky_mask_selftest",
+   "component": "masks",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-lsqlite3",
+    "-o",
+    "$out/sky_mask_selftest",
+    "$src/Model/Format.swift",
+    "$src/Model/Localization.swift",
+    "$src/Model/FeatureFlags.swift",
+    "$src/Model/FilmParams.swift",
+    "$src/Model/FrameEdit.swift",
+    "$src/Model/LocalLayers.swift",
+    "$src/Model/Watermark.swift",
+    "$src/Model/Adjustments.swift",
+    "$src/Model/CurveMath.swift",
+    "$src/Model/Geometry.swift",
+    "$src/Model/FilmEdge.swift",
+    "$src/Model/LensEdge.swift",
+    "$src/Model/Stock.swift",
+    "$src/Model/HalfFramePair.swift",
+    "$src/Model/DoubleExposure.swift",
+    "$src/Engine/HostCut.swift",
+    "$src/Engine/PiecePlacer.swift",
+    "$src/Model/MaskFrame.swift",
+    "$src/Engine/MaskBaker.swift",
+    "$src/Engine/MaskStore.swift",
+    "$src/Engine/SceneLayerWire.swift",
+    "$src/Engine/Layer2Kernel.swift",
+    "$src/Engine/Layer2Local.swift",
+    "$src/Engine/RawExposure.swift",
+    "$src/Engine/LibRawDecode.swift",
+    "$src/Engine/RawProxy.swift",
+    "$src/Engine/RawProxyName.swift",
+    "$src/Engine/SubjectFinder.swift",
+    "$src/Engine/LensProfile.swift",
+    "$src/Engine/LensProfileReader.swift",
+    "$src/Engine/LensCorrection.swift",
+    "$src/Engine/LensResolver.swift",
+    "$src/Engine/RawBlack.swift",
+    "$src/Engine/LCPReader.swift",
+    "$src/Services/LensDatabase.swift",
+    "$here/tools/selftest_theme_shim.swift",
+    "$here/tools/sky_mask_selftest.swift"
+   ],
+   "run": "\"$out/sky_mask_selftest\" --self-test \"$here\" \"$here/../..\"",
+   "reads": ["SampleSources/overscan/plain_bund.jpg", "SampleSources/overscan/plain_street.jpg", "../../docs/readme/film-velvia-50.jpg", "../../modern_UI/Spektrafilm/Spektrafilm/Resources/FilmCovers/kodak_portra_400.jpg"],
+   "weight": 10
   },
   {
    "id": "hdr_histogram_selftest",
@@ -1277,6 +1446,60 @@
    "run": "bash \"$here/tools/watermark_base_selftest.sh\" | tail -2",
    "weight": 25,
    "component": "layers"
+  },
+  {
+   "id": "loupe_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/loupe_selftest",
+    "$src/Mac/LibraryUI/MacLoupeGeometry.swift",
+    "$here/tools/loupe_selftest.swift"
+   ],
+   "run": "\"$out/loupe_selftest\"",
+   "component": "library"
+  },
+  {
+   "id": "display_picture_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-o",
+    "$out/display_picture_selftest",
+    "$src/Engine/DisplayPicture.swift",
+    "$here/tools/display_picture_selftest.swift"
+   ],
+   "run": "\"$out/display_picture_selftest\"",
+   "component": "render"
+  },
+  {
+   "id": "kept_setting_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-D",
+    "KEPT_SETTING_SELFTEST",
+    "-o",
+    "$out/kept_setting_selftest",
+    "$src/DesignSystem/KeptSetting.swift",
+    "$here/tools/kept_setting_selftest.swift"
+   ],
+   "run": "\"$out/kept_setting_selftest\""
+  },
+  {
+   "id": "scan_finish_selftest",
+   "build": [
+    "-O",
+    "-parse-as-library",
+    "-D",
+    "SCAN_FINISH_SELFTEST",
+    "-o",
+    "$out/scan_finish_selftest",
+    "$src/FilmEdge/FilmEdgeScanFinish.swift",
+    "$here/tools/scan_finish_selftest.swift"
+   ],
+   "run": "\"$out/scan_finish_selftest\""
   }
  ]
 }

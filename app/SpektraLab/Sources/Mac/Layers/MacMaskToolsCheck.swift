@@ -14,10 +14,17 @@
 //      Edit's pass on it) against the exported file at the canvas's size, 16 × 16 block means (bar 3, the 图层
 //      check's), the layer's own move beside it; and the stroke's edge, row by row, within a pixel of the smaller
 //      picture's — at the live tier (an export at the canvas's size) and at Full (an export at the original's size).
+//      The edge is the mask's, not the photograph's (`Effect`, 2026-12-27): what the layer does is held against what it
+//      does with the whole picture for its mask. The difference alone is the mask times the photograph, and where
+//      something black has its own edge along the stroke's, half of it was found at that one instead (2.4 px "off" on
+//      one 61 MP frame with nothing misplaced). The layer brightens a dark place and darkens a bright one, so that there
+//      is an effect to read.
 //    - **6 geometry**: a stroke on a 成片 layer, then 冲洗's crop, 编辑's crop, a straighten, a quarter turn, a flip, a
-//      film edge: the overlay's centroid (as drawn, in the view) on the developed effect's centroid (as the canvas
-//      shows it); paint → crop → reopen leaves the stroke's points where they were. `--masks-check-break geometry-<term>`
-//      drops one term of the stage's matrix (`MaskStageProbe.broken`): red.
+//      film edge (the page showing it, as 个性化 and 导出 do: `showsFilmEdge`; 编辑 alone holds it back, and the case then
+//      tests nothing): the overlay's centroid (as drawn, in the view) on the developed effect's centroid (as the canvas
+//      shows it, `Effect`: weighed by the photograph's own light it stood 14–30 pt off on one frame, bar 14–21, with
+//      nothing misplaced); paint → crop → reopen leaves the stroke's points where they were.
+//      `--masks-check-break geometry-<term>` drops one term of the stage's matrix (`MaskStageProbe.broken`): red.
 //    - **7 every surface**: with the overlay held and with the mask alone, the kept develop, Edit's pass, the histogram
 //      and an export are byte-same as with neither; one stroke and one handle drag are one step each; Undo and Redo
 //      through them; run 2 undoes the last stroke after the relaunch.
@@ -109,41 +116,77 @@ enum MacMaskToolsCheck {
         return (x.w, x.h, d)
     }
 
-    /// The centroid of where two pictures differ by more than 3 codes, normalised.
-    static func effectCentroid(_ layered: CGImage, _ plain: CGImage) -> CGPoint? {
-        guard let f = difference(layered, plain, long: 512) else { return nil }
-        var sx = 0.0, sy = 0.0, sw = 0.0
-        for y in 0..<f.h { for x in 0..<f.w {
-            let v = f.d[y * f.w + x]
-            guard v > 3 else { continue }
-            sx += v * (Double(x) + 0.5); sy += v * (Double(y) + 0.5); sw += v
-        } }
-        return sw > 0 ? CGPoint(x: sx / sw / Double(f.w), y: sy / sw / Double(f.h)) : nil
+    /// A layer's effect beside the same layer's with the whole picture for its mask, in codes of luma at each pixel: the
+    /// first is the second times the mask, whatever the photograph holds there.
+    struct Effect {
+        var w: Int; var h: Int; var part: [Double]; var whole: [Double]
+        /// The mask at a pixel; nil where the whole layer moves it by less than 6 codes (the picture's blacks), which
+        /// says nothing of the mask.
+        func mask(_ i: Int) -> Double? { whole[i] < 6 ? nil : part[i] / whole[i] }
+        /// The share of the picture that says something.
+        var known: Double { Double(whole.lazy.filter { $0 >= 6 }.count) / Double(max(whole.count, 1)) }
+
+        @MainActor init?(_ layered: CGImage, plain: CGImage, whole: CGImage, long: Int) {
+            guard let d = MacMaskToolsCheck.difference(layered, plain, long: long),
+                  let all = MacMaskToolsCheck.difference(whole, plain, long: long), all.w == d.w, all.h == d.h else { return nil }
+            (w, h, part, self.whole) = (d.w, d.h, d.d, all.d)
+        }
     }
 
-    /// The left edge of the effect on each row of a band (normalised rows `rows`), in pixels of a picture `long` on
-    /// its long edge: within 12 px of where it should be (`expected`, normalised x), the first x where the difference
-    /// reaches half of the plateau inside the stroke (its median 15–30 px further in), linearly between pixels. Looked
-    /// for near its place, not from the picture's edge: a full render's glare is unseeded (trap 1), so two of them
-    /// differ a little everywhere, and a scan from the edge found that first (122 px off on one row).
-    static func edges(_ layered: CGImage, _ plain: CGImage, long: Int, rows: ClosedRange<Double>, expected: Double) -> [Double?]? {
-        guard let f = difference(layered, plain, long: long) else { return nil }
-        var out: [Double?] = []
+    /// How light a picture is about a point (normalised), within 3 % of its long edge: the mean of its luma, of 255.
+    static func light(_ image: CGImage, at n: CGPoint) -> Double? {
+        guard let p = pixels(image, long: 512) else { return nil }
+        let r = 15, cx = Int(n.x * Double(p.w)), cy = Int(n.y * Double(p.h))
+        var sum = 0.0, count = 0.0
+        for y in max(0, cy - r)...min(p.h - 1, cy + r) { for x in max(0, cx - r)...min(p.w - 1, cx + r) {
+            let i = 4 * (y * p.w + x)
+            sum += 0.2126 * Double(p.px[i]) + 0.7152 * Double(p.px[i + 1]) + 0.0722 * Double(p.px[i + 2]); count += 1
+        } }
+        return count > 0 ? sum / count : nil
+    }
+
+    /// The layer with the whole picture for its mask, while `look` looks; then as it was.
+    static func wholePicture<T>(_ s: OpenFrameSession, _ id: UUID, _ look: () async -> T?) async -> T? {
+        guard let kept = s.edit.layers?[id] else { return nil }
+        s.changeLayer(id) { MacMasksCheck.wholeFrame(&$0) }
+        let seen = await look()
+        s.changeLayer(id) { $0.parts = kept.parts; $0.invert = kept.invert }
+        return seen
+    }
+
+    /// The centroid of the effect's mask, normalised.
+    static func effectCentroid(_ e: Effect) -> CGPoint? {
+        var sx = 0.0, sy = 0.0, sw = 0.0
+        for y in 0..<e.h { for x in 0..<e.w {
+            guard let v = e.mask(y * e.w + x), v > 0.05 else { continue }
+            let c = min(v, 1)
+            sx += c * (Double(x) + 0.5); sy += c * (Double(y) + 0.5); sw += c
+        } }
+        return sw > 0 ? CGPoint(x: sx / sw / Double(e.w), y: sy / sw / Double(e.h)) : nil
+    }
+
+    /// The left edge of the effect's mask on each row of a band (normalised rows `rows`), in pixels of the picture it was
+    /// read at: within 12 px of where it should be (`expected`, normalised x), the place from which the whole layer's
+    /// effect, coming in over one pixel, leaves the least of the row's own unexplained. Looked for near its place, not
+    /// from the picture's edge: a full render's glare is unseeded (trap 1), so two of them differ a little everywhere,
+    /// and a scan from the edge found that first (122 px off on one row). nil for a row that does not tell: an edge a
+    /// pixel to either side would explain it as well, to 4 codes over all its pixels.
+    static func edges(_ f: Effect, rows: ClosedRange<Double>, expected: Double) -> [Double?] {
         let y0 = Int((rows.lowerBound * Double(f.h)).rounded()), y1 = Int((rows.upperBound * Double(f.h)).rounded())
-        let ex = Int(expected * Double(f.w))
-        for y in max(0, y0)...min(f.h - 1, y1) {
-            let row = Array(f.d[(y * f.w)..<(y * f.w + f.w)])
-            let inside = (ex + 15)...(min(ex + 30, f.w - 1))
-            let plateau = inside.map { row[$0] }.sorted()[inside.count / 2]
-            guard plateau > 6, ex - 12 > 0 else { out.append(nil); continue }
-            let half = plateau / 2
-            var x = ex - 12
-            while x < ex + 12, row[x] < half { x += 1 }
-            guard x > ex - 12, x < ex + 12 else { out.append(nil); continue }
-            let a = row[x - 1], b = row[x]
-            out.append(Double(x - 1) + (half - a) / max(b - a, 1e-6) + 0.5)
+        let ex = Int(expected * Double(f.w)), span = max(0, ex - 20)...min(f.w - 1, ex + 30)
+        return (max(0, y0)...min(f.h - 1, y1)).map { y in
+            let row = span.map { (x: Double($0), part: f.part[y * f.w + $0], whole: f.whole[y * f.w + $0]) }
+            func left(_ e: Double) -> Double {
+                row.reduce(0) { $0 + abs($1.part - $1.whole * min(max($1.x + 1 - e, 0), 1)) }
+            }
+            let tried = (0...480).map { k -> (at: Double, left: Double) in
+                let e = Double(ex) - 12 + 0.05 * Double(k)
+                return (e, left(e))
+            }
+            guard let best = tried.min(by: { $0.left < $1.left }), abs(best.at - Double(ex)) < 11.9,
+                  min(left(best.at - 1), left(best.at + 1)) - best.left >= 4 else { return nil }
+            return best.at
         }
-        return out
     }
 
     static func export(_ m: AppServices, _ id: UUID, longEdge: Int, to url: URL) async -> CGImage? {
@@ -241,37 +284,49 @@ enum MacMaskToolsCheck {
             ("a quarter turn", { $0.geometry = .default; $0.geometry.quarterTurns = 1 }),
             ("a flip", { $0.geometry = .default; $0.geometry.flipH = true }),
             ("a film edge", { $0.geometry = .default; $0.filmEdge.active = true }),
+            ("编辑's crop with a film edge held back", { $0.printCrop.crop = CropRect(x: 0.2, y: 0.2, width: 0.5, height: 0.6) }),
         ]
         for (name, mutate) in framings {
             if broken != nil, name == "as it is" { continue }
             let stamp = s.developed?.stamp
+            let edged = name == "a film edge"
+            s.showsFilmEdge = edged
             s.change(mutate)
-            _ = await MacMasksCheck.until(90, every: 100) { s.developed?.stamp != stamp && !s.isCatchingUp }
+            // "As it is" asks for no develop: nothing owed is all there is to wait for.
+            _ = await MacMasksCheck.until(90, every: 100) { (s.developed?.stamp != stamp || name == "as it is") && !s.isCatchingUp }
             await MacMasksCheck.settle(m)
             guard let f = s.frame, let base = s.developedCGImage,
-                  let layered = await MacMasksCheck.shown(s, layers: m.finishedLayers(f, edit: s.edit)?.key) else {
+                  let layered = await MacMasksCheck.shown(s, layers: m.finishedLayers(f, edit: s.shownEdit)?.key) else {
                 r.check(false, "geometry: \(name): the pass landed"); continue
             }
-            guard let ov = await overlay(s), let oc = alphaCentroid(ov.made.image.cgImage!), let ec = effectCentroid(layered, base) else {
+            guard let ov = await overlay(s), let oc = alphaCentroid(ov.made.image.cgImage!),
+                  let whole = await wholePicture(s, id, { await MacMasksCheck.shown(s, layers: m.finishedLayers(f, edit: s.shownEdit)?.key) }),
+                  let acts = Effect(layered, plain: base, whole: whole, long: 512), let ec = effectCentroid(acts) else {
                 r.check(false, "geometry: \(name): the overlay and the effect", "overlay \(MaskOverlay.shared.made != nil), placed \(MaskStageProbe.placed != nil)"); continue
             }
             // The effect as the canvas shows it: Edit's crop of the finished canvas, laid on the picture's rect.
-            let size = DevelopedFrameView.finishedSize(frame: f, edit: s.edit, model: m, developed: s.developed)
-            let crop = s.edit.printCrop.onFinished(size)
+            let size = DevelopedFrameView.finishedSize(frame: f, edit: s.canvasEdit, model: m, developed: s.developed)
+            let crop = s.canvasEdit.printCrop.onFinished(size)
             let o = crop.isIdentity ? ec : MaskMatrix.through { crop.sourcePoint(forOutput: $0, imageSize: size) }.inverted.apply(ec)
             let shown = ov.placed.shown
             let effect = CGPoint(x: shown.minX + o.x * shown.width, y: shown.minY + o.y * shown.height)
             let drawn = CGPoint(x: ov.made.rect.minX + oc.x * ov.made.rect.width, y: ov.made.rect.minY + oc.y * ov.made.rect.height)
             let apart = hypot(effect.x - drawn.x, effect.y - drawn.y), bar = 0.02 * max(shown.width, shown.height)
             r.check(apart <= bar, "geometry: \(name): the overlay's centroid on the developed effect's",
-                    String(format: "%.1f pt apart (bar %.1f, 2 %% of the picture's %.0f pt); overlay (%.1f, %.1f), effect (%.1f, %.1f)",
-                           apart, bar, max(shown.width, shown.height), drawn.x, drawn.y, effect.x, effect.y))
+                    String(format: "%.1f pt apart (bar %.1f, 2 %% of the picture's %.0f pt); overlay (%.1f, %.1f), effect (%.1f, %.1f); %.0f %% of the picture says where the layer acts; develop %dx%d",
+                           apart, bar, max(shown.width, shown.height), drawn.x, drawn.y, effect.x, effect.y, 100 * acts.known, base.width, base.height))
+            // Held back, the edge would leave the develop the photograph's own shape, and this case the first one again.
+            if edged {
+                let bare = Double(a.originalSize.width) / Double(a.originalSize.height), has = Double(base.width) / Double(base.height)
+                r.check(abs(has - bare) > 0.01 * bare, "geometry: a film edge: the page's develop has it", String(format: "aspect %.3f, the photograph's %.3f", has, bare))
+            }
             if broken == nil, let cg = ov.made.image.cgImage { MacMasksCheck.write(cg, out.appendingPathComponent("geometry-\(name.filter { $0.isLetter || $0.isNumber }).png")) }
         }
         tools.held = false
+        s.showsFilmEdge = false
         if broken != nil { return }
         // Paint → crop → reopen: the stroke where it was, in S.
-        s.change { $0.geometry = .default; $0.filmEdge.active = false; $0.geometry.crop = CropRect(x: 0.2, y: 0.1, width: 0.6, height: 0.8) }
+        s.change { $0.geometry = .default; $0.printCrop = .default; $0.filmEdge.active = false; $0.geometry.crop = CropRect(x: 0.2, y: 0.1, width: 0.6, height: 0.8) }
         await MacMasksCheck.settle(m)
         m.router.toLibrary()
         await MacMasksCheck.pause(1.5)
@@ -294,6 +349,12 @@ enum MacMaskToolsCheck {
             s.change { $0.layers = nil }
             s.pick(row: .film)
             await MacMasksCheck.settle(m)
+            // The stroke's left end: x 0.30 less its radius (metric → S x). Dark there, the layer brightens it; bright, it darkens.
+            let expectedX = 0.30 - 0.03 / MaskMetric(source: a.originalSize).ax
+            guard let there = s.developedCGImage.flatMap({ light($0, at: CGPoint(x: expectedX, y: 0.5)) }) else {
+                r.check(false, "canvas is export (\(stage.rawValue)): the page's picture"); continue
+            }
+            let stops = there < 110 ? 2.5 : -2.5
             // A hard stroke along the middle row from x 0.30 to 0.45, then a linear gradient joined to it, full at the
             // right edge and none from x 0.75 in (a linear part is full on the whole side of its 100 % line).
             stroke(s, a.id, [MaskPoint(0.30, 0.5), MaskPoint(0.37, 0.5), MaskPoint(0.45, 0.5)])
@@ -301,7 +362,7 @@ enum MacMaskToolsCheck {
             if stage == .scene { await brushSize(r, s) }
             gradient(s, a.id, .linear, from: MaskPoint(0.95, 0.2), to: MaskPoint(0.75, 0.2))
             let stamp = s.developed?.stamp
-            s.changeLayer(id) { l in if stage == .scene { l.scene?.exposure = -2.5 } else { l.finished?.exposure = -2.5 } }
+            s.changeLayer(id) { l in if stage == .scene { l.scene?.exposure = stops } else { l.finished?.exposure = stops } }
             if stage == .scene { _ = await MacMasksCheck.until(90, every: 100) { s.developed?.stamp != stamp && !s.isCatchingUp } }
             await MacMasksCheck.settle(m)
             let plainStamp = s.developed?.stamp
@@ -312,36 +373,46 @@ enum MacMaskToolsCheck {
                   let full = await export(m, a.id, longEdge: a.originalSize.longEdge, to: out.appendingPathComponent("export-\(tag)-full.png")) else {
                 r.check(false, "canvas is export (\(stage.rawValue)): the exports landed"); continue
             }
-            // The same without the layer: the canvas and both exports.
+            // The same layer on the whole picture: the canvas and both exports (`Effect`).
+            let whole = await wholePicture(s, id) { () -> (canvas: CGImage, live: CGImage, full: CGImage)? in
+                if stage == .scene { _ = await MacMasksCheck.until(90, every: 100) { s.developed?.stamp != plainStamp && !s.isCatchingUp } }
+                await MacMasksCheck.settle(m)
+                guard let c = await canvas(s, m, stage: stage),
+                      let l = await export(m, a.id, longEdge: edge, to: out.appendingPathComponent("export-\(tag)-live-whole.png")),
+                      let f = await export(m, a.id, longEdge: a.originalSize.longEdge, to: out.appendingPathComponent("export-\(tag)-full-whole.png")) else { return nil }
+                return (c, l, f)
+            }
+            let wholeStamp = s.developed?.stamp
+            // And without the layer.
             s.setLayerOn(id, false)
-            if stage == .scene { _ = await MacMasksCheck.until(90, every: 100) { s.developed?.stamp != plainStamp && !s.isCatchingUp } }
+            if stage == .scene { _ = await MacMasksCheck.until(90, every: 100) { s.developed?.stamp != wholeStamp && !s.isCatchingUp } }
             await MacMasksCheck.settle(m)
             let plain = s.developedCGImage
             let plainLive = await export(m, a.id, longEdge: edge, to: out.appendingPathComponent("export-\(tag)-live-plain.png"))
             let plainFull = await export(m, a.id, longEdge: a.originalSize.longEdge, to: out.appendingPathComponent("export-\(tag)-full-plain.png"))
             s.setLayerOn(id, true)
             MacMasksCheck.write(layered, out.appendingPathComponent("canvas-\(tag).png"))
-            guard let plain, let plainLive, let plainFull else { r.check(false, "canvas is export (\(tag)): the plain pictures"); continue }
+            guard let plain, let plainLive, let plainFull, let whole else { r.check(false, "canvas is export (\(tag)): the plain pictures"); continue }
             let d = MacMasksCheck.difference(layered, exported), moved = MacMasksCheck.difference(layered, plain)
             r.check(d.mean <= 3 && moved.mean > 3 * d.mean + 0.3,
                     "canvas is export (\(tag)): a stroke and a gradient, the canvas against the export at its size",
                     String(format: "mean %.2f, worst %.2f sRGB codes (bar 3); the layer moves the canvas %.2f; %dx%d", d.mean, d.worst, moved.mean, exported.width, exported.height))
-            // The stroke's left end, row by row, against the smaller picture's pixels.
+            // The stroke's left end, row by row over the middle of its height, against the smaller picture's pixels.
             let r0 = 0.5 - 0.4 * 0.03 * Double(a.originalSize.longEdge) / Double(a.originalSize.height)
             let r1 = 0.5 + 0.4 * 0.03 * Double(a.originalSize.longEdge) / Double(a.originalSize.height)
-            // The stroke's left end: x 0.30 less its radius (metric → S x), the middle third of its height.
-            let expectedX = 0.30 - 0.03 / MaskMetric(source: a.originalSize).ax
-            let canvasEdges = edges(layered, plain, long: edge, rows: r0...r1, expected: expectedX)
-            for (what, big, bigPlain) in [("the live tier", exported, plainLive), ("Full", full, plainFull)] {
-                guard let c = canvasEdges, let e = edges(big, bigPlain, long: edge, rows: r0...r1, expected: expectedX), c.count == e.count else {
+            let canvasEdges = Effect(layered, plain: plain, whole: whole.canvas, long: edge).map { edges($0, rows: r0...r1, expected: expectedX) }
+            for (what, big, bigPlain, bigWhole) in [("the live tier", exported, plainLive, whole.live), ("Full", full, plainFull, whole.full)] {
+                guard let c = canvasEdges, let e = Effect(big, plain: bigPlain, whole: bigWhole, long: edge).map({ edges($0, rows: r0...r1, expected: expectedX) }), c.count == e.count else {
                     r.check(false, "canvas is export (\(tag)): the stroke's edge at \(what)"); continue
                 }
                 let gaps = zip(c, e).compactMap { p -> Double? in guard let x = p.0, let y = p.1 else { return nil }; return abs(x - y) }.sorted()
-                guard !gaps.isEmpty else { r.check(false, "canvas is export (\(tag)): the stroke's edge at \(what)", "no row had it"); continue }
+                guard !gaps.isEmpty, gaps.count * 2 >= c.count else {
+                    r.check(false, "canvas is export (\(tag)): the stroke's edge at \(what)", "only \(gaps.count) of \(c.count) rows had it"); continue
+                }
                 let mean = gaps.reduce(0, +) / Double(gaps.count), p95 = gaps[min(gaps.count - 1, Int(Double(gaps.count) * 0.95))]
                 r.check(p95 <= 1, "canvas is export (\(tag)): the mask's edge within a pixel of the smaller picture at \(what)",
-                        String(format: "%d of %d rows, mean %.2f px, 95th percentile %.2f, worst %.2f px (the export %dx%d, read at %d)",
-                               gaps.count, c.count, mean, p95, gaps.last ?? 0, big.width, big.height, edge))
+                        String(format: "%d of %d rows, mean %.2f px, 95th percentile %.2f, worst %.2f px (the export %dx%d, read at %d; the picture there at %.0f of 255, the layer %+.1f EV)",
+                               gaps.count, c.count, mean, p95, gaps.last ?? 0, big.width, big.height, edge, there, stops))
             }
             s.change { $0.layers = nil }
             await MacMasksCheck.settle(m)
@@ -878,16 +949,14 @@ enum MacMaskToolsCheck {
         s.change { $0.layers = nil }
         s.pick(row: .film)
         await MacMasksCheck.settle(m)
-        // 04: 画笔 lit, a stroke painted, the overlay on, the cursor on the picture, the pill's popover open.
+        // 04: 画笔 lit, a stroke painted, the overlay on, the cursor on the picture.
         tools.setSettings(.brush, BrushSettings(radius: 0.02, hardness: 0.6, flow: 1))
         stroke(s, a.id, [MaskPoint(0.30, 0.35), MaskPoint(0.38, 0.42), MaskPoint(0.46, 0.45), MaskPoint(0.52, 0.52)])
         tools.light(.brush)
         tools.held = true
         if let p = MaskStageProbe.placed { MaskStageProbe.hover = CGPoint(x: p.shown.minX + 0.62 * p.shown.width, y: p.shown.minY + 0.55 * p.shown.height) }
-        tools.popover = true
         await MacMasksCheck.settle(m)
         await MacMasksCheck.captured("04-brush")
-        tools.popover = false
         MaskStageProbe.hover = nil
         // 05: a linear gradient's lines and handles, the end tags shown as while the pointer is down.
         s.change { $0.layers = nil }

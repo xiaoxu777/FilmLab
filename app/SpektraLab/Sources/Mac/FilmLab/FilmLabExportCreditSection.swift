@@ -3,10 +3,10 @@ import UIKit
 
 struct FilmLabExportCreditSection: View {
     private enum Field { case name, copyright }
-    @AppStorage(FilmLabExportCredit.enabledKey) private var enabled = false
-    @AppStorage(FilmLabExportCredit.nameKey) private var name = ""
-    @AppStorage(FilmLabExportCredit.copyrightKey) private var copyright = ""
-    @AppStorage("filmlab.export.fold.credit") private var folded = false
+    @KeptSetting(FilmLabExportCredit.enabledKey) private var enabled = false
+    @KeptSetting(FilmLabExportCredit.nameKey) private var name = ""
+    @KeptSetting(FilmLabExportCredit.copyrightKey) private var copyright = ""
+    @KeptSetting("filmlab.export.fold.credit") private var folded = false
     @FocusState private var focus: Field?
     private let checkScroll = CommandLine.arguments.contains("--filmlab-export-credit-scroll")
 
@@ -15,9 +15,15 @@ struct FilmLabExportCreditSection: View {
             FilmLabSectionHeader(title: L("Photo credit"), folded: folded && !checkScroll, id: "export.credit") { folded.toggle() }
             FilmLabFold(open: !folded || checkScroll) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle(isOn: $enabled) { Text(L("Write photo information")) }
-                        .toggleStyle(.switch)
-                        .accessibilityIdentifier("filmlab.export.credit.enabled")
+                    // The column's own switch, and the whole row its button, as the other sections' are (`View.switchRow`).
+                    HStack(spacing: 8) {
+                        Text(L("Write photo information"))
+                        Spacer(minLength: 8)
+                        FilmLabExportSwitch(label: L("Write photo information"), isOn: $enabled)
+                            .accessibilityIdentifier("filmlab.export.credit.enabled")
+                    }
+                    .frame(minHeight: 30)
+                    .switchRow($enabled)
                     if enabled {
                         field(.name, L("Photographer"), text: $name, placeholder: "")
                         field(.copyright, L("Copyright"), text: $copyright,

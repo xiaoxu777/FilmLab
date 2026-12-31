@@ -563,6 +563,7 @@ struct FilmSizeSection: View {
                 .accessibilityLabel(L("Custom", as: "film size"))
                 .accessibilityIdentifier("v5.develop.film-size.custom")
         }
+        .switchRow(Binding(get: { isCustom }, set: { setCustom($0) }))
         if isCustom {
             row(L("Reference Side")) {
                 pill(side.title) {
@@ -917,6 +918,8 @@ struct ScenePanel: View {
     /// Develop's Decode (`DecodeSection`, 2026-10-24): the white balance's rows alone, from the top
     /// of the band — its chips and its ↺ are the section's.
     var embedded = false
+    /// Embedded under 解码's own title line (`DecodeSection.stackedBody`; 普通版's 亮度和冷暖), which says its As Shot.
+    var titled = false
     @Environment(AppServices.self) private var model
     @Environment(FrameCatalog.self) private var library
     /// On a pair: each frame's camera's own numbers, as they were when this
@@ -960,6 +963,10 @@ struct ScenePanel: View {
     }
     private var reaches: Bool { reach.reaches }
 
+    /// Under a title line that already says 原照设置 for the temperature (`titled`; `ClipboardGroup.decodeTemperature`'s
+    /// summary). 色调's own stays where the temperature has been moved and the title no longer says it.
+    private var saidInTitle: Bool { embedded && titled }
+
     /// Embedded, the rows move up by what the chips took.
     private var lift: CGFloat { embedded ? PanelY.Scene.first - DecodeSection.firstBaseline : 0 }
     /// Embedded, stop under the last ruler when no note is present; otherwise reserve just its lines.
@@ -995,8 +1002,9 @@ struct ScenePanel: View {
                     .trailingInset(33 - PanelY.Scene.resetRadius)
                     .centreY(PanelY.Scene.reset)
                 }
+                // The column says 原照设置 once, in the section's title line (2026-12-26: it was said three times).
                 rulerRow(L("Temperature"), "\(Int(d.temperature.rounded())) K",
-                         sub: d.temperatureAsShot ? L("As Shot") : nil,
+                         sub: d.temperatureAsShot && !saidInTitle ? L("As Shot") : nil,
                          value: whiteBalance(\.temperature), range: 2000...10000, step: 125, majorEvery: 4,
                          spacing: 7.5, snap: 50, tint: { Color.lerp(Self.temperatureScale.0, Self.temperatureScale.1, $0) },
                          onEditingChanged: editing)
@@ -1004,7 +1012,7 @@ struct ScenePanel: View {
                     .baseline(PanelY.Scene.first - lift)
                 // 色调's own As Shot (2.4.1), said as 色温's is.
                 rulerRow(L("Tint"), Fmt.signed(d.tint, decimals: 0),
-                         sub: d.tintAsShot ? L("As Shot") : nil,
+                         sub: d.tintAsShot && !(saidInTitle && d.temperatureAsShot) ? L("As Shot") : nil,
                          value: whiteBalance(\.tint), range: -150...150, step: 5, majorEvery: 4, spacing: 7.5,
                          snap: 1, tint: { Color.lerp(Self.tintScale.0, Self.tintScale.1, $0) },
                          onEditingChanged: editing)
@@ -1038,7 +1046,8 @@ struct ScenePanel: View {
     /// a pair the focus frame's own, through the model, which writes the frame
     /// and has the piece composed again.
     private func change(_ mutate: (inout DecodeSettings) -> Void) {
-        guard pair != nil else { session.change { mutate(&$0.decode) }; return }
+        // A control's own write: under a drag, said to the page when the finger lifts (`OpenFrameSession.edit`).
+        guard pair != nil else { session.change(underControl: true) { mutate(&$0.decode) }; return }
         if let side { model.changeDecode(of: side, in: session.frameID, mutate) }
     }
 

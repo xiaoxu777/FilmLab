@@ -165,6 +165,8 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
         /// fails rather than decode unpriced (`StockPreviews` asks again).
         var strip: StripSource? = nil
         var decodesStrip = false
+        /// 胶片对比's picture (`CardPlan.whole`): the card kept as rendered, in the picture's shape, not cut to a card.
+        var keepsWhole = false
         /// Canonical 1600 px pair composition, independent of canvas tier.
         var stripPixels: String? = nil
         /// A trim after preparation invalidates late decode completion.
@@ -293,6 +295,8 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
     }
     private var slideMaps: [UUID: SlideMap] = [:]
     private var transformer: OutputTransformer?
+    /// Makes each page picture's twin for the screen (`DisplayPicture`); on the engine's queue, as the transformer.
+    private var displayPicture: DisplayPicture?
     /// The export's Layer 2 pass, made when an export first carries an edit.
     private var layer2: Layer2Export?
     /// For carrying a cut into a texture that is a copy of its result
@@ -1105,6 +1109,10 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
                 }
                 // Enable HDR's curve of the session that made this picture, before the picture (`Request.hdrCurve`).
                 if let answer = pixels.hdrCurve { onDelivery?(.hdrCurve(frame: r.frameID, stamp: r.stamp, answer: answer)) }
+                // Its twin for the screen, at the picture's own precision (`DisplayPicture`: ~3 ms here, on the engine's
+                // queue, against ~35 ms of the main thread's wait in Core Animation for each 16-bit picture it is shown).
+                if displayPicture == nil { displayPicture = DisplayPicture() }
+                displayPicture?.attach(to: image)
                 onDelivery?(.canvas(job: job.id, frame: r.frameID, image: image, stamp: r.stamp))
             case .keep:
                 if let admission = r.keepAdmission {
@@ -1154,7 +1162,8 @@ final class EngineHost: FrameSource, EdgeOnlyJobPricing, @unchecked Sendable {
 
             case .card:
                 // Kept for the service to take when the job has ended (`takeCard`), as an export's file is.
-                let made = try Self.card(image, size: StockPreviewSize.cover(PixelSize(width: image.width, height: image.height)))
+                let rendered = PixelSize(width: image.width, height: image.height)
+                let made = try Self.card(image, size: r.keepsWhole ? rendered : StockPreviewSize.cover(rendered))
                 lock.lock(); cards[job.id] = made; lock.unlock()
             case .fullView:
                 break                                        // kept above, before any picture is made

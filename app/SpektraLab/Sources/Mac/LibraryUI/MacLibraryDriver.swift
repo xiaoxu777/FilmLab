@@ -52,8 +52,9 @@ enum MacLibraryDriver {
             Task { await store.apply(q) }
         }
         func mode(_ m: WorkspaceMode) {
-            if MacShellPath.develop(model.router.path) != nil, let dev = MacShellBar.shared.develop { dev.chooseSurface(m) }
-            else { MacLibraryGo.choose(m, rows: store.images, model: model) }
+            // What the mode row's press commits (`MainWindowLayout.chooseMode`), 二级调色's way in included.
+            let inDevelop = MacShellPath.develop(model.router.path) != nil
+            MainWindowLayout.chooseMode(m, rows: store.images, dev: inDevelop ? MacShellBar.shared.develop : nil, inDevelop: inDevelop, model: model)
         }
         let steps: [(String, @MainActor () -> Void)] = [
             ("select.first", { browser.selectNone(); browser.focus = nil; browser.move(1, extend: false, in: store.images) }),

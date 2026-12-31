@@ -334,8 +334,7 @@ final class EngineRouter {
     #if targetEnvironment(macCatalyst) && SPK_ENGINE
     /// Exactly prepare(.canvas)'s source, lens, decode and size key, without registering a render.
     func neighbourProxy(_ frame: LibraryFrame, showsFilmEdge: Bool) -> DecodeAsk? {
-        var edit = OpenFrameSession.pageEdit(of: frame)
-        if !showsFilmEdge { edit.filmEdge.active = false; edit.dateBack.active = false; edit.watermarks = [] }
+        let edit = OpenFrameSession.shownEdit(OpenFrameSession.pageEdit(of: frame), of: frame, showsFilmEdge: showsFilmEdge)
         let edge = frame.previewDevelopLongEdge(edit)
         let lens = lensNow(frame, decode: edit.decode)
         guard spk != nil, !frame.isComposite, !frame.readsFromPhotos, edit.appliesFilm, isHere(frame),
@@ -946,6 +945,8 @@ final class EngineRouter {
         var layers: [PrintLayer] = []
         /// 镜头校正 as `key`, `strip` and `pixels` name it: the card's decode is made with it (`prepareCard`).
         var lens: LensResolution? = nil
+        /// 胶片对比's picture (`StockPreviewSize.compareLongEdge`): kept whole, in the picture's shape, not cut to a card.
+        var whole = false
     }
 
     /// A card's plan, or nil where no card can be made here: no engine, a
@@ -956,15 +957,28 @@ final class EngineRouter {
     /// own size — and never larger than the page decodes it, which is what the
     /// page's session meters when the cut is small. Opened smaller, a card would
     /// be metered smaller (AGENTS.md).
-    func cardPlan(_ frame: LibraryFrame, edit: FrameEdit) -> CardPlan? {
+    ///
+    /// `whole`: 胶片对比's picture of the card, rendered at `StockPreviewSize.compareLongEdge` from the same open and kept
+    /// whole (`EngineHost`), under a key of its own (`StockPreviewKey.whole`).
+    func cardPlan(_ frame: LibraryFrame, edit: FrameEdit, whole: Bool = false) -> CardPlan? {
+        guard var plan = cardPlan(frame, edit: edit,
+                                  render: whole ? StockPreviewSize.compareLongEdge : StockPreviewSize.renderLongEdge) else { return nil }
+        if whole {
+            plan.whole = true
+            plan.key = StockPreviewKey.whole(plan.key)
+        }
+        return plan
+    }
+
+    private func cardPlan(_ frame: LibraryFrame, edit: FrameEdit, render: Int) -> CardPlan? {
         guard makesPictures else { return nil }
-        if let double = frame.double { return doubleCardPlan(double, item: frame, edit: edit) }
-        if let pair = frame.pair { return pairCardPlan(pair, edit: edit) }
+        if let double = frame.double { return doubleCardPlan(double, item: frame, edit: edit, render: render) }
+        if let pair = frame.pair { return pairCardPlan(pair, edit: edit, render: render) }
         guard let source = frame.developSource else { return nil }
         let original = frame.originalSize
         guard original.width > 0, original.height > 0 else { return nil }
         // The film and the date are Format's, drawn round the page's develop: a card is the picture.
-        var wire = edit.engineWire(previewLongEdge: StockPreviewSize.renderLongEdge, film: nil)
+        var wire = edit.engineWire(previewLongEdge: render, film: nil)
         holdFilmFormat(&wire, frame: frame, edit: edit)
         // The picture's cut in the original's pixels: the film's framing, cut by the host and turned
         // as the page's develop cuts and turns it — so the page's own decode can be the strip's — or
@@ -995,19 +1009,19 @@ final class EngineRouter {
                         source: StockPreviewKey.tag(sourceWord), strip: strip, pixels: pixels, wire: wire, cut: cut, turns: turns,
                         // A perspective alone is cut by the host at the decode's own size (`hostCut`).
                         decodeLongEdge: decodeLongEdge, opens: cut == nil || !edit.filmEdge.effective ? decoded : inDecode,
-                        canvas: inDecode.scaled(toLongEdge: StockPreviewSize.renderLongEdge), lens: lens)
+                        canvas: inDecode.scaled(toLongEdge: render), lens: lens)
     }
 
     /// Cards develop the composed piece, including each source's exposure,
     /// placement and own print. The edge/date belong to Format, as on a photo.
-    private func pairCardPlan(_ kept: HalfFramePair, edit: FrameEdit) -> CardPlan? {
+    private func pairCardPlan(_ kept: HalfFramePair, edit: FrameEdit, render: Int) -> CardPlan? {
         let frames = held(by: kept)
         let pair = kept.mirrored(frames)
         var look = edit
         look.filmEdge.active = false; look.dateBack.active = false
         let piece = pair.piece(frames, look: look, longEdge: StockPreviewSize.openLongEdge).resolvingLens()
         guard !piece.pictures.isEmpty else { return nil }
-        var wire = wire(pair, frames: frames, look: look, longEdge: StockPreviewSize.renderLongEdge)
+        var wire = wire(pair, frames: frames, look: look, longEdge: render)
         // Keep the strip's fixed 1 mm spacing and physical pitch in the
         // source piece; omit only the rendered border/date, not the layout.
         wire["overscan_active"] = .bool(false)
@@ -1019,27 +1033,27 @@ final class EngineRouter {
                                     source: source + own.map(\.key).joined(separator: "|"), engine: identity)
         return CardPlan(key: key, source: StockPreviewKey.tag(source), strip: piece.key, pixels: piece.key,
                         wire: wire, cut: nil, turns: 0, decodeLongEdge: StockPreviewSize.openLongEdge,
-                        opens: piece.size, canvas: piece.size.scaled(toLongEdge: StockPreviewSize.renderLongEdge),
+                        opens: piece.size, canvas: piece.size.scaled(toLongEdge: render),
                         piece: piece, layers: own)
     }
 
     /// A double exposure's cards develop its composed piece — both exposures'
     /// light, each one's placement and exposure — through each card's film and
     /// paper; the film edge and the date are Format's, as on a photograph.
-    private func doubleCardPlan(_ kept: DoubleExposure, item: LibraryFrame, edit: FrameEdit) -> CardPlan? {
+    private func doubleCardPlan(_ kept: DoubleExposure, item: LibraryFrame, edit: FrameEdit, render: Int) -> CardPlan? {
         let frames = held(by: kept)
         let double = kept.mirrored(frames)
         var look = edit
         look.filmEdge.active = false; look.dateBack.active = false
         let piece = double.piece(frames, look: look, longEdge: StockPreviewSize.openLongEdge).resolvingLens()
         guard !piece.pictures.isEmpty else { return nil }
-        let wire = wire(double, item: item, frames: frames, look: look, longEdge: StockPreviewSize.renderLongEdge)
+        let wire = wire(double, item: item, frames: frames, look: look, longEdge: render)
         let source = piece.key + frames.sorted { $0.key.rawValue < $1.key.rawValue }
             .map { "|\($0.key.rawValue):\($0.value.stampOrigin ?? "")" }.joined()
         let key = StockPreviewKey.of(wire: wire, decode: "", cut: nil, source: source, engine: identity)
         return CardPlan(key: key, source: StockPreviewKey.tag(source), strip: piece.key, pixels: piece.key,
                         wire: wire, cut: nil, turns: 0, decodeLongEdge: StockPreviewSize.openLongEdge,
-                        opens: piece.size, canvas: piece.size.scaled(toLongEdge: StockPreviewSize.renderLongEdge),
+                        opens: piece.size, canvas: piece.size.scaled(toLongEdge: render),
                         piece: piece)
     }
 
@@ -1070,10 +1084,12 @@ final class EngineRouter {
         if let piece = plan.piece {
             guard let host, let first = piece.pictures.first,
                   sources(of: frame).allSatisfy({ isHere($0) }) else { return false }
-            guard hand(host, job, EngineHost.Request(frameID: frame.id, source: first.url, isRAW: false,
+            var request = EngineHost.Request(frameID: frame.id, source: first.url, isRAW: false,
                             decode: DecodeSettings(), longEdge: plan.decodeLongEdge, cut: nil,
                             wire: plan.wire, stamp: plan.key, purpose: .card(plan.key),
-                            piece: piece, layers: plan.layers, strip: strip, decodesStrip: decodes)) else { return false }
+                            piece: piece, layers: plan.layers, strip: strip, decodesStrip: decodes)
+            request.keepsWhole = plan.whole
+            guard hand(host, job, request) else { return false }
             if decodes, let double = frame.double { note(job, piece: piece, frames: held(by: double)) }
             return true
         }
@@ -1088,6 +1104,7 @@ final class EngineRouter {
                                          proxy: proxy)
         request.lens = plan.lens ?? lens
         request.base = WatermarkComposite.Base(edit, isComposite: false)
+        request.keepsWhole = plan.whole
         guard hand(host, job, request) else { return false }
         return true
         #else

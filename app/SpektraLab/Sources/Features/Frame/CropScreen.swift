@@ -11,9 +11,11 @@
 //    back to fill the room and the picture glides with it (`StageMapping`).
 //  - **Cancel and Done at the top**; under them Flip and Rotate (a quarter turn
 //    to the left), Reset in the middle when there is something to reset, and
-//    the ratio on the right. **There is no Auto**: the owner's rule, in bold,
-//    "There should never be auto crop feature". Nothing on this page looks at
-//    the picture to decide anything.
+//    the ratio on the right. **There is no auto crop**: the owner's rule, in
+//    bold, "There should never be auto crop feature". One thing here looks at
+//    the picture: **Auto Level** (自动校平, the owner's ask of 2026-12-21, and
+//    their yes of 2026-12-22 to it here), which sets the straighten and
+//    nothing else — no crop, no ratio, no place (`AutoLevel`).
 //  - **The dials**: Straighten, and on a RAW in Develop's crop Vertical and
 //    Horizontal (Photos' own names for its two perspective dials) — round
 //    buttons that pick what the dial under them turns, the value inside the
@@ -50,6 +52,7 @@
 //  (Edit's, which the pages draw through).
 
 import SwiftUI
+import UIKit
 
 /// Which crop the page makes.
 enum CropTarget: Sendable, Equatable, Hashable {
@@ -97,10 +100,18 @@ struct CropScreen: View {
     }
 
     private func page(_ frame: LibraryFrame, inline: CropPlacement?, close: @escaping () -> Void) -> some View {
-        let size = imageSize(frame)
-        return CropPage(frame: frame, target: target, imageSize: size,
-                        opened: snapshotGeometry ?? (target == .source ? frame.edit.geometry : frame.edit.printCrop.onFinished(size)),
+        let place = place(frame), size = imageSize(frame)
+        return CropPage(frame: frame, target: target, place: place, imageSize: size,
+                        opened: snapshotGeometry ?? (target == .source ? frame.edit.geometry
+                            : place?.onPage(frame.edit.printCrop) ?? frame.edit.printCrop.onFinished(size)),
                         inline: inline, finishes: finishes, close: close)
+    }
+
+    /// Edit's crop opened from a page that shows the photograph without its film edge (冲洗, 二级调色): the picture here is
+    /// that photograph too, and the crop is drawn and kept through its place on the finished picture
+    /// (`HeldEdgePlace`; the owner, 2026-12-27). Nil everywhere else: the picture is the finished one.
+    private func place(_ frame: LibraryFrame) -> HeldEdgePlace? {
+        target == .finished && snapshotGeometry == nil ? model.openSession(frame.id)?.heldPlace : nil
     }
 
     /// The picture the crop is made in, in its own units: the source's pixels,
@@ -121,6 +132,8 @@ struct CropScreen: View {
 private struct CropPage: View {
     let frame: LibraryFrame
     let target: CropTarget
+    /// Where the picture lies on the finished one, where it is the photograph without its film edge (`CropScreen.place`).
+    let place: HeldEdgePlace?
     let imageSize: CGSize
     /// The record as it was when the page opened: what Cancel leaves.
     let opened: Geometry
@@ -186,15 +199,18 @@ private struct CropPage: View {
     /// The picture's place under the film's gate (`FilmEdgeSettings.framing`), as this page has it:
     /// what the film-edge flow's Frame step wrote, placed here on the Mac (`heldByFilm`).
     @State private var framing: Geometry?
+    /// Auto Level's state (`autoLevel`).
+    @State private var levelling: Levelling = .idle
 
     @Environment(AppServices.self) private var model
     @Environment(AppRouter.self) private var router
     @Environment(\.accessibilityReduceMotion) private var calm
 
-    init(frame: LibraryFrame, target: CropTarget, imageSize: CGSize, opened: Geometry,
+    init(frame: LibraryFrame, target: CropTarget, place: HeldEdgePlace? = nil, imageSize: CGSize, opened: Geometry,
          inline: CropPlacement? = nil, finishes: Int = 0, close: @escaping () -> Void) {
         self.frame = frame
         self.target = target
+        self.place = place
         self.imageSize = imageSize
         self.opened = opened
         self.inline = inline
@@ -230,6 +246,7 @@ private struct CropPage: View {
         // Inline: the header's Crop finishes the crop, as Done does.
         .onChange(of: finishes) { _, _ in done() }
         .onChange(of: Step(geometry: geometry, turns: turns, framing: framing)) { _, now in macHistory.observe(now) }
+        .onChange(of: place) { was, now in carry(from: was, to: now) }
         .onChange(of: touching || dialing || scrollBase != nil || enlargeBase != nil) { _, now in macHistory.busy = now }
         // ⌘Z and ⇧⌘Z in the menu bar's Edit menu are this page's while it is in front.
         .macFlowUndo(undo: { macUndo() }, redo: { macRedo() })
@@ -241,6 +258,12 @@ private struct CropPage: View {
         // `crop.flip`: Flip pressed.
         .onReceive(NotificationCenter.default.publisher(for: MacDriver.cropFlip)) { _ in
             withAnimation(glide) { geometry.flipH.toggle() }
+        }
+        // A check's box drawn on the picture (its object [x, y, width, height] of the picture the page cuts), as a drag of
+        // the handles leaves it.
+        .onReceive(NotificationCenter.default.publisher(for: MacDriver.cropBox)) { n in
+            guard let b = n.object as? [Double], b.count == 4 else { return }
+            geometry.crop = CropRect(x: b[0], y: b[1], width: b[2], height: b[3])
         }
         // `crop.done` on the cover: its Done pressed (in the page, the header's Crop is `finishes`).
         .onReceive(NotificationCenter.default.publisher(for: MacDriver.cropDone)) { _ in
@@ -395,6 +418,9 @@ private struct CropPage: View {
                                vertical: geometry.vertical, horizontal: geometry.horizontal,
                                points: points, pointScale: guidesShown ? 1 : 0, loupe: held == nil ? 0 : 1)
         let box = mapping.box(geometry, imageSize: imageSize)
+        #if DEBUG
+        let _ = (CropStageProbe.now = CropStageProbe(frame: frame.id, target: target, geometry: geometry, imageSize: imageSize, box: box, stage: size))
+        #endif
         return ZStack(alignment: .topLeading) {
             CropStageView(state: state, base: geometry, imageSize: imageSize, area: size,
                           dim: touching || dialing ? 0.42 : 0.62,
@@ -429,6 +455,7 @@ private struct CropPage: View {
             }
         }
         #if DEBUG
+        .background { GeometryReader { g in let _ = (CropStageProbe.place = CheckPlace(g)); Color.clear } }
         // MacDriver's `crop.line.<deg>`: a ⌘-drag's line through the stage's middle at that angle on the
         // screen, shown for 2 s, then levelled through the same function the drag's release calls.
         .onReceive(NotificationCenter.default.publisher(for: MacDriver.cropLine)) { n in
@@ -456,7 +483,7 @@ private struct CropPage: View {
             // As the develop page's canvas has it: the page's own develop, which is ahead
             // of the frame's kept one, with Edit's layer laid on live where it has one.
             let session = model.openSession(frame.id)
-            let base = DevelopedFrameView(frame: frame, edit: session?.edit, pointSize: points,
+            let base = DevelopedFrameView(frame: frame, edit: place == nil ? session?.edit : session?.canvasEdit, pointSize: points,
                                           developed: session?.developed, cropsPrint: false)
             if let session, session.edit.editPassActs, session.layer2.picture != nil {
                 Layer2Picture(live: session.layer2, pointSize: points) { base }
@@ -464,6 +491,21 @@ private struct CropPage: View {
                 base
             }
         }
+    }
+
+    /// The crop as Edit keeps it, of the finished picture (`FrameEdit.printCrop`).
+    private func record(_ g: Geometry) -> Geometry { place?.stored(g, was: frame.edit.printCrop) ?? g }
+
+    /// The picture under the page is another one: a develop with the film edge has given way to one without it, or the
+    /// other way round, while the page was opening. The crop stays where it is on the photograph, and what the page has
+    /// to undo starts from it.
+    private func carry(from was: HeldEdgePlace?, to now: HeldEdgePlace?) {
+        guard target == .finished else { return }
+        let stored = frame.edit.printCrop, crop = was?.stored(geometry, was: stored) ?? geometry
+        drag = nil; frozen = nil; pinchBase = nil; scrollBase = nil
+        guideMode = nil; guidesMoved = false
+        geometry = now?.onPage(crop) ?? crop.onFinished(imageSize)
+        macHistory = MacFlowHistory(Step(geometry: geometry, turns: turns, framing: framing))
     }
 
     private var lockBadge: some View {
@@ -694,7 +736,7 @@ private struct CropPage: View {
             let px = PixelSize(width: Int(out.width), height: Int(out.height))
             return px.text + Fmt.dot + Fmt.megapixels(px.megapixels)
         case .finished:
-            let kept = Int((geometry.crop.width * geometry.crop.height * 100).rounded())
+            let crop = record(geometry).crop, kept = Int((crop.width * crop.height * 100).rounded())
             return String(format: L("%d%% of the finished picture"), kept)
         }
     }
@@ -1013,10 +1055,94 @@ private struct CropPage: View {
             macHeader(L("Straighten"), reset: { withAnimation(glide) { set(.straighten, 0) } },
                       resettable: geometry.angle != 0, id: "straighten")
             macRuler(.straighten, L("Angle", as: "straighten"))
+            HStack(spacing: 8) {
+                macButton("level", L("Auto Level"), id: "crop.autoLevel") { autoLevel() }
+                    .rowEnabled(levelling != .working)
+                if levelling == .working { ProgressView().controlSize(.small) }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+            if let said = levelNote {
+                Note(said, color: Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                    .accessibilityIdentifier("crop.autoLevel.note")
+            }
             Note(L("Hold ⌘ and drag along the picture where it should be level, or upright, to straighten it."))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
         }
+    }
+
+    // MARK: Auto Level (自动校平, 2026-12-22)
+
+    /// Where Auto Level is: idle, looking, or what it found — the angle it set and who said so, or nothing.
+    enum Levelling: Equatable {
+        case idle, working
+        case found(angle: Double, witness: AutoLevel.Witness, already: Bool)
+        case nothing
+    }
+
+    /// What the last press said, while the angle is still the one it set (a turn of the dial after it, an Undo
+    /// past it: the note goes, the angle is the user's again).
+    private var levelNote: String? {
+        switch levelling {
+        case .idle, .working: return nil
+        case .nothing: return L("No horizon or straight lines to level by. Nothing changed.")
+        case .found(let angle, let witness, let already):
+            guard abs(geometry.angle - angle) < 0.05 else { return nil }
+            if already { return L("Already level.") }
+            switch witness {
+            case .lines: return L("Levelled by the straight lines in the picture.")
+            case .horizon: return L("Levelled by the horizon.")
+            case .both: return L("Levelled by the horizon and the straight lines in the picture.")
+            }
+        }
+    }
+
+    /// The picture the page draws (`picture`), for Auto Level to look at: the source before the film, or the
+    /// finished picture. Nil where the finished picture has not been developed yet.
+    private var levelPicture: PictureRef? {
+        switch target {
+        case .source: frame.picture
+        case .finished: (model.openSession(frame.id)?.developed ?? frame.developed)?.picture
+        }
+    }
+
+    /// Auto Level: the straighten the picture's lines and horizon ask (`AutoLevel`), set through `straightened` as
+    /// the dial sets it — the angle and nothing else (the owner, 2026-12-22: no auto crop; the crop only shrinks to
+    /// fit, as for any turn of the dial). Looked for off the main thread, on the picture at about a thousand pixels.
+    private func autoLevel() {
+        guard levelling != .working, let ref = levelPicture else { return }
+        levelling = .working
+        let size = imageSize, asked = geometry
+        Task { @MainActor in
+            let image = await ThumbnailStore.shared.image(ref, maxPixel: AutoLevel.Luma.analysedLongEdge)
+            let cg = image.flatMap(Self.upright)
+            let answer: AutoLevel.Answer? = await Task.detached(priority: .userInitiated) {
+                cg.flatMap { AutoLevelPicture.answer($0, imageSize: size, geometry: asked) }
+            }.value
+            // The page moved on meanwhile (a turn, a perspective, Cancel): what was found is of another crop.
+            guard geometry.vertical == asked.vertical, geometry.horizontal == asked.horizontal else {
+                levelling = .idle
+                return
+            }
+            guard let answer else { levelling = .nothing; return }
+            let already = abs(answer.angle - geometry.angle) < 0.05
+            levelling = .found(angle: answer.angle, witness: answer.witness, already: already)
+            if !already { withAnimation(glide) { geometry = AutoLevel.applied(answer, to: geometry, in: size) } }
+        }
+    }
+
+    /// The picture as it stands on the screen: a `UIImage` whose pixels are stored turned is drawn upright first.
+    private static func upright(_ image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up, let cg = image.cgImage { return cg }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }.cgImage
     }
 
     /// Perspective (a RAW, in Develop's crop): Vertical and Horizontal, then Capture One's guides.
@@ -1296,7 +1422,7 @@ private struct CropPage: View {
     private func done() {
         var cut = geometry
         cut.quarterTurns = ((cut.quarterTurns % 4) + 4) % 4
-        if target == .finished { cut.vertical = 0; cut.horizontal = 0 }
+        if target == .finished { cut.vertical = 0; cut.horizontal = 0; cut = record(cut) }
         else if !allowsPerspective { cut.vertical = opened.vertical; cut.horizontal = opened.horizontal }
         // A crop back at nothing is stored as nothing, so the frame reads unchanged.
         if cut.isIdentity && cut.aspect == .free { cut = .default }
@@ -1317,6 +1443,17 @@ private struct CropPage: View {
         close()
     }
 }
+
+#if DEBUG
+/// The crop page's stage as last drawn: the crop, the picture it is made in, and its box on the stage
+/// (`MacEdgeCropCheck` finds it in the window).
+struct CropStageProbe {
+    var frame: UUID, target: CropTarget, geometry: Geometry, imageSize: CGSize, box: CGRect, stage: CGSize
+    @MainActor static var now: CropStageProbe?
+    /// Where the stage is in the window.
+    @MainActor static var place = CheckPlace()
+}
+#endif
 
 // MARK: - the stage: the picture, the crop over it, the guides
 

@@ -46,7 +46,8 @@ enum MacWindow {
         // already installed on a live window; this guard alone cannot release replay's constraints.
         guard !FilmLabOpening.shared.holdsMinimumSize else { return }
         let f = max(1, InterfaceScale.current(.padPoints))
-        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+        // 胶片对比's window has a least size of its own (`StockCompareWindow`).
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where !StockCompareWindow.shared.owns(scene) {
             let screen = scene.screen.bounds.size
             scene.sizeRestrictions?.minimumSize = CGSize(width: min(minimumSize.width * f, screen.width * 0.9),
                                                          height: min(minimumSize.height * f, screen.height * 0.9))
@@ -1281,6 +1282,9 @@ extension MacWindow {
                 logRecovery("recovered saved normal frame \(target) AppKit points, bottom-left; UIKit scene size=\(window.bounds.size)")
                 return true
             }
+            // A check copy parked past the screen's corner (`--filmlab-window-park`) is where it was put: healed, its
+            // window came back onto the owner's screen until it was parked again (2026-12-22).
+            if FilmLabCheckCopy.isOne, CommandLine.arguments.contains("--filmlab-window-park") { return true }
             if !fitsScreens(current, screens: screens) {
                 let target = saneFrame(window: window, screens: screens)
                 setFrame(native, target)

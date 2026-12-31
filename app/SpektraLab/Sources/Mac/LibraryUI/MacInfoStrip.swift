@@ -123,7 +123,11 @@ struct MacInfoStrip: View {
     /// The exposure and the develop's line, as far as they fit.
     @ViewBuilder private func leading(_ fit: Fit) -> some View {
         if !fit.exposure.isEmpty {
-            Text(fit.exposure).font(MacMetric.font(Self.size)).monospacedDigit().foregroundStyle(Theme.dim).fixedSize()
+            // The shutter, the aperture and the ISO stand apart by space alone, as Photos sets them: with the dots
+            // of the develop's line after them the strip read as one run of "·" (2026-12-26). Measured with its dots
+            // (`Fit`), drawn without: spaces are no wider.
+            Text(fit.exposure.replacingOccurrences(of: " · ", with: "   "))
+                .font(MacMetric.font(Self.size)).monospacedDigit().foregroundStyle(Theme.dim).fixedSize()
             Spacer().frame(width: gap)
         }
         if let line = fit.status {

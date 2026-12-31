@@ -464,9 +464,20 @@ func cineChecks(_ c: inout Checker) {
         c.expect(FilmEdgeOptions.frameNumberReason(e, stockID: "kodak_portra_400") == f.edgePrintReason && f.edgePrintReason != nil,
                  "\(f.label): the frame number says no edge text is printed")
         c.expect(!f.drawsAnyDate, "\(f.label) prints no date")
+        // 70mm 巨幕 alone carries Kodak's edge code (the engine's, API-SPEC §24.1): its line says so, and the
+        // number it is given is still sent, since it places the frame on the code's 120 perforations.
+        c.expect((f == .cine65x15) == (f.edgePrintReason != FilmEdgeFormat.cine35.edgePrintReason),
+                 "\(f.label): only 15-perf 70mm says it carries Kodak's edge code")
         let wire = Dictionary(e.wire(edgeText: "", frameSeed: 1, fNumber: 0).map { ($0.name, "\($0.value)") }, uniquingKeysWith: { a, _ in a })
         c.expect(wire["overscan_format"]?.contains(f.rawValue) == true && wire["overscan_mode"]?.contains("strip") == true,
                  "\(f.label) is sent as \(f.rawValue), strip")
+        if f == .cine65x15 {
+            var n = e; n.frameNumber = 3
+            let sent = Dictionary(n.wire(edgeText: "PORTRA 400", frameSeed: 7, fNumber: 0).map { ($0.name, "\($0.value)") }, uniquingKeysWith: { a, _ in a })
+            c.expect(sent["overscan_frame_number"]?.contains("3") == true && sent["overscan_edge_text"]?.contains("PORTRA 400") == true
+                     && sent["overscan_frame_seed"]?.contains("7") == true,
+                     "15-perf 70mm: the frame's number, its seed and the film's words reach the engine's edge code")
+        }
     }
     // The neighbours are the engine's table's, never the port's: Super 8 and 16 mm show them, the others do not, and
     // a table that says otherwise is followed.
@@ -1010,6 +1021,36 @@ func edgePasteChecks(_ c: inout Checker) throws {
     c.expect(!String(decoding: bytes, as: UTF8.self).contains("\"edgeOnly\""), "ordinary clip keeps its encoding")
     clip.groups = [.filmAndPaper]
     c.expect(clip.applied(to: .default, picture: size).appliesFilm, "edge-only flag acts only with the edge group")
+
+    // A JPEG (`FrameEdit.filmLocked`, 2026-12-27): the film can never be put on, whoever asks; the film edge can.
+    var jpeg = FrameEdit.default
+    jpeg.lockFilm()
+    var asked = jpeg
+    asked.setAppliesFilm(true)
+    c.expect(asked == jpeg && asked.filmLocked && !asked.appliesFilm, "a JPEG's film stays off when it is switched on")
+    let kept = try JSONDecoder().decode(FrameEdit.self, from: JSONEncoder().encode(jpeg))
+    c.expect(kept == jpeg && kept.filmLocked, "a JPEG's lock survives a save")
+    var edged = kept
+    edged.setFilmEdgeActive(true)
+    edged.resolveFilmOffEdge(eligible: true)
+    c.expect(edged.filmEdge.active && edged.filmLocked && !edged.appliesFilm, "a JPEG takes a film edge with no film")
+    var fromFilm = FrameEdit.default
+    fromFilm.filmEdge.active = true; fromFilm.dateBack.active = true
+    fromFilm.adjustments.exposure = 0.5
+    let everything = SettingsClip(groups: Set(ClipboardGroup.offered), settings: fromFilm, sourceName: "")
+    for clip in [everything, everything.forRecipient(allowsEdgeOnly: true)] {
+        var pasted = clip.applied(to: jpeg, picture: size)
+        pasted.resolveFilmOffEdge(eligible: true)
+        c.expect(pasted.filmLocked && !pasted.appliesFilm && !pasted.dateBack.active, "a film photo's settings put no film on a JPEG")
+        c.expect(pasted.filmEdge.active && pasted.adjustments.exposure == 0.5, "its film edge and its grade are taken")
+    }
+    let away = SettingsClip(groups: Set(ClipboardGroup.offered), settings: edged, sourceName: "").applied(to: .default, picture: size)
+    c.expect(!away.filmLocked, "a JPEG's settings lock no other photo")
+    var older2 = FrameEdit.default
+    older2.setAppliesFilm(false); older2.setAppliesFilm(true)
+    c.expect(older2.appliesFilm && !older2.filmLocked, "a photo from before the rule keeps its switch")
+    let plainOff = try JSONEncoder().encode(off)
+    c.expect(!String(decoding: plainOff, as: UTF8.self).contains("cameraDeveloped"), "a film switched off by hand keeps its encoding")
 }
 
 @main

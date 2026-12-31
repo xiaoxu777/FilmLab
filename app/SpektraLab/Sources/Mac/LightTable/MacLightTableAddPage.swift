@@ -36,7 +36,7 @@ struct MacLightTableAddPage: View {
     let cancel: () -> Void
 
     @Environment(FrameCatalog.self) private var library
-    @AppStorage(FrameCatalog.oldestFirstKey) private var oldestFirst = false
+    @KeptSetting(FrameCatalog.oldestFirstKey) private var oldestFirst = false
     @State private var browser = MacLibraryBrowser()
     @State private var hiddenDays: Set<Date> = []
     @State private var marquee: MacMarquee?

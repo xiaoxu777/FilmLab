@@ -68,7 +68,7 @@ extension View {
 
 private struct InterfaceScaled: ViewModifier {
     let page: InterfaceScale.Page
-    @AppStorage(InterfaceScale.key) private var raw = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var raw = InterfaceScale.standard.rawValue
     @Environment(\.displayScale) private var displayScale
     @Environment(\.interfaceFactor) private var outer
 

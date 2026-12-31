@@ -95,6 +95,11 @@ final class StockStrip {
     private(set) var states: [String: StockPreviewState] = [:]
     /// The cards on screen, in the order they are shown.
     private(set) var shown: [StockPreviewCard] = []
+    /// 胶片对比's pictures on screen (`StockPreviewCompare.swift`), asked for before the strips' cards: the page is
+    /// looking at them. Their own owner (the compare page), so a strip's scroll never takes them away.
+    private(set) var compared: [StockPreviewCard] = []
+    /// Everything asked for, the compare's first.
+    var wanted: [StockPreviewCard] { compared + shown }
     @ObservationIgnored weak var owner: StockPreviews?
     /// Each shown card's plan for the edit as it stands (`EngineRouter.cardPlan`); nil: none can be made.
     @ObservationIgnored fileprivate var plans: [String: EngineRouter.CardPlan?] = [:]
@@ -110,6 +115,8 @@ final class StockStrip {
     @ObservationIgnored fileprivate var awaitsPage = true
     @ObservationIgnored fileprivate let created = Date()
     @ObservationIgnored fileprivate var pageWait: Task<Void, Never>?
+    /// How many pages hold it (`StockPreviews.take`).
+    @ObservationIgnored fileprivate var holds = 0
 
     init(frameID: LibraryFrame.ID, edit: FrameEdit) {
         self.frameID = frameID
@@ -140,6 +147,15 @@ final class StockStrip {
         owner?.shownChanged(self)
     }
 
+    /// 胶片对比's pictures on screen now (`StockPreviewRules.compareCard`); none when the compare closes.
+    func compare(_ cards: [StockPreviewCard]) {
+        guard cards.map(\.id) != compared.map(\.id) else { owner?.resume(); return }
+        compared = cards
+        forgetUnshown()
+        lastShown = Date()
+        owner?.shownChanged(self)
+    }
+
     /// The page has gone: nothing of it is made any more.
     func leave() { owner?.leave(self) }
 
@@ -158,7 +174,7 @@ final class StockStrip {
 
     /// Every card not on screen forgets its picture.
     fileprivate func forgetUnshown() {
-        let on = Set(shown.map(\.id))
+        let on = Set(wanted.map(\.id))
         for id in states.keys where !on.contains(id) { states[id] = nil }
     }
 }
@@ -171,6 +187,9 @@ final class StockPreviews {
     /// 12 MB (36 cards) until 2026-10-17 held less than one frame's two strips,
     /// so a film change pushed the film strip out to make the paper strip.
     static let memoryLimit = 24 << 20
+    /// 胶片对比's pictures (`StockPreviewSize.compareLongEdge`, whole): four of a 3:2 frame are 27 MB; 48 MB keeps them
+    /// and the four of the edit before, so a change undone shows them at once.
+    static let compareMemoryLimit = 48 << 20
 
     @ObservationIgnored private let scheduler: RenderQueue
     @ObservationIgnored private let darkroom: EngineRouter
@@ -183,9 +202,11 @@ final class StockPreviews {
     @ObservationIgnored private let log = Logger(subsystem: "com.spektralab.mac", category: "strips")
 
     // memory
-    private struct Kept { var image: UIImage; var bytes: Int; var used: UInt64 }
+    private struct Kept { var image: UIImage; var bytes: Int; var used: UInt64; var whole = false }
     @ObservationIgnored private var memory: [String: Kept] = [:]
     @ObservationIgnored private(set) var memoryBytes = 0
+    /// 胶片对比's pictures in memory (`Kept.whole`), held to their own limit.
+    @ObservationIgnored private(set) var wholeBytes = 0
     @ObservationIgnored private var uses: UInt64 = 0
     // disk
     @ObservationIgnored private var reading: Set<String> = []
@@ -198,6 +219,7 @@ final class StockPreviews {
         var card: StockPreviewCard
         var key: String
         var source: String
+        var whole = false
     }
     /// The cards in the scheduler: the one being made, and — once the strip's decode is here — the next behind it
     /// (`depth`).
@@ -270,6 +292,23 @@ final class StockPreviews {
         return s
     }
 
+    /// The frame's strips for a page that lets go of them when it leaves (`StockStrip.leave`), **counted**. A page lets
+    /// go of the last frame two display frames after it takes the next (`DevelopPane.switchSession`); stepped back to
+    /// a photograph before that (← right after →, or three photographs a tenth of a second apart), the page took the
+    /// strip that was still there, and the letting go that was owed then took it away from under the page: its cards,
+    /// and 胶片对比's, were never made again for as long as the photograph stayed open (2026-12-26, seen in a check
+    /// copy: `--stock-compare-check`'s `fast`, red at 0.12 s a photograph). Each take is one leave.
+    func take(for frameID: LibraryFrame.ID) -> StockStrip {
+        let s = strip(for: frameID)
+        s.holds += 1
+        return s
+    }
+
+    #if DEBUG
+    /// Whether `strip` is the one its frame's cards are made for (`--stock-compare-check`): a strip that left is not.
+    func holds(_ strip: StockStrip) -> Bool { strips[strip.frameID] === strip }
+    #endif
+
     /// How long after a strip appears its page has asked for its own develop, if it is going to
     /// (`StockStrip.awaitsPage`): two display frames, on a main thread that is drawing the new page.
     static let pageAsksWithin = 0.4
@@ -294,7 +333,7 @@ final class StockPreviews {
     // MARK: what the strips tell
 
     fileprivate func shownChanged(_ strip: StockStrip) {
-        for f in inFlight where f.frame == strip.frameID && !strip.shown.contains(f.card) {
+        for f in inFlight where f.frame == strip.frameID && !strip.wanted.contains(f.card) {
             scheduler.cancel(f.job)                       // scrolled away
         }
         pump()
@@ -336,6 +375,9 @@ final class StockPreviews {
 
     fileprivate func leave(_ strip: StockStrip) {
         guard strips[strip.frameID] === strip else { return }
+        // Another page took it since (`take`): it is that page's now.
+        if strip.holds > 1 { strip.holds -= 1; return }
+        strip.holds = 0
         strip.settling?.cancel(); strip.settling = nil; strip.editPending = false
         strip.pageWait?.cancel(); strip.pageWait = nil
         strips[strip.frameID] = nil
@@ -361,6 +403,7 @@ final class StockPreviews {
     func trim() {
         memory = [:]
         memoryBytes = 0
+        wholeBytes = 0
         source.drop()
         awaitsForegroundRAW = true
         sourceRefillRequested = false
@@ -393,7 +436,7 @@ final class StockPreviews {
     func discard(_ frames: [LibraryFrame.ID]) {
         let gone = Set(frames.map(\.uuidString))
         for key in memory.keys where gone.contains(String(key.prefix(36))) {
-            memoryBytes -= memory[key]?.bytes ?? 0
+            if let kept = memory[key] { if kept.whole { wholeBytes -= kept.bytes } else { memoryBytes -= kept.bytes } }
             memory[key] = nil
         }
         for id in frames {
@@ -440,10 +483,10 @@ final class StockPreviews {
         guard inFlight.count < Self.depth, !scheduler.frontend.cameraLive, scheduler.frontend.scene == .active else { return }
         for strip in strips.values.sorted(by: { $0.lastShown > $1.lastShown }) {
             guard !strip.editPending, let frame = library.frame(strip.frameID) else { continue }
-            for card in strip.shown {
+            for card in strip.wanted {
                 let plan: EngineRouter.CardPlan?
                 if let known = strip.plans[card.id] { plan = known } else {
-                    plan = darkroom.cardPlan(frame, edit: StockPreviewRules.edit(card, from: strip.edit))
+                    plan = darkroom.cardPlan(frame, edit: StockPreviewRules.edit(card, from: strip.edit), whole: card.strip == .compare)
                     strip.plans[card.id] = plan
                 }
                 guard let plan else { strip.set(card, .failed); continue }
@@ -463,7 +506,7 @@ final class StockPreviews {
                     let file = StorageTidy.cardFile(frame: frame.id, source: plan.source, key: plan.key, in: folder)
                     if FileManager.default.fileExists(atPath: file.path) {
                         beginRun(frame.id, strip: strip, canvas: plan.canvas)
-                        read(file, id: id)
+                        read(file, id: id, whole: plan.whole)
                         continue
                     }
                     notOnDisk.insert(id)
@@ -511,7 +554,7 @@ final class StockPreviews {
         guard darkroom.prepareCard(job, frame: frame, edit: edit, plan: plan, strip: source, decodes: decodes) else { return false }
         beginRun(frame.id, strip: strip, canvas: plan.canvas)
         let id = scheduler.submit(job)
-        inFlight.append(InFlight(job: id, frame: frame.id, card: card, key: plan.key, source: plan.source))
+        inFlight.append(InFlight(job: id, frame: frame.id, card: card, key: plan.key, source: plan.source, whole: plan.whole))
         Task { [weak self] in
             guard let self else { return }
             let outcome = await self.scheduler.outcome(of: id)
@@ -531,7 +574,7 @@ final class StockPreviews {
         switch outcome {
         case .finished:
             if let image {
-                landed(UIImage(cgImage: image), id: memoryID, frame: f.frame, key: f.key, source: f.source, cg: image)
+                landed(UIImage(cgImage: image), id: memoryID, frame: f.frame, key: f.key, source: f.source, cg: image, whole: f.whole)
                 run?.rendered += 1
             } else {
                 failed.insert(memoryID)
@@ -554,10 +597,10 @@ final class StockPreviews {
     }
 
     /// A card's picture: into memory, onto every strip whose card it is, and to disk.
-    private func landed(_ image: UIImage, id: String, frame: LibraryFrame.ID, key: String, source: String, cg: CGImage?) {
-        remember(image, id: id)
+    private func landed(_ image: UIImage, id: String, frame: LibraryFrame.ID, key: String, source: String, cg: CGImage?, whole: Bool) {
+        remember(image, id: id, whole: whole)
         for strip in strips.values where strip.frameID == frame {
-            for card in strip.shown where strip.plans[card.id]??.key == key { strip.set(card, .ready(image)) }
+            for card in strip.wanted where strip.plans[card.id]??.key == key { strip.set(card, .ready(image)) }
         }
         guard let cg, let folder else { return }
         let file = StorageTidy.cardFile(frame: frame, source: source, key: key, in: folder)
@@ -570,27 +613,32 @@ final class StockPreviews {
         }
     }
 
-    private func remember(_ image: UIImage, id: String) {
+    private func remember(_ image: UIImage, id: String, whole: Bool) {
         let bytes = Int(image.size.width * image.scale * image.size.height * image.scale) * 4
         uses += 1
-        if let old = memory[id] { memoryBytes -= old.bytes }
-        memory[id] = Kept(image: image, bytes: bytes, used: uses)
-        memoryBytes += bytes
-        // The card used longest ago goes first.
-        while memoryBytes > Self.memoryLimit, let oldest = memory.min(by: { $0.value.used < $1.value.used }) {
+        if let old = memory[id] { if old.whole { wholeBytes -= old.bytes } else { memoryBytes -= old.bytes } }
+        memory[id] = Kept(image: image, bytes: bytes, used: uses, whole: whole)
+        if whole { wholeBytes += bytes } else { memoryBytes += bytes }
+        // The card used longest ago goes first; a compare picture makes room among compare pictures only, so four
+        // of them (27 MB at 1,600 × 1,067) never push a strip's cards out.
+        while memoryBytes > Self.memoryLimit, let oldest = memory.filter({ !$0.value.whole }).min(by: { $0.value.used < $1.value.used }) {
             memoryBytes -= oldest.value.bytes
+            memory[oldest.key] = nil
+        }
+        while wholeBytes > Self.compareMemoryLimit, let oldest = memory.filter({ $0.value.whole }).min(by: { $0.value.used < $1.value.used }) {
+            wholeBytes -= oldest.value.bytes
             memory[oldest.key] = nil
         }
     }
 
-    private func read(_ file: URL, id: String) {
+    private func read(_ file: URL, id: String, whole: Bool) {
         reading.insert(id)
         Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) { Self.load(file) }.value
             guard let self else { return }
             self.reading.remove(id)
             if let image {
-                self.remember(image, id: id)
+                self.remember(image, id: id, whole: whole)
                 self.run?.fromDisk += 1
             } else {
                 self.notOnDisk.insert(id)

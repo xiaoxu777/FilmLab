@@ -236,6 +236,8 @@ struct ImportService {
         // A RAW much darker than its film expects (a stage, a night: the film input's median more than 2.5 EV under grey)
         // starts brighter on the film, in plain sight as its 胶片曝光 (round 9, `RawDarkness`). Every other frame: 0, as before.
         if p.isRAW, p.darkLiftEV > 0 { edit.params.exposureCompensationEV = p.darkLiftEV }
+        // A JPEG was developed by its camera: no film for it, only its grade and its film edge (`FrameEdit.filmLocked`).
+        if !p.isRAW, FilmLabJPEG.isOne(p.fileName), FilmLabJPEG.ruled { edit.lockFilm() }
         // `edit:` — until 2026-10-09 the frame was made without it, so every
         // frame that arrived had the defaults: Porta 400 on Supera Enduro
         // whatever film was loaded, and one seed for all of them.

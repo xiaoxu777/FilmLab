@@ -202,7 +202,7 @@ enum Log {
         // ⌫: the layer's (registered by the page) answers while the Curve's Delete Point is not registered or disabled;
         // the registry answers with the last enabled registration, so a disabled one after it takes nothing.
         let layerDelete = UUID(), curveDelete = UUID()
-        registry.register(layerDelete, entry: .init(specs: [.init(input: UIKeyCommand.inputDelete)], title: "Delete Layer", enabled: true, action: { hits.append("layer") }))
+        registry.register(layerDelete, entry: .init(specs: [.init(input: UIKeyCommand.inputDelete)], title: "Delete Mask", enabled: true, action: { hits.append("layer") }))
         registry.register(curveDelete, entry: .init(specs: [.init(input: UIKeyCommand.inputDelete)], title: "Delete Point", enabled: false, action: { hits.append("point") }))
         registry.perform(command(UIKeyCommand.inputDelete))
         expect(hits.last == "layer", "⌫ with no curve point chosen is the layer's")

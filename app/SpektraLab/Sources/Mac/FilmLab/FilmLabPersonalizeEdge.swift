@@ -2,14 +2,20 @@
 //
 //  The choice is seen, not read: each card is this picture laid in that format's film (`FilmCanvasView`, as the Film
 //  Edge flow's cards draw it, larger), three across, named as a person who never shot film would name it ("6×6 方画幅",
-//  "正方形": `FilmEdgeFormat.everydayName` / `everydayShape`). Both versions offer every format behind the filter;
-//  专业版 adds 更多细节 (the five edge tools, `EdgeStepPanel(flat:)`). Both offer 方向 and 调整画面位置. The film's own 尺寸
-//  (`FilmSizeSection`: the size the film is developed as while no edge is on) follows the section in the column.
+//  "正方形": `FilmEdgeFormat.everydayName` / `everydayShape`).
 //
-//  **换一台相机** (the owner, 2026-11-25: "片边的换一台相机的功能怎么没了，记得加上去，同时写的通俗易懂一点"): the camera
-//  body's seed (`filmEdge.cameraSeed`, the Body tool's 换一台) — the same kind of camera, another one of them, whose
-//  frame corners, margins and holes fall a little differently. It was in the column flat before 个性化 folded the tools
-//  away; it is a row of its own now, in both versions, under the cards.
+//  **Three groups** (the owner, 2026-12-26: 「加片边现在左边的栏有点乱乱的」, and of three layouts drawn from the real
+//  controls chose 画幅收成一排): sixteen cards stood two screens tall, and under them five kinds of control each in a
+//  style of its own.
+//  - **画幅** (`formats`): the chosen format's row of three; 全部 opens the filter and every format, kept open if the
+//    person leaves it so.
+//  - **外观** (`look`): 显示, 方向, 扫描质感 — a name and its choices on a line each — and 调整画面位置.
+//  - **这台相机** (`thisCamera`): 换一台 and 换一组数字 (the owner, 2026-11-25: "片边的换一台相机的功能怎么没了，记得加上去，
+//    同时写的通俗易懂一点": the camera body's seed, `filmEdge.cameraSeed` — the same kind of camera, another one of
+//    them, whose frame corners, margins and holes fall a little differently); under it 普通版's hole colour and edge
+//    number, or 专业版's 更多细节 (the five edge tools, `EdgeStepPanel(flat:)`).
+//  The film's own 尺寸 (`FilmSizeSection`: the size the film is developed as while no edge is on) follows the section
+//  in the column.
 //
 //  The acts are `FilmEdgeColumn`'s, through the session: the switch (the first time on, the film lies the way the
 //  picture does, shot through this Mac's body), and a format's card (the gate lies the way the picture does, the cut
@@ -34,7 +40,9 @@ struct FilmLabEdgeSection: View, Equatable {
     @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.filmLabColumnFrozen) private var frozen
-    @AppStorage("filmlab.personalize.edge.more") private var moreShown = false
+    @KeptSetting("filmlab.personalize.edge.more") private var moreShown = false
+    /// Every format shown, not the chosen one's row alone (`formats`).
+    @KeptSetting("filmlab.personalize.edge.allFormats") private var allFormats = false
 
     private var edge: FilmEdgeSettings { edit.filmEdge }
     private var controlEdit: FrameEdit { frozen ? edit : session.edit }
@@ -64,53 +72,11 @@ struct FilmLabEdgeSection: View, Equatable {
                                   offValue: frame.rawEdgeSource && !appliesFilm ? L("Turn on film for RAW edges.") : nil,
                                   isOn: Binding(get: { controlEdit.filmEdge.active && (controlEdit.appliesFilm || frame.allowsEdgeOnly) }, set: { setFilmEdge($0) }),
                                   enabled: appliesFilm || frame.allowsEdgeOnly, id: "film-edge") {
-            VStack(alignment: .leading, spacing: 12) {
-                FilmLabPersonalizeLabel(L("Camera"))
-                Group {
-                    SegmentedSwitch(options: FilmEdgeFormat.Filter.offered(),
-                                    selection: Binding(get: { filter }, set: { f in
-                                        DevelopPanelPrefs.shared.filmEdgeFilter = f
-                                    }),
-                                    title: { $0.everydayLabel }, track: Theme.card, size: 12, personalizeWalk: "filter")
-                        .accessibilityLabel(L("Film Format Filter"))
-                        .accessibilityIdentifier("filmlab.personalize.edge.filter")
-                        .id("filmlab.personalize.walk.filter")
-                    if !cards.contains(edge.format) {
-                        Text(L("Chosen: \(edge.format.everydayName)")).font(Theme.Font.ui(11.5, .medium)).foregroundStyle(Theme.dim)
-                    }
-                }
-                styleGrid
+            VStack(alignment: .leading, spacing: 14) {
+                formats
                 if frame.usesEdgeOnly(edit) { fitChoice }
-                direction
-                anotherCamera
-                // 普通版's hole colour and edge number (round 9); 专业版 has them in 更多细节.
-                if !pro { FilmLabEdgeRollCard(session: session, edit: controlEdit) }
-                HStack(spacing: 10) {
-                    FilmLabPersonalizeLabel(L("Show"))
-                    // Greyed where the format draws one view whatever is kept (135 Full Width: Strip).
-                    let open = FilmEdgeOptions.view(edge)
-                    SegmentedSwitch(options: FilmEdgeView.allCases,
-                                    selection: Binding(get: { controlEdit.filmEdge.view },
-                                                       set: { v in
-                                                           let live = session.edit.filmEdge
-                                                           if FilmEdgeOptions.view(live), v != live.view { session.change { $0.filmEdge.mode = v } }
-                                                       }),
-                                    title: { $0.everydayLabel }, segmentWidth: 96, track: Theme.card, personalizeWalk: "view")
-                        .rowEnabled(open)
-                        .accessibilityIdentifier("filmlab.personalize.edge.view")
-                        .id("filmlab.personalize.walk.view")
-                }
-                HStack(spacing: 10) {
-                    FilmLabPersonalizeLabel(L("Scan look"))
-                    SegmentedSwitch(options: FilmEdgeScan.allCases,
-                                    selection: Binding(get: { controlEdit.filmEdge.scanLook }, set: { choice in
-                                        session.change { $0.filmEdge.chooseScan(choice) }
-                                    }),
-                                    title: { $0.title }, segmentWidth: 72, height: 34, track: Theme.card, size: 13, personalizeWalk: "scan")
-                        .accessibilityIdentifier("filmlab.personalize.edge.scan")
-                        .id("filmlab.personalize.walk.scan")
-                }
-                if pro || canPlace { more }
+                look
+                thisCamera
             }
             .padding(.horizontal, 16)
         }
@@ -140,37 +106,52 @@ struct FilmLabEdgeSection: View, Equatable {
         .background(Theme.card.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    // MARK: 换一台相机
+    // MARK: 这台相机
 
-    /// The same kind of camera, another one of them: a new body seed (the Body tool's 换一台), so the frame's corners,
-    /// margins and holes fall a little differently. The dice turns once a tap, so the tap is seen to have done something
-    /// even where the change on the edge is a hair's.
-    private var anotherCamera: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("Another camera")).font(Theme.Font.ui(13, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
+    /// **这台相机**: the body's own things, in one group. 换一台 — the same kind of camera, another one of them: a new
+    /// body seed (the Body tool's 换一台), so the frame's corners, margins and holes fall a little differently; the dice
+    /// turns once a tap, so the tap is seen to have done something even where the change on the edge is a hair's — and
+    /// the advance's new numbers, with the one line that says what they do (the owner, 2026-11-25: 「片边的换一台相机的
+    /// 功能…写的通俗易懂一点」). Under it 普通版's hole colour and edge number (round 9), or 专业版's 更多细节.
+    private var thisCamera: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            heading(L("This camera"))
+            grouped {
+                // Both pills at their natural width; a narrow column puts the new numbers below the camera.
+                ChipFlow(spacing: 8, lineSpacing: 8) {
+                    anotherCameraButton
+                    Button(action: rollNumbers) {
+                        Text(L("New numbers"))
+                            .font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Theme.card, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                    .help(L("New numbers"))
+                    .accessibilityLabel(L("New numbers"))
+                    .accessibilityIdentifier("filmlab.personalize.edge.numbers")
+                }
                 Text(L("Same kind, another one: its border is a little different."))
                     .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
-            // Keep both pills at their natural width; a narrow column puts the new numbers below the camera.
-            ChipFlow(spacing: 8, lineSpacing: 8) {
-                anotherCameraButton
-                Button(action: rollNumbers) {
-                    Text(L("New numbers"))
-                        .font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text).lineLimit(1).fixedSize()
-                        .padding(.horizontal, 12).frame(height: 30)
-                        .background(Theme.card, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(PressStyle())
-                .help(L("New numbers"))
-                .accessibilityLabel(L("New numbers"))
-                .accessibilityIdentifier("filmlab.personalize.edge.numbers")
-            }
+            if pro { details } else { FilmLabEdgeRollCard(session: session, edit: controlEdit) }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(Theme.card.opacity(0.55), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    /// A group's name inside the section.
+    private func heading(_ text: String) -> some View {
+        Text(text).font(Theme.Font.ui(12.5, .semibold)).foregroundStyle(Theme.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A group's ground: one card for the rows that belong together.
+    private func grouped<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8, content: content)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.card.opacity(0.55), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private var anotherCameraButton: some View {
@@ -215,18 +196,109 @@ struct FilmLabEdgeSection: View, Equatable {
 
     // MARK: the formats
 
-    private var styleGrid: some View {
-        let gap: CGFloat = 8
+    /// Every format is shown: the owner's choice, kept (`filmlab.personalize.edge.allFormats`), or a check's walk of the filter.
+    private var allShown: Bool { allFormats || FilmLabPersonalizeCheck.walksFilter }
+
+    /// **画幅**: the chosen format's row of three, and every format behind 全部 (the owner, 2026-12-26: 「左边的栏有点乱
+    /// 乱的」 — sixteen cards stood two screens tall over everything else the section sets, and chose 画幅收成一排 of
+    /// three drawn layouts). The row is the one the chosen format stands in, so a pick within it moves nothing.
+    ///
+    /// **It is one list, and the row is a window onto it** (`FilmLabRowFold`; the owner, of the row and the list as two
+    /// folds one under the other: 「片边看全部类型的展开不对，菜单栏从下面出来了」): opened, the filter and the rows over
+    /// the chosen one come down from under the heading, the rows under it are uncovered below, and the chosen row goes
+    /// to its place among them; closed, the same back. The other rows are made one a frame as it opens
+    /// (`FilmLabSectionOpenStage`), the nearest first, and let go of once it has closed.
+    private var formats: some View {
+        let list = listed
+        let chosen = (list.firstIndex(of: edge.format) ?? 0) / 3
+        let unlisted = !list.contains(edge.format)
+        let top = Self.filterHeight + Self.gap + (unlisted ? Self.unlistedHeight + Self.gap : 0)
+            + CGFloat(chosen) * (Self.cardHeight + Self.gap)
+        // The perf tour presses the button by its own act (`menu:fold:edge.all`).
+        if FilmLabPerfTour.enabled { FilmLabTourHooks.folds["edge.all"] = (allShown, toggleFormats) }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                heading(L("Format", as: "film"))
+                Button(action: toggleFormats) {
+                    HStack(spacing: 4) {
+                        Text(allShown ? L("Fewer") : L("All \(FilmEdgeFormat.Filter.all.formats().count)"))
+                            .font(Theme.Font.ui(12, .medium)).lineLimit(1).fixedSize()
+                        FilmLabFoldChevron(open: allShown).font(Theme.Font.ui(9, .bold))
+                    }
+                    .foregroundStyle(Theme.secondaryText)
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("filmlab.personalize.edge.all")
+            }
+            // Over what passes under it on its way: the button takes a second press while the list still moves.
+            .zIndex(1)
+            FilmLabRowFold(open: allShown, rowTop: top, rowHeight: Self.cardHeight) { mounted, shown in
+                VStack(alignment: .leading, spacing: Self.gap) {
+                    FilmLabStagedRow(order: 1, height: Self.filterHeight) {
+                        SegmentedSwitch(options: FilmEdgeFormat.Filter.offered(),
+                                        selection: Binding(get: { filter }, set: { f in
+                                            DevelopPanelPrefs.shared.filmEdgeFilter = f
+                                        }),
+                                        title: { $0.everydayLabel }, height: Self.filterHeight, track: Theme.card, size: 12,
+                                        personalizeWalk: "filter")
+                            .accessibilityLabel(L("Film Format Filter"))
+                            .accessibilityIdentifier("filmlab.personalize.edge.filter")
+                            .id("filmlab.personalize.walk.filter")
+                    }
+                    .modifier(beside(shown))
+                    if unlisted {
+                        Text(L("Chosen: \(edge.format.everydayName)")).font(Theme.Font.ui(11.5, .medium)).foregroundStyle(Theme.dim)
+                            .frame(height: Self.unlistedHeight)
+                            .modifier(beside(shown))
+                    }
+                    grid(list, chosen: chosen, shown: shown)
+                }
+                .modifier(FilmLabSectionOpenStage(open: mounted))
+            }
+            .filmLabFoldAnimation(value: allShown)
+        }
+    }
+
+    private static let gap: CGFloat = 8
+    private static let cardHeight: CGFloat = 118
+    private static let filterHeight: CGFloat = 28
+    private static let unlistedHeight: CGFloat = 16
+
+    /// What the list holds: the filter's formats, or every one where it is folded and the filter hides the chosen one
+    /// (its row is what is shown then).
+    private var listed: [FilmEdgeFormat] {
+        let kept = cards
+        return allShown || kept.contains(edge.format) ? kept : FilmEdgeFormat.Filter.all.formats()
+    }
+
+    /// 全部 / 收起. A filter that hides the chosen format is let go of first, so that the list opens from the chosen
+    /// row and folds back onto it.
+    private func toggleFormats() {
+        if !cards.contains(edge.format) { DevelopPanelPrefs.shared.filmEdgeFilter = .all }
+        withAnimation(FilmLabSectionMotion.animation(reduce)) { allFormats.toggle() }
+    }
+
+    /// What stands beside the chosen row in the list: faded as far as the list is shown.
+    private func beside(_ shown: CGFloat) -> FilmLabBesideRow { FilmLabBesideRow(shown: shown) }
+
+    private func grid(_ formats: [FilmEdgeFormat], chosen: Int, shown: CGFloat) -> some View {
+        let gap = Self.gap
         let side = floor((width - 32 - gap * 2) / 3)
-        let formats = cards
+        let rows = 0..<((formats.count + 2) / 3)
+        // The chosen row's turn is 0, always made; the filter's 1; then one after another by how near they stand, the row
+        // under it before the one over it.
+        let near = rows.filter { $0 != chosen }.sorted { (abs($0 - chosen), chosen - $0) < (abs($1 - chosen), chosen - $1) }
         return VStack(alignment: .leading, spacing: gap) {
-            ForEach(0..<((formats.count + 2) / 3), id: \.self) { row in
+            ForEach(rows, id: \.self) { row in
                 let group = formats[(row * 3)..<min(row * 3 + 3, formats.count)]
-                FilmLabStagedRow(order: group.contains(edge.format) ? 0 : row, height: 118) {
+                FilmLabStagedRow(order: near.firstIndex(of: row).map { $0 + 2 } ?? 0, height: Self.cardHeight) {
                     HStack(spacing: gap) {
                         ForEach(group) { format in card(format, width: side) }
                     }
                 }
+                .modifier(beside(row == chosen ? 1 : shown))
             }
         }
         .frame(width: side * 3 + gap * 2, alignment: .leading)
@@ -278,48 +350,80 @@ struct FilmLabEdgeSection: View, Equatable {
                                box: box, selected: selected)
     }
 
-    // MARK: 方向
+    // MARK: 外观
 
-    private var direction: some View {
-        let side = floor((width - 32 - 8) / 2)
-        return VStack(alignment: .leading, spacing: 8) {
-            FilmLabPersonalizeLabel(L("Direction"))
-            if edge.format.isCine, edge.format.acrossMM > edge.format.alongMM {
-                Text(L("Movie film runs top to bottom."))
-                    .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            FilmLabStagedRow(order: FilmLabColumnMount.formatRows, height: 98) {
-                HStack(spacing: 8) {
-                    ForEach(FilmEdgeOrientation.allCases, id: \.self) { orientation in
-                        directionCard(orientation, width: side)
+    /// **外观**: how the edge is shown, the way the film lies, how the scan looks, and where the picture sits in it —
+    /// one group, each a name and its choices on one line. The way the film lies was two pictures of this photo; it is
+    /// two words now (the owner's choice of the drawn layouts, 2026-12-26): the picture itself turns as it is chosen.
+    private var look: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            heading(L("Appearance"))
+            grouped {
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                    GridRow {
+                        rowLabel(L("Show"))
+                        // Greyed where the format draws one view whatever is kept (135 Full Width: Strip).
+                        SegmentedSwitch(options: FilmEdgeView.allCases,
+                                        selection: Binding(get: { controlEdit.filmEdge.view },
+                                                           set: { v in
+                                                               let live = session.edit.filmEdge
+                                                               if FilmEdgeOptions.view(live), v != live.view { session.change { $0.filmEdge.mode = v } }
+                                                           }),
+                                        title: { $0.everydayLabel }, height: 30, track: Theme.card, personalizeWalk: "view")
+                            .rowEnabled(FilmEdgeOptions.view(edge))
+                            .accessibilityIdentifier("filmlab.personalize.edge.view")
+                            .id("filmlab.personalize.walk.view")
                     }
+                    GridRow {
+                        rowLabel(L("Direction"))
+                        SegmentedSwitch(options: FilmEdgeOrientation.allCases,
+                                        selection: Binding(get: { edge.turn % 2 == 0 ? FilmEdgeOrientation.across : .upright },
+                                                           set: { turnFilm($0) }),
+                                        title: { $0 == .across ? L("Across") : L("Upright") }, height: 30, track: Theme.card)
+                            .accessibilityIdentifier("filmlab.personalize.edge.direction")
+                    }
+                    GridRow {
+                        rowLabel(L("Scan look"))
+                        SegmentedSwitch(options: FilmEdgeScan.allCases,
+                                        selection: Binding(get: { controlEdit.filmEdge.scanLook }, set: { choice in
+                                            session.change { $0.filmEdge.chooseScan(choice) }
+                                        }),
+                                        title: { $0.title }, height: 30, track: Theme.card, personalizeWalk: "scan")
+                            .accessibilityIdentifier("filmlab.personalize.edge.scan")
+                            .id("filmlab.personalize.walk.scan")
+                    }
+                }
+                if edge.format.isCine, edge.format.acrossMM > edge.format.alongMM {
+                    Text(L("Movie film runs top to bottom."))
+                        .font(Theme.Font.ui(11.5)).foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if canPlace {
+                    Button { router.show(appliesFilm ? .crop(frame.id) : .filmEdge(frame.id, .frame)) } label: {
+                        Label(L("Move the picture"), systemImage: "crop").font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Theme.card, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("filmlab.personalize.edge.framing")
                 }
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("filmlab.personalize.edge.direction")
     }
 
-    private func directionCard(_ orientation: FilmEdgeOrientation, width side: CGFloat) -> some View {
-        let on = edge.turn % 2 == (orientation == .across ? 0 : 1)
-        let title = orientation == .across ? L("Across") : L("Upright")
-        let edit = Self.oriented(variant(edge.format), to: orientation,
+    private func rowLabel(_ text: String) -> some View {
+        Text(text).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1).fixedSize()
+    }
+
+    /// The way the film lies, as 横放 / 竖放 set it: the same cut the format cards draw (`oriented`).
+    private func turnFilm(_ orientation: FilmEdgeOrientation) {
+        let next = Self.oriented(variant(edge.format), to: orientation,
                                  source: CGSize(width: frame.originalSize.width, height: frame.originalSize.height))
-        return Button {
-            guard edge.orientation != orientation || edge.turn != edit.filmEdge.turn else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                session.change { $0.filmEdge = edit.filmEdge }
-            }
-        } label: {
-            FilmLabEdgeCardFace(preview: preview(edit, in: CGSize(width: side - 12, height: 60), selected: on),
-                                width: side, selected: on, title: title, detail: nil)
-                .equatable()
+        guard edge.orientation != orientation || edge.turn != next.filmEdge.turn else { return }
+        withAnimation(.easeOut(duration: 0.18)) {
+            session.change { $0.filmEdge = next.filmEdge }
         }
-        .buttonStyle(PressStyle())
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(on ? .isSelected : [])
-        .accessibilityIdentifier("filmlab.personalize.edge.direction." + orientation.rawValue)
     }
 
     /// The preview and the tap use the same cut: retain a placement only while it fits the turned gate.
@@ -336,39 +440,25 @@ struct FilmLabEdgeSection: View, Equatable {
         return e
     }
 
-    // MARK: framing in both modes, the tools in 专业版
+    // MARK: the tools in 专业版
 
     private var detailsShown: Bool { moreShown || FilmLabPersonalizeCheck.open == .edgeDetail }
 
-    private var more: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                if pro {
-                    Button { withAnimation(FilmLabSectionMotion.animation(reduce)) { moreShown.toggle() } } label: {
-                        HStack(spacing: 5) {
-                            FilmLabFoldChevron(open: detailsShown).font(Theme.Font.ui(9.5, .bold))
-                            Text(L("More details")).font(Theme.Font.ui(12.5, .medium))
-                        }
-                        .foregroundStyle(Theme.secondaryText)
-                        .frame(height: 26)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("filmlab.personalize.edge.more")
+    /// 专业版's 更多细节: the five edge tools, folded under 这台相机.
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(FilmLabSectionMotion.animation(reduce)) { moreShown.toggle() } } label: {
+                HStack(spacing: 5) {
+                    FilmLabFoldChevron(open: detailsShown).font(Theme.Font.ui(9.5, .bold))
+                    Text(L("More details")).font(Theme.Font.ui(12.5, .medium))
                 }
-                if canPlace {
-                    Spacer(minLength: 0)
-                    Button { router.show(appliesFilm ? .crop(frame.id) : .filmEdge(frame.id, .frame)) } label: {
-                        Label(L("Move the picture"), systemImage: "crop").font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text)
-                            .padding(.horizontal, 10).frame(height: 26)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("filmlab.personalize.edge.framing")
-                }
+                .foregroundStyle(Theme.secondaryText)
+                .frame(height: 26)
+                .contentShape(Rectangle())
             }
-            FilmLabFoldBody(open: pro && detailsShown) {
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("filmlab.personalize.edge.more")
+            FilmLabFoldBody(open: detailsShown) {
                 FilmLabStagedRow(order: FilmLabColumnMount.formatRows + 5,
                                  height: CGFloat(EdgeTool.allCases.count) * (132 + Theme.Metric.rule)) {
                     EdgeStepPanel(film: model.filmEdge(for: frame, edit: edit, forcing: true),
@@ -381,7 +471,7 @@ struct FilmLabEdgeSection: View, Equatable {
                 .padding(.top, 6)
             }
         }
-        .filmLabFoldAnimation(value: pro && detailsShown)
+        .filmLabFoldAnimation(value: detailsShown)
     }
 
     // MARK: acts
@@ -440,6 +530,18 @@ struct FilmLabEdgeSection: View, Equatable {
         if !format.draws(e.dateBack.style), let face = DateBackFace.offered.first(where: format.draws) {
             e.dateBack.style = face
         }
+    }
+}
+
+/// A part of 画幅's list that is not the chosen row: it fades with the unfolding, and takes no press while it folds away.
+private struct FilmLabBesideRow: ViewModifier {
+    let shown: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    func body(content: Content) -> some View {
+        content.opacity(Double(min(1, max(0, shown))))
+            .allowsHitTesting(shown > 0)
+            // `FilmLabRowFold` clears its content's animations (its rows must not move on their own): this one is its own.
+            .animation(FilmLabSectionMotion.animation(reduce), value: shown)
     }
 }
 

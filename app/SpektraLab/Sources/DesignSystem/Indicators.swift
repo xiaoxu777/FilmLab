@@ -114,6 +114,16 @@ struct SpkToggle: View {
     }
 }
 
+extension View {
+    /// A row whose one control is its switch: a click anywhere on the row flips it, as the switch does (2026-12-26:
+    /// only the 34 pt switch took a click on a row as wide as the column). The switch keeps its own clicks — a child's
+    /// gesture comes before its row's — so one click is one flip. Not for a row with a second thing to do (a fold, a
+    /// help button), and not for a switch that is a consent.
+    func switchRow(_ isOn: Binding<Bool>, enabled: Bool = true) -> some View {
+        contentShape(Rectangle()).onTapGesture { if enabled { isOn.wrappedValue.toggle() } }
+    }
+}
+
 /// `tick_box`: the desktop's checkbox at a finger's size. Accent when on (it
 /// is state), an outline when off.
 struct TickBox: View {

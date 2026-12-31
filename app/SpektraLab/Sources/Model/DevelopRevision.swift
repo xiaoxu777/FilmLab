@@ -85,10 +85,18 @@ extension DevelopRevision {
     /// two more things no person sets left aside — the RAW decode's provenance (`rawExposureFacts`, "readback, not
     /// a hand edit", `OpenFrameSession.readRawExposure`) and a placement still owed its Fit (`placementNeedsFit`,
     /// set by the page when it opens on pull-backs an engine never solved).
+    ///
+    /// And on a double exposure, the film's long edge where the frame's shape says it (`FilmParams.heldToItsPhoto`): the
+    /// shape is its photographs' as they are cut now, so one of them cropped by itself moves the number under an edit
+    /// nobody touched (`AppServices.layDoubleAgain`). A photograph's own size is its file's, and there the number moves
+    /// with a control or not at all.
     func isSameEdit(as other: DevelopRevision) -> Bool {
         var theirs = other.keepingReports(from: self)
         theirs.edit.rawExposureFacts = edit.rawExposureFacts
         theirs.edit.placementNeedsFit = edit.placementNeedsFit
+        if double != nil, let frame = edit.params.heldFrame, theirs.edit.params.heldFrame?.id == frame.id {
+            theirs.edit.params.filmFormatMM = edit.params.filmFormatMM
+        }
         return theirs == self
     }
 }

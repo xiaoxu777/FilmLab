@@ -683,6 +683,7 @@ final class MacImportSession {
                 if copyTo == nil { counter.advance(r.added, skipped: r.existing) }
                 out.chunks += 1
                 out.added += r.added
+                FilmLabJPEGNotice.shared.imported(min(r.added, FilmLabJPEG.count(items.map(\.url))))
                 FilmLabImportProbe.shared?.chunkAdded(r)
                 out.existing += r.existing
                 out.album = out.album ?? r.album

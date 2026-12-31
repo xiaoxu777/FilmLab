@@ -34,6 +34,8 @@ what holds in `app/SpektraLab` today; the window's layout and metrics are `desig
 | a round or capsule button, a close button, a word that is a button | `RoundButton`, `CapsuleButton`, `CloseButton`, `TextButton` |
 | a chip, a row of chips with one on, tabs | `Chip`, `ChipRow`, `TabStrip` |
 | a segmented choice | `SegmentedSwitch` |
+| 导出's list of choices, one on (both editions) | `FilmLabExportList`, `FilmLabExportListRow`: one mark that slides to the row, what is under it in a `FilmLabFold` |
+| a row whose one control is its switch | `View.switchRow(_:)`: the whole row flips it |
 | a slider with its editable number | `ValueSlider`: fixed track, moving knob, Capture One's row. Never a scale that slides under a fixed mark |
 | a ruler, the Film Exposure dial | `TickRuler`, `RulerRow` |
 | the Latitude card | `LatitudePlot`, `LatitudeCard`; its reading is `LatitudeReadout` (`Engine/SceneLatitude.swift`) |
@@ -194,6 +196,22 @@ Their pages are `Features/FilmEdge`, their model `Sources/FilmEdge` and `Model/F
   File… and None; the whole menu is made as it opens, from the state then (`tools/lens_check.sh` measures it). The
   section's ↺ and its at-rest dot include 镜头校正 (on, automatic, 100, 0, hidden: `OpenFrameSession.lensRest`). The
   database's own page is Settings › Develop › Lens Profiles (`MacSettingsDevelop`, over `LensLibrary`).
+- **A JPEG** (`FilmLabJPEG.swift`, the owner, 2026-12-27) has no film: its frame is made with the film off and locked
+  (`FrameEdit.filmLocked`). 冲洗 shows `FilmLabJPEGNote` in place of 胶片, 相纸, 解码 and 颗粒 (普通版 has 二级调色's basic tools
+  under it), 二级调色 has no 颗粒·光晕, and 片边 goes round the picture as it is. An import that brought JPEGs says so once it
+  is over. A JPEG whose frame is older than the rule keeps its film.
+  No JPEG goes into 合成 (2026-12-28, `LibraryFrame.mayCombine`): the menu says why, the pickers leave it out and say so; a
+  piece already made with one stays. `tools/jpeg_rule_check.sh`.
+- **胶片对比 (Compare Films) lies over the picture, beside the film strip it is opened from** (the owner,
+  2026-12-21; rules in `Services/StockPreviewCompare.swift`, the page in `Features/Develop/StockCompareStage.swift`). Two
+  to four films are put in with a film card's ＋ or its right-click menu, numbered in the order they went in; the film
+  header's button opens it. Three views, the person's to switch: Side by Side (the grid that shows each picture largest),
+  Split (two films, a line to drag) and One by One (1–4, ← →). Its pictures are the strip's `.compare` cards
+  (`StockPreviews`, 1,600 px, whole): nothing of its own is rendered. Use This loads the film as the card's tap does.
+  It closes with Esc, Done, another step or page, the film turned off, or under two films; another frame keeps it open.
+  Zoomed past the card's 1,600 px (up to 8×), a tile shows its film's render at full size as the canvas does past its
+  preview (`FullView` with the candidate's edit, `StockCompareFull`; its files pinned while shown) — not for a
+  photograph with a film edge, whose full render is another picture than its card.
 
 ### Black and white on the pages (2026-10-09)
 

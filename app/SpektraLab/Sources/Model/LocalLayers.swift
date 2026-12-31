@@ -403,7 +403,7 @@ struct BrushStroke: Codable, Equatable, Hashable, Sendable {
     var unpacked: [MaskPoint] { Self.unpack(points) }
 }
 
-/// 主体, 人 n, 全部人物 (RFC-052 §5, §9): an immutable 8-bit picture in S, named by `MaskPart.asset`, and how it was
+/// 主体, 人 n, 全部人物, 天空 (RFC-052 §5, §9): an immutable 8-bit picture in S, named by `MaskPart.asset`, and how it was
 /// made. 背景 is the same asset with `invert` set: c_bg = 1 − c_subject from one picture, so the two never overlap
 /// and never leave a gap (RFC-052 §4.2). Found in M1 (`SubjectFinder`); the type's place is kept here so a record
 /// that holds one reads, and the baker can bake one from a picture it is handed (`MaskBaker.FoundPicture`).
@@ -415,6 +415,8 @@ struct FoundMask: Codable, Equatable, Hashable, Sendable {
     }
     enum What: String, Codable, CaseIterable, Sendable {
         case subject = "subject", person = "person", people = "people"
+        /// 天空 (2026-12-21): an edit that holds one is read by this build and later ones only.
+        case sky = "sky"
     }
     var what: What = .subject
     /// Which person, for `.person`; 0 otherwise.

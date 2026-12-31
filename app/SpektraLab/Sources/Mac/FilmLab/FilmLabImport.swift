@@ -147,6 +147,10 @@ final class FilmLabImport {
                 recordProject(source.id, folder: url, copies: copies)
             }
             if imported != nil, previous.contains(source.id) { await store.synchronize(source.id) }
+            if let copies { FilmLabJPEGNotice.shared.imported(copies.keys.count(where: FilmLabJPEG.isOne)) }
+            else if !previous.contains(source.id), source.kind == .folder {
+                FilmLabJPEGNotice.shared.imported(await Task.detached { FilmLabJPEG.count(FilmLabCopier.pictures(under: url)) }.value)
+            }
             if MacShellPath.develop(router.path) != nil { router.toLibrary() }
             done()
             FilmLabHome.shared.hideHome()
@@ -283,6 +287,7 @@ final class FilmLabImport {
             if source.kind == .folder {
                 await copyItems(items, into: url, run: current) { folder, _, _, receipts in
                     if !receipts.isEmpty { self.recordProject(source.id, folder: folder, copies: receipts) }
+                    FilmLabJPEGNotice.shared.imported(receipts.keys.count(where: FilmLabJPEG.isOne))
                     ProjectCovers.shared.forget(source)
                     await store.synchronize(source.id)
                 }
@@ -307,6 +312,7 @@ final class FilmLabImport {
                                                         copyIntoLibrary: copy, album: album)
                     album = album ?? r.album
                     added += r.added
+                    if r.added > 0 { FilmLabJPEGNotice.shared.imported(FilmLabJPEG.count([file])) }
                     existing += r.existing
                     counter.advance(r.added, skipped: r.existing)
                     if let reason = r.failed.values.first { current.problem = reason; break }

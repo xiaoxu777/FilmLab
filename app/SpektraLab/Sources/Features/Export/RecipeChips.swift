@@ -48,9 +48,10 @@ struct RecipeChips: View {
     var wraps = false
     /// FilmLab 暗房 (design A): the 导出 column's chips, the size of 冲洗's film-shelf chips.
     var small = false
-    /// FilmLab 暗房 (the owner, 2026-11-24: "用户不会去看这些小方块"): each recipe a card that says what it is for — the
-    /// 导出 column's main choice. Saving the settings as a new recipe is a quiet line under the cards.
-    var cards = false
+    /// FilmLab 暗房 (the owner, 2026-11-24: "用户不会去看这些小方块"): each recipe says what it is for — 专业版's 导出
+    /// column's main choice. Rows of the one list 普通版's places are (`FilmLabExportList`; the owner, 2026-12-26: 「你 pro
+    /// 的界面也没改」 — they were still the boxed cards 普通版 had left). Saving the settings as a new recipe is its last row.
+    var list = false
 
     @Environment(ExportRecipeStore.self) private var store
     @State private var naming: Naming?
@@ -64,7 +65,7 @@ struct RecipeChips: View {
 
     var body: some View {
         Group {
-            if cards { cardList } else if wraps { wrapped } else { scrolled }
+            if list { recipeList } else if wraps { wrapped } else { scrolled }
         }
         .alert(naming == .new ? L("New Recipe") : L("Rename Recipe"), isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
             TextField(recipe.builtName, text: $name)
@@ -77,72 +78,55 @@ struct RecipeChips: View {
         }
     }
 
-    /// The 导出 column's cards: one a recipe, the one in use raised with the white frame and its radio lit.
-    private var cardList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(store.recipes) { saved in
-                card(saved, on: saved.id == recipe.id)
-                    .contextMenu { menu(saved) }
-            }
-            HStack(spacing: 12) {
-                Button {
-                    name = ""
-                    naming = .new
-                } label: {
-                    Label(L("Save as a New Preset…"), systemImage: "plus")
-                        .font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.secondaryText)
-                        .contentShape(Rectangle())
+    /// Taller than 普通版's rows by the line that says what the recipe is for.
+    static let pitch: CGFloat = 54
+
+    /// The 导出 column's list: a recipe a row — its name, what it is for, and at the row's end what the name does not
+    /// already say of the file. A right click renames, saves into or deletes one, as on the cards.
+    private var recipeList: some View {
+        let saved = store.recipes
+        let chosen = saved.firstIndex { $0.id == recipe.id }
+        // The recipe being worked from, while the settings have moved from what it holds.
+        let moved = store.recipe(recipe.id).flatMap { $0.sameSettings(as: recipe) ? nil : $0 }
+        return FilmLabExportList(pitch: Self.pitch, chosen: chosen) {
+            ForEach(Array(saved.enumerated()), id: \.element.id) { i, r in
+                let use = Self.use(of: r)
+                FilmLabExportListRow(title: r.name, note: use.words, details: Self.unsaid(of: r), on: i == chosen,
+                                     rule: i > 0 && i != chosen && i - 1 != chosen, pitch: Self.pitch,
+                                     action: { withAnimation(.easeOut(duration: 0.15)) { recipe = admit(r) } }) {
+                    Image(systemName: use.symbol).font(Theme.Font.ui(14.5, .medium))
                 }
-                .buttonStyle(.plain)
+                .contextMenu { menu(r) }
+                .accessibilityIdentifier("filmlab.export.preset")
+            }
+            HStack(spacing: 0) {
+                FilmLabExportListRow(title: L("Save as a New Preset…"), on: false, rule: false, pitch: 42,
+                                     action: { name = ""; naming = .new }) {
+                    Image(systemName: "plus").font(Theme.Font.ui(13, .medium))
+                }
                 .accessibilityHint(L("Saves these settings under a name"))
-                Spacer(minLength: 0)
-                if let kept = store.recipe(recipe.id), !kept.sameSettings(as: recipe) {
+                if let moved {
                     Button(L("Save Changes")) {
-                        store.update(kept.id, with: recipe)
-                        if let now = store.recipe(kept.id) { recipe = now }
+                        store.update(moved.id, with: recipe)
+                        if let now = store.recipe(moved.id) { recipe = now }
                     }
                     .buttonStyle(.plain)
-                    .font(Theme.Font.ui(12, .semibold)).foregroundStyle(Theme.accent)
+                    .font(Theme.Font.ui(12.5, .semibold)).foregroundStyle(Theme.accent)
+                    .fixedSize().padding(.horizontal, 14).frame(height: 42).contentShape(Rectangle())
+                    .transition(.opacity)
                 }
             }
-            .padding(.top, 4)
-            .padding(.horizontal, 4)
+            // The line is the whole foot's, over 存储更改 too.
+            .overlay(alignment: .top) { FilmLabExportListRule(shown: chosen != saved.count - 1) }
+            .animation(.easeOut(duration: 0.18), value: moved != nil)
+            .transaction { $0.disablesAnimations = false }
         }
-        .padding(.horizontal, 12)
     }
 
-    private func card(_ saved: ExportRecipe, on: Bool) -> some View {
-        let use = Self.use(of: saved)
-        return Button {
-            withAnimation(.easeOut(duration: 0.15)) { recipe = admit(saved) }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: use.symbol)
-                    .font(Theme.Font.ui(15, .medium))
-                    .foregroundStyle(on ? Theme.accent : Theme.secondaryText)
-                    .frame(width: 34, height: 34)
-                    .background(on ? Theme.background : Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(saved.name).font(Theme.Font.ui(13.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                    Text(use.words).font(Theme.Font.ui(12)).foregroundStyle(Theme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(FilmLabExportRecipe.specs(saved)).font(Theme.Font.ui(11)).monospacedDigit().foregroundStyle(Theme.dim)
-                        .lineLimit(1).minimumScaleFactor(0.85)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                FilmLabRadioMark(on: on)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(on ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(on ? Theme.selectionFrame : Theme.rule, lineWidth: on ? 1.5 : 1))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle(scale: 0.99))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
-        .accessibilityIdentifier("filmlab.export.preset")
+    /// What a recipe makes, less what its name says: 全尺寸, 画质 95 beside "JPEG · sRGB"; all of it beside a name of
+    /// the person's own.
+    static func unsaid(of r: ExportRecipe) -> [String] {
+        FilmLabExportRecipe.specs(r).components(separatedBy: Fmt.dot).filter { !r.name.contains($0) }
     }
 
     /// What a recipe is for, in a line, from what it makes: its container and its colour space.

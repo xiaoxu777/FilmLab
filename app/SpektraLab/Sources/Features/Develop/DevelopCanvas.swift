@@ -237,7 +237,7 @@ struct DevelopCanvas: View {
                                width: size.width, height: size.height)
             #if DEBUG
             // The page's canvas as drawn, for the transitions case's state-leak rows (`MacTransitionsCheck.leaks`).
-            let _ = allowsOriginalHold ? (Self.probe = Probe(frame: frame.id, zoom: zoom, offset: offset, stamp: developed?.stamp)) : ()
+            let _ = allowsOriginalHold ? (Self.probe = Probe(frame: frame.id, zoom: zoom, offset: offset, stamp: developed?.stamp, shown: shown)) : ()
             #endif
             ZStack {
                 Theme.well
@@ -337,8 +337,14 @@ struct DevelopCanvas: View {
             .onReceive(NotificationCenter.default.publisher(for: MacDriver.zoomHundred)) { note in
                 changeZoom(to: (note.object as? Bool) == true ? hundred : 1, fit: fit, area: area, hundred: hundred)
             }
+            #endif
+            #if DEBUG || targetEnvironment(macCatalyst)
             // The transitions case's pan (`MacTransitionsCheck.leaks`): the picture moved by this much, as a drag leaves it.
+            // A Release check copy's perf tour moves it the same way (`pan`); nothing else posts this.
             .onReceive(NotificationCenter.default.publisher(for: Self.checkPan)) { note in
+                #if !DEBUG
+                guard FilmLabPerfTour.enabled else { return }
+                #endif
                 if let by = note.object as? CGSize {
                     offset = clamped(CGSize(width: offset.width + by.width, height: offset.height + by.height), zoom: zoom, fit: fit, area: area)
                 }
@@ -481,6 +487,7 @@ struct DevelopCanvas: View {
                 withAnimation(.easeOut(duration: 0.2)) { offset = clamped(offset, zoom: zoom, fit: f, area: now) }
             }
             #if DEBUG
+            .background { GeometryReader { g in let _ = allowsOriginalHold ? (Self.probePlace = CheckPlace(g)) : (); Color.clear } }
             .onAppear {
                 let long = CGFloat(frame.previewDevelopLongEdge(edit)), fitLong = max(fit.width, fit.height)
                 NSLog("[canvas] fit %.0fx%.0f pt, %.2f px/pt (UIKit says %.2f): preview %.0f px, decoded at %.0f, the full render past %.2fx (read at UIKit's scale: %.2fx)",
@@ -1036,11 +1043,28 @@ struct DevelopCanvas: View {
 #if DEBUG
 extension DevelopCanvas {
     /// The page's canvas as last drawn: its frame, zoom, pan and the develop it was handed (`MacTransitionsCheck.leaks`).
-    struct Probe { var frame: UUID; var zoom: CGFloat; var offset: CGSize; var stamp: String? }
+    /// `shown`: the picture's rectangle in the canvas (`MacEdgeCropCheck` finds it in the window).
+    struct Probe { var frame: UUID; var zoom: CGFloat; var offset: CGSize; var stamp: String?; var shown: CGRect }
     @MainActor static var probe: Probe?
-    static let checkPan = Notification.Name("spk.check.pan")
+    /// Where the canvas is in the window.
+    @MainActor static var probePlace = CheckPlace()
+}
+/// A view's place in the window, for a check that cuts what it draws out of the window: the interface's own scale
+/// (`InterfaceScale`) is between the two, so a view's points are not the window's.
+struct CheckPlace {
+    var frame = CGRect.zero, size = CGSize.zero
+    init() {}
+    init(_ g: GeometryProxy) { frame = g.frame(in: .global); size = g.size }
+    func window(_ r: CGRect) -> CGRect {
+        let kx = frame.width / max(size.width, 1), ky = frame.height / max(size.height, 1)
+        return CGRect(x: frame.minX + r.minX * kx, y: frame.minY + r.minY * ky, width: r.width * kx, height: r.height * ky)
+    }
 }
 #endif
+extension DevelopCanvas {
+    /// A check's move of the picture (`MacTransitionsCheck.leaks`, the perf tour's `pan`).
+    static let checkPan = Notification.Name("spk.check.pan")
+}
 
 /// A half-frame pair on the develop page's picture: where each of its frames
 /// is, which layer is picked, and what a touch picks (design/pair v2).

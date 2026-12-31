@@ -1,11 +1,11 @@
-//  LayerSheets.swift — what the 图层 panel puts over the page: the sheet that asks for a photograph, the
+//  LayerSheets.swift — what the 蒙版 page and a composite's pictures put over the develop page: the sheet that asks for a photograph, the
 //  refusal an export of an unfilled piece gets, and one exposure shown alone on the canvas
 //  (design/layers/LAYERS-SPEC.md §6.3, §6.5, §6.6; the UX review's R9, R10).
 
 import SwiftUI
 
 extension View {
-    /// The 图层 panel's sheet and alert for this page's frame (`LayersStage.asking`, `.refused`).
+    /// The sheet and the alert for this page's frame (`LayersStage.asking`, `.refused`).
     func layerSheets(session: OpenFrameSession, frame: LibraryFrame) -> some View {
         modifier(LayerSheets(session: session, frame: frame))
     }
@@ -49,7 +49,7 @@ struct LayerSheets: ViewModifier {
                            marked: Set(HalfFramePair.Side.allCases.compactMap { pair[$0]?.frame }), markedText: L("In this pair"),
                            confirm: pair[side] == nil ? L("Add") : L("Replace"),
                            close: { stage.asking = nil }) { chosen in
-                if let photo = library.frame(chosen), !photo.isComposite {
+                if let photo = library.frame(chosen), photo.mayCombine {
                     model.changePair(frame.id) { piece, look in
                         piece.fill(side, with: PairStart.hole(for: photo), look: &look.params)
                     }

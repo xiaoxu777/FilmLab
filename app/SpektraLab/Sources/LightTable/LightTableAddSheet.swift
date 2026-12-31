@@ -31,7 +31,7 @@ struct LightTableAddSheet: View {
     @Environment(FrameCatalog.self) private var library
     @Environment(\.dismiss) private var dismiss
     /// The Library's own sort (its `···` menu).
-    @AppStorage(FrameCatalog.oldestFirstKey) private var oldestFirst = false
+    @KeptSetting(FrameCatalog.oldestFirstKey) private var oldestFirst = false
     @State private var picked: Set<UUID> = []
 
     /// The days the sheet lists. only the frames the

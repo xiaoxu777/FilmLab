@@ -342,8 +342,15 @@ enum FilmEdgeFormat: String, CaseIterable, Identifiable, Codable, Sendable {
     var drawsAnyDate: Bool { DateBackFace.allCases.contains(where: draws) }
 
     /// **Why the edge print's rows mean nothing on this format**, for the page to say beside them: a cine film
-    /// prints no name and no numbers; nil where the rows are live.
-    var edgePrintReason: String? { isCine ? L("No edge text is printed on cine film.") : nil }
+    /// prints no name and no frame numbers; nil where the rows are live. 70mm 巨幕 (15-perf) does carry print since
+    /// 2026-12-27 -- Kodak's edge code, its key numbers and frame-reference markers (the engine's, API-SPEC §24.1)
+    /// -- and still no frame number, so its line says that; every other cine gauge is drawn bare.
+    var edgePrintReason: String? {
+        switch self {
+        case .cine65x15: L("15-perf 70mm film carries Kodak’s edge code, not frame numbers.")
+        default: isCine ? L("No edge text is printed on cine film.") : nil
+        }
+    }
 
     /// Where the holes lie, for the turn's line on a film with no name on it: a one-row gauge's
     /// row is on its film's t-low edge (Super 8: on top at turn 0, on the right at 1 -- "the picture's right on a film
@@ -518,7 +525,9 @@ enum FilmEdgeScan: String, CaseIterable, Codable, Identifiable, Sendable {
     var look: Look { Self.looks[self]! }
     /// Also names the host's finishing algorithm: a stored full render must never receive it twice,
     /// or stand in for a render made with another table/algorithm revision.
-    var finishKey: String { "scan-v2-\(rawValue)-\(look.lift)-\(look.noise)-\(look.glow)-\(look.softnessDivisor)" }
+    /// v3 (2026-12-26): another noise (`FilmEdgeScanFinish.cellNoise`). Clean has none, so its pictures are the same
+    /// ones and keep their key: a library of clean edges is not made again for nothing.
+    var finishKey: String { "scan-\(self == .clean ? "v2" : "v3")-\(rawValue)-\(look.lift)-\(look.noise)-\(look.glow)-\(look.softnessDivisor)" }
 }
 
 enum EdgeOnlyFit: String, Codable, CaseIterable, Sendable {

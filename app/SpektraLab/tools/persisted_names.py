@@ -645,7 +645,8 @@ EDIT_CORE = {"FrameEdit", "FilmParams", "Adjustments", "Geometry", "CropRect", "
 DEFAULTS_METHODS = r"(object|bool|integer|double|float|string|stringArray|array|dictionary|data|url|removeObject)"
 GET_RE = re.compile(r"([\w.()\[\]?!]*)\.%s\(\s*forKey:\s*" % DEFAULTS_METHODS)
 SET_RE = re.compile(r"([\w.()\[\]?!]*)\.set\(")
-WRAP_RE = re.compile(r"@(AppStorage|SceneStorage)\(\s*")
+# `@KeptSetting` (Sources/DesignSystem/KeptSetting.swift) keeps a key in the defaults as `@AppStorage` does.
+WRAP_RE = re.compile(r"@(AppStorage|SceneStorage|KeptSetting)\(\s*")
 NOT_DEFAULTS_RECV = re.compile(r"(cache|Cache|filter|Filter|layer|Layer|dict|Dict|json|object|info|userInfo|"
                                r"props|properties|values|archiver|coder|aDecoder|aCoder|keychain|window|app|"
                                r"event|panel|controller)$")
@@ -1143,7 +1144,7 @@ def analyse(root):
             v = st["value"]
             near = s.text[max(0, st["start"] - 300):st["end"] + 300]
             if v not in used and any(v.startswith(p) for p in prefixes) and re.fullmatch(r"[\w.\-]+", v) \
-                    and re.search(r"UserDefaults|forKey:|AppStorage|SceneStorage|defaults", near):
+                    and re.search(r"UserDefaults|forKey:|AppStorage|SceneStorage|KeptSetting|defaults", near):
                 literal_hits.append({"value": v, "file": s.rel, "line": s.line(st["start"])})
 
     # String enums with implicit raw values that the code turns into data (`X(rawValue:`, `X.y.rawValue`)

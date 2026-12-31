@@ -17,7 +17,7 @@ struct LibraryScreen: View {
     /// The import banner's `Change`: the pair the import developed with.
     @State private var changingImport = false
     /// The library's sort, kept on the device (`FrameCatalog.oldestFirstKey`).
-    @AppStorage(FrameCatalog.oldestFirstKey) private var oldestFirst = false
+    @KeptSetting(FrameCatalog.oldestFirstKey) private var oldestFirst = false
 
     /// The columns of a grid of the library's tiles (the light table's Add page, Pair With's picker).
     static let columns = Array(repeating: GridItem(.flexible(), spacing: Theme.Metric.gridGap),

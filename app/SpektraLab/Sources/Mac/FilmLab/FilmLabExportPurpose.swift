@@ -335,8 +335,13 @@ final class FilmLabExportPurposeUI {
 
 // MARK: - the cards
 
-/// 普通版's 用在哪儿: one card a place, the chosen one raised, with its preview and — where the place would crop a picture
-/// of this export — the three choices about it.
+/// 普通版's 用在哪儿: one list, a place a row, the chosen one marked, with its preview and — where the place would crop a
+/// picture of this export — the three choices about it unfolding under its row.
+///
+/// A list and not six cards (the owner, 2026-12-26, on the pass against "AI-looking" pages: six boxed cards each
+/// repeating "JPEG · 约 430 KB" pushed 四周加边, the watermark and 存储到 off the first screen). Every place here is
+/// a JPEG and the column's foot says so once, so a row's end holds only what differs: about how large the file is.
+/// Its rows, its mark and how they move are `FilmLabExportList`'s, 专业版's too.
 struct FilmLabExportPurposeCards: View {
     let frameIDs: [LibraryFrame.ID]
 
@@ -344,79 +349,73 @@ struct FilmLabExportPurposeCards: View {
 
     private var ui: FilmLabExportPurposeUI { .shared }
 
+    /// 34 at first, and too thin (the owner, 2026-12-26: 「我觉得这个太窄了」).
+    static let pitch: CGFloat = 44
+
+    /// A row's press. The animation is for what stands outside this column's folds (the foot, the preview); the list
+    /// moves by its own values (`FilmLabExportList`).
+    static func choose(_ kind: FilmLabExportPurpose.Kind) {
+        guard FilmLabExportPurposeUI.shared.kind != kind else { return }
+        withAnimation(.easeOut(duration: 0.18)) { FilmLabExportPurposeUI.shared.kind = kind }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(FilmLabExportPurpose.all) { p in
-                card(p, on: p.kind == ui.kind)
+        let places = FilmLabExportPurpose.all
+        let chosen = places.firstIndex { $0.kind == ui.kind } ?? 0
+        // Worked out for the chosen place, and for one still folding away; never for a row with nothing under it.
+        let crop = FilmLabExportPurposeUI.cropped(frameIDs, by: places[chosen], model: model)
+        FilmLabExportList(pitch: Self.pitch, chosen: chosen,
+                          unfolded: places[chosen].isSocial ? Self.block(crops: crop != nil) : 0) {
+            ForEach(Array(places.enumerated()), id: \.element.id) { i, p in
+                FilmLabExportListRow(title: p.name, tag: p.tag, details: Self.size(of: p.specs(frameIDs: frameIDs, model: model)),
+                                     on: i == chosen, rule: i > 0 && i != chosen && i - 1 != chosen, pitch: Self.pitch,
+                                     action: { Self.choose(p.kind) }) {
+                    FilmLabExportPurposeGlyph(kind: p.kind, on: i == chosen)
+                }
+                .accessibilityIdentifier("filmlab.export.purpose." + p.id)
+                if p.isSocial {
+                    FilmLabFold(open: i == chosen) {
+                        under(p, crop: i == chosen ? crop : FilmLabExportPurposeUI.cropped(frameIDs, by: p, model: model))
+                    }
+                }
             }
         }
-        .padding(.horizontal, 12)
         .task { ui.walkIfAsked() }
     }
 
-    private func card(_ p: FilmLabExportPurpose, on: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.18)) { ui.kind = p.kind }
-            } label: {
-                HStack(spacing: 12) {
-                    FilmLabExportPurposeGlyph(kind: p.kind, on: on)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            Text(p.name).font(Theme.Font.ui(15, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                            if let tag = p.tag {
-                                Text(tag).font(Theme.Font.ui(12, .medium)).foregroundStyle(on ? Theme.accent : Theme.secondaryText).lineLimit(1)
-                            }
-                        }
-                        Text(p.specs(frameIDs: frameIDs, model: model)).font(Theme.Font.ui(11)).monospacedDigit().foregroundStyle(Theme.dim)
-                            .lineLimit(1).minimumScaleFactor(0.85)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    FilmLabRadioMark(on: on)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressStyle(scale: 0.99))
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
-            .accessibilityIdentifier("filmlab.export.purpose." + p.id)
-            if on, p.isSocial { chosen(p) }
-        }
-        .background(on ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(on ? Theme.selectionFrame : Theme.rule, lineWidth: on ? 1.5 : 1))
+    /// "JPEG  ·  约 430 KB" as a row says it: "约 430 KB" ("3 张约 1.2 MB" for a batch). Where no size is known the
+    /// summary is the format alone, and the row says nothing.
+    static func size(of specs: String) -> [String] {
+        let parts = specs.components(separatedBy: Fmt.dot)
+        return parts.count > 1 ? [parts[parts.count - 1]] : []
+    }
+
+    /// The parts under a chosen row, and the height they come to: told to the list, so its mark covers them exactly
+    /// while they unfold (`under` is laid out to the same figures).
+    private enum Under {
+        static let tag: CGFloat = 22, borders: CGFloat = 30, preview: CGFloat = 34
+        static let gap: CGFloat = 10, top: CGFloat = 2, foot: CGFloat = 14
+    }
+    private static func block(crops: Bool) -> CGFloat {
+        Under.top + (crops ? Under.tag + Under.gap + Under.borders + Under.gap : 0) + Under.preview + Under.foot
     }
 
     /// Under the chosen place's name: what it would crop and the three choices, then 预览效果.
-    @ViewBuilder private func chosen(_ p: FilmLabExportPurpose) -> some View {
+    private func under(_ p: FilmLabExportPurpose, crop: (count: Int, how: FilmLabExportPurpose.Cropped)?) -> some View {
         @Bindable var ui = ui
-        VStack(alignment: .leading, spacing: 8) {
-            if let c = FilmLabExportPurposeUI.cropped(frameIDs, by: p, model: model) {
-                cropTag(c, place: p.name)
+        return VStack(alignment: .leading, spacing: Under.gap) {
+            if let crop {
+                cropTag(crop, place: p.name)
                 FilmLabExportBorderSwitch(selection: $ui.border)
                     .accessibilityIdentifier("filmlab.export.purpose.border")
             }
-            Button {
-                ui.previewing.toggle() // the preview owns the move and retains the phone through its return
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: ui.previewing ? "photo" : "iphone").font(Theme.Font.ui(13, .medium))
-                    Text(ui.previewing ? L("Back to the Photo") : L("Preview the Post")).font(Theme.Font.ui(13, .semibold))
-                }
-                .foregroundStyle(ui.previewing ? Theme.onSelection : Theme.text)
-                .frame(maxWidth: .infinity)
-                .frame(height: 32)
-                .background(ui.previewing ? Theme.selection : Theme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.rule, lineWidth: ui.previewing ? 0 : 1))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressStyle(scale: 0.99))
-            .accessibilityIdentifier("filmlab.export.purpose.preview")
+            FilmLabExportPreviewButton()
+                .frame(height: Under.preview)
+                .accessibilityIdentifier("filmlab.export.purpose.preview")
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+        .padding(.horizontal, FilmLabExportListRow<EmptyView>.margin)
+        .padding(.top, Under.top)
+        .frame(height: Self.block(crops: crop != nil), alignment: .top)
     }
 
     private func cropTag(_ c: (count: Int, how: FilmLabExportPurpose.Cropped), place: String) -> some View {
@@ -447,10 +446,40 @@ struct FilmLabExportPurposeCards: View {
     }
 }
 
+/// 预览效果, and 返回照片 while the viewer shows the place's mock-up.
+private struct FilmLabExportPreviewButton: View {
+    private var ui: FilmLabExportPurposeUI { .shared }
+    @State private var hovering = false
+
+    var body: some View {
+        let on = ui.previewing
+        Button {
+            ui.previewing.toggle() // the preview owns the move and retains the phone through its return
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: on ? "photo" : "iphone").font(Theme.Font.ui(13.5, .medium))
+                Text(on ? L("Back to the Photo") : L("Preview the Post")).font(Theme.Font.ui(13.5, .semibold))
+            }
+            .foregroundStyle(on ? Theme.onSelection : Theme.text)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(on ? Theme.selection : Theme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(hovering ? Theme.faint : Theme.rule, lineWidth: on ? 0 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FilmLabExportPressStyle(hovering: false, radius: 9))
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.15), value: on)
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .transaction { $0.disablesAnimations = false }
+    }
+}
+
 /// Measure every label in semibold so selecting a segment cannot move its neighbours.
 private struct FilmLabExportBorderSwitch: View {
     @Binding var selection: FilmLabExportBorder
     @Namespace private var thumb
+    @Environment(\.accessibilityReduceMotion) private var reduce
 
     var body: some View {
         let options = FilmLabExportBorder.allCases
@@ -475,7 +504,7 @@ private struct FilmLabExportBorderSwitch: View {
                         .background {
                             if on {
                                 Capsule().fill(Theme.selection).padding(2)
-                                    .matchedGeometryEffect(id: "thumb", in: thumb)
+                                    .matchedGeometryEffect(id: "thumb", in: thumb, properties: FilmLabSpring.reduced(reduce) ? [] : .frame)
                             }
                         }
                         .contentShape(Rectangle())
@@ -487,6 +516,10 @@ private struct FilmLabExportBorderSwitch: View {
                 }
             }
             .background(Capsule().fill(Theme.background))
+            // By its own value: the section's fold clears the press's `withAnimation` (`FilmLabExportList`), and the
+            // thumb jumped here where every other switch of the column slides.
+            .animation(FilmLabSpring.select(reduce: reduce), value: selection)
+            .transaction { $0.disablesAnimations = false }
         }
         .frame(height: 30)
     }
@@ -498,9 +531,9 @@ struct FilmLabExportPurposeGlyph: View {
     let on: Bool
 
     var body: some View {
-        let ink = on ? Theme.accent : Theme.secondaryText
+        // White when chosen, never the accent: a chosen row is selection, not state (PAGES.md §4.1).
+        let ink = on ? Theme.text : Theme.secondaryText
         ZStack {
-            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? Theme.background : Theme.card)
             switch kind {
             case .moments:
                 VStack(spacing: 2) {
@@ -525,13 +558,18 @@ struct FilmLabExportPurposeGlyph: View {
                     VStack(spacing: 2.5) { block(10, 8); block(10, 14) }
                 }
             case .friend:
-                Image(systemName: "paperplane").font(Theme.Font.ui(17, .medium))
+                // As large to the eye as the drawn glyphs above it (22 of the 40 pt square): at 17 the two symbols
+                // read a size smaller than the four they sit under.
+                Image(systemName: "paperplane").font(Theme.Font.ui(22, .medium))
             case .computer:
-                Image(systemName: "desktopcomputer").font(Theme.Font.ui(17, .medium))
+                Image(systemName: "desktopcomputer").font(Theme.Font.ui(21, .medium))
             }
         }
         .foregroundStyle(ink)
+        // Drawn on a 40 pt square and shown at 22, a row's glyph (the cards' plate is gone with the cards).
         .frame(width: 40, height: 40)
+        .scaleEffect(0.55)
+        .frame(width: 22, height: 22)
         .accessibilityHidden(true)
     }
 

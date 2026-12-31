@@ -71,7 +71,7 @@ extension View {
 /// agree on its room (at 150 % the room of a window 1/1.5 the size).
 private struct FollowsWindow: ViewModifier {
     let shape: WindowShape
-    @AppStorage(InterfaceScale.key) private var scale = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var scale = InterfaceScale.standard.rawValue
     @State private var whole: CGSize = .zero
     /// The window's top inset as the window gives it (41 pt on a windowed Mac window, 0 in full
     /// screen), kept so a change of interface scale re-divides it as it re-divides `whole`.

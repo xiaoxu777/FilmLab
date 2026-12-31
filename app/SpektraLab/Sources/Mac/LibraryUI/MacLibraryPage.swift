@@ -287,10 +287,12 @@ struct MacLibraryPage: View {
                 let chosen = rows.filter { browser.selection.contains($0.id) }
                 actions.removeFromSpektraLab(chosen, frames: Set(chosen.compactMap { $0.develop?.frameID }), store: MacLibraryUI.store(model))
             }
-            // Esc: while a field is being edited it ends that (the owner, 2026-10-26); otherwise it lets
-            // the selection go, as it always has.
+            // Esc: while a field is being edited it ends that (the owner, 2026-10-26); while the viewer's loupe is out
+            // it puts that away (`MacLoupe`); otherwise it lets the selection go, as it always has.
             HiddenKeyEquivalent(title: L("Select None"), key: .escape, enabled: !typing) {
-                if browser.typing { MacKeyFocus.endEditing() } else { browser.selectNone() }
+                if browser.typing { MacKeyFocus.endEditing() }
+                else if MacLoupe.shared.isOpen { MacLoupe.shared.close() }
+                else { browser.selectNone() }
             }
             HiddenKeyEquivalent(title: L("Larger Thumbnails"), key: "+", modifiers: .command, enabled: !typing) { browser.resize(by: 1.25) }
             HiddenKeyEquivalent(title: L("Larger Thumbnails"), key: "=", modifiers: .command, enabled: !typing) { browser.resize(by: 1.25) }

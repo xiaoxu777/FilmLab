@@ -21,7 +21,8 @@ struct MacCombineItems: View {
     private var refusal: String? {
         guard (1...2).contains(chosen.count) else { return L("Choose one or two photographs") }
         let composite = chosen.contains { $0.kind == .pair || $0.develop.flatMap { library.frame($0.frameID) }?.isComposite == true }
-        return composite ? L("A pair or a double exposure cannot be combined again") : nil
+        if composite { return L("A pair or a double exposure cannot be combined again") }
+        return chosen.contains { FilmLabJPEG.barred($0.fileName) } ? L("A JPEG can't be combined") : nil
     }
 
     private func name(_ image: MacImage) -> String { (image.fileName as NSString).deletingPathExtension }
@@ -96,15 +97,18 @@ struct MacPhotoPicker: View {
     @State private var picked: MacImage.ID?
     @State private var working = false
 
-    private var rows: [MacImage] {
-        MacLibraryUI.store(model).images.filter { image in
+    /// What the piece can be made of, and whether JPEGs were left out of it.
+    private var offered: (rows: [MacImage], leavesOut: Bool) {
+        let photos = MacLibraryUI.store(model).images.filter { image in
             image.kind != .pair && image.develop.flatMap { library.frame($0.frameID) }?.isComposite != true
                 && !["spektradouble", "spektrapair"].contains(image.url.pathExtension.lowercased())
         }
+        let rows = photos.filter { !FilmLabJPEG.barred($0.fileName) }
+        return (rows, rows.count < photos.count)
     }
 
     var body: some View {
-        let rows = rows
+        let (rows, leavesOut) = offered
         VStack(spacing: 0) {
             SheetHeader(title: title, subtitle: subtitle, onClose: close)
             ScrollView {
@@ -140,6 +144,7 @@ struct MacPhotoPicker: View {
             .scrollIndicators(.hidden)
             FoldRule()
             HStack(spacing: 10) {
+                if leavesOut { FilmLabJPEGLeftOut() }
                 Spacer(minLength: 0)
                 CapsuleButton(title: L("Cancel"), primary: false, height: 34, width: 110, action: close)
                 CapsuleButton(title: confirm, height: 34, width: 110, enabled: picked != nil && !working) {

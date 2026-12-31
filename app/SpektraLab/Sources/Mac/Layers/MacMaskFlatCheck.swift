@@ -12,7 +12,12 @@
 //  over its plateau in 冲洗 (a 场景 layer: the film's response is not linear, so only the hard stroke is held there) and
 //  log₂ of the linear ratio over the layer's stops in 编辑 (Edit's 曝光 is a gain in linear light), so the gradient's
 //  middle is held in 编辑. Each framing: as it is, 冲洗's crop, 编辑's crop, a straighten, a quarter turn, a flip, a film
-//  edge.
+//  edge the page holds back.
+//
+//  **A film edge the page shows is not held here.** 冲洗 and 编辑 have held it back since 2026-11-24, so the last framing
+//  is the bare picture's again: the overlay has to leave the edge out as the develop does. With the edge shown
+//  (`OpenFrameSession.showsFilmEdge`, measured 2026-12-27 at 2.5 px a point, six bodies) the overlay keeps its bar and
+//  冲洗's developed effect does not: up to 0.51 canvas px from the stroke across its y-stroke, `effectBar` 0.35.
 //
 //  Each edge is also held against **where it should be**: the stroke's line and radius in S taken to the view through
 //  the stage's own matrix. So the overlay is held to the stroke, and the developed effect to it apart (the engine's own
@@ -116,12 +121,13 @@ enum MacMaskFlatCheck {
                 ("a straighten", { $0.printCrop = .default; $0.geometry.angle = 7 }),
                 ("a quarter turn", { $0.geometry = .default; $0.geometry.quarterTurns = 1 }),
                 ("a flip", { $0.geometry = .default; $0.geometry.flipH = true }),
-                ("a film edge", { $0.geometry = .default; $0.filmEdge.active = true }),
+                ("a film edge held back", { $0.geometry = .default; $0.filmEdge.active = true }),
             ]
             for (name, mutate) in framings {
                 let stamp = s.developed?.stamp
                 s.change(mutate)
-                _ = await MacMasksCheck.until(60, every: 100) { s.developed?.stamp != stamp && !s.isCatchingUp }
+                // "As it is" asks for no develop: nothing owed is all there is to wait for.
+                _ = await MacMasksCheck.until(60, every: 100) { (s.developed?.stamp != stamp || name == "as it is") && !s.isCatchingUp }
                 await MacMasksCheck.settle(m)
                 // Each layer alone against none: the stroke's, then the gradient's.
                 for (what, layer) in [("strokes", id), ("gradient", gid)] {
@@ -143,8 +149,8 @@ enum MacMaskFlatCheck {
                     }
                     for o in others { s.setLayerOn(o, true) }
                     guard let f = s.frame else { continue }
-                    let size = DevelopedFrameView.finishedSize(frame: f, edit: s.edit, model: m, developed: s.developed)
-                    let crop = s.edit.printCrop.onFinished(size)
+                    let size = DevelopedFrameView.finishedSize(frame: f, edit: s.canvasEdit, model: m, developed: s.developed)
+                    let crop = s.canvasEdit.printCrop.onFinished(size)
                     let toEffect = crop.isIdentity ? MaskMatrix.identity : MaskMatrix.through { crop.sourcePoint(forOutput: $0, imageSize: size) }
                     let shown = ov.placed.shown, rect = ov.made.rect
                     let ppt = Double(o.w) / Double(rect.width)                     // canvas pixels a point

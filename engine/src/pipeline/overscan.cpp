@@ -162,7 +162,7 @@ constexpr Format kFormats[] = {
     // API-SPEC §24 (2026-11-15; Super 8, 16 mm, 35 mm and 65 mm): motion-
     // picture camera negatives, as a lab's overscan scan shows them. `perforated`
     // stays false (it means "a 135 still layout": its edge print, DX, stripes);
-    // their holes are `kCine`'s. Nothing is printed on them.
+    // their holes are `kCine`'s. Nothing is printed on them, but Kodak's edge print on `65_15perf` (§24.1).
     {"8_super",   7.976, 5.79, 4.01, false, "rounded"},    // SMPTE 149 film; the owner's reference frame (decided)
     // 16 mm 1R-2994 (single-perf) camera negative, Super 16 (SMPTE 201M "type W")
     // aperture: film 15.95 mm (0.628 in, SMPTE 109); the image 12.35 nominal across
@@ -2823,6 +2823,143 @@ void imprint_groups(const OverscanLayout& L, const Params& params, double frame_
                     dg.s = s + 2.8; dg.t = t_bot;
                     bot.ops.push_back(dg);
                 }
+            }
+        }
+        out.push_back(top);
+        out.push_back(bot);
+    } else if (L.valid && L.cine && o.format == "65_15perf") {
+        // API-SPEC §24.1 (2026-12-27, the owner: "70mm 巨幕片边上就是没有字的吗" -- "做进去"): Kodak's edge print on
+        // 65 mm camera negative, from Kodak's own diagram ("KODAK KEYKODE Numbers for KODAK 65 mm Camera and
+        // Intermediate Films", the 120-perforation repeat). In the 2.97 mm margin outside one row of holes
+        // (the t-high edge), every 120 perforations: the key number -- two letters for the film, six digits for the
+        // roll, four that count the repeats -- its zero-frame dot and its bar code; 23 perforations on, the maker's
+        // line (EASTMAN, the product, emulsion, roll and part, printer, the year's two letters); two match-check
+        // symbols; and the key number again at +40 and +80 with its letters half size. Between them the
+        // frame-reference markers: a dash every 5 perforations, every third a plus (the 15-perf frame's), a key
+        // every 8 -- left out where they would run into the rest, as Kodak says. The markers alone run in the other
+        // margin too: a photograph of a 15/70 print (sprocketschool.org, "A frame of IMAX film") shows them printed
+        // through on both edges.
+        //
+        // What is measured and what is not: the 120 / +40 / +80 / 5 / 15 / 8 are Kodak's; the film codes are its
+        // table's (5203 ER, 5207 EN, 5213 EQ, 5219 EJ); the lengths along the film are read off that diagram
+        // (text ~5 perforations, bars ~7, the maker's line at ~23) and the heights are fitted to the margin (E: no
+        // scan of a real 65 mm negative's edge has been measured). The bars are USS-128-shaped -- its start and stop
+        // patterns, eleven modules a symbol -- and not a symbol a reader decodes. A stock Kodak never made in 65 mm
+        // prints its number without the two letters and the host's text in place of EASTMAN's product.
+        //
+        // Where on the 120 the frame falls is the roll's (the camera seed) and the frame's: its number when the
+        // owner set one, else the frame seed's draw. Streams of their own; no other format reaches this branch.
+        // 15-perf only (the owner's decision, 2026-12-27). `65_5perf` is the same film and would carry the same
+        // print; it stays bare until it is decided too.
+        const int perfs = 15;
+        const double W = L.film_w, pitch = L.perf_pitch, mid = 1.45;   // the margin's middle, from the edge
+        const double hole0 = L.perf_phase + 0.5 * L.perf_w;             // a hole's centre
+        Group top = group_for(L.edge_rgb, e_edge, 0.030);
+        Group bot = group_for(L.edge_rgb, e_edge, 0.030);
+        Rng roll(stream(cam, kFilm, 41));
+        const int printer = roll.uni() < 0.5 ? 91 : 92;
+        const int prefix = 1000 + int(roll.uni() * 9000.0), count0 = 1000 + int(roll.uni() * 8000.0);
+        const int emulsion = 100 + int(roll.uni() * 900.0), part = 1000 + int(roll.uni() * 9000.0);
+        static const char* const kYears[] = {"SN", "NM", "KN", "DK", "FD", "LF", "EL", "AE"};   // 2019-2026 (TI-2660)
+        const char* year = kYears[int(roll.uni() * 8.0) & 7];
+        const int loaded = int(roll.uni() * 120.0);
+        Rng where(stream(frm ^ (cam << 32), kFrame, 42));
+        const long k_first = o.frame_number > 0 ? long(o.frame_number - 1) * perfs + loaded
+                                                : long(where.uni() * 120.0 * 400.0);
+        const std::string& stock = params.film.info.stock;
+        static const struct { const char* stock; const char* code; const char* product; } kFilms[] = {
+            {"kodak_vision3_50d", "ER", "5203"}, {"kodak_vision3_250d", "EN", "5207"},
+            {"kodak_vision3_200t", "EQ", "5213"}, {"kodak_vision3_500t", "EJ", "5219"},
+        };
+        const char* code = ""; const char* product = "";
+        for (const auto& f : kFilms) if (stock == f.stock) { code = f.code; product = f.product; }
+
+        const double cap = 1.26, xs = 0.86, base = W - 0.82;             // the numbers: 1.26 mm high, 0.82 from the edge
+        auto marker_dash = [&](std::vector<Op>& dst, double sc, double tc) { dst.push_back(rect(sc - 0.58, tc - 0.11, sc + 0.58, tc + 0.11)); };
+        auto marker_plus = [&](std::vector<Op>& dst, double sc, double tc) {
+            marker_dash(dst, sc, tc);
+            dst.push_back(rect(sc - 0.11, tc - 0.58, sc + 0.11, tc + 0.58));
+        };
+        // The key: a ring over a stem with one tooth, 1.5 mm tall.
+        auto marker_key = [&](std::vector<Op>& dst, double sc, double tc) {
+            const double r1 = 0.36, r0 = 0.17, cy = tc - 0.36;
+            for (int i = 0; i < 12; ++i) {
+                const double a = 2.0 * M_PI * i / 12.0, b = 2.0 * M_PI * (i + 1) / 12.0;
+                Op q;
+                q.kind = Op::Poly;
+                q.pts = {sc + r0 * std::cos(a), cy + r0 * std::sin(a), sc + r1 * std::cos(a), cy + r1 * std::sin(a),
+                         sc + r1 * std::cos(b), cy + r1 * std::sin(b), sc + r0 * std::cos(b), cy + r0 * std::sin(b)};
+                dst.push_back(q);
+            }
+            dst.push_back(rect(sc - 0.09, cy + r0 + 0.12, sc + 0.09, tc + 0.74));
+            dst.push_back(rect(sc + 0.09, tc + 0.42, sc + 0.36, tc + 0.58));
+        };
+        auto blocked = [](int q) {
+            return q < 13 || (q >= 22 && q < 30) || (q >= 40 && q < 53) || (q >= 80 && q < 93) || (q >= 56 && q <= 58)
+                || (q >= 65 && q <= 67);
+        };
+        // The key number at `q` (0, 40 or 80), its dot, its bars.
+        auto key_number = [&](double s0, int q, int count) {
+            char digits[32];
+            std::snprintf(digits, sizeof digits, "%02d %04d %04d", printer, prefix, count);
+            double x = s0;
+            if (*code) x += matrix_text(code, q == 0 ? cap : 0.5 * cap, xs, false, x, base, &bot.ops) + 0.95;
+            x += matrix_text(digits, cap, xs, false, x, base, &bot.ops);
+            if (q != 0) x += 0.95 + matrix_text(q == 40 ? "+40" : "+80", cap, xs, false, x + 0.95, base, &bot.ops);
+            Op dot_;
+            dot_.kind = Op::Circle; dot_.pts = {x + 1.05, W - mid}; dot_.size_mm = 0.24;
+            bot.ops.push_back(dot_);
+            // The bars: start C, nine symbols and a check of eleven modules, stop; 0.27 mm a module.
+            const double m = 0.27, t0 = W - 2.36, t1 = W - 0.54;
+            Rng bars(stream(uint64_t(prefix) * 1000003ull + uint64_t(count) * 131ull + uint64_t(q) + uint64_t(printer) * 7919ull, kFilm, 43));
+            double b = x + 2.25;
+            auto symbol = [&](const int w[], int n) {
+                for (int i = 0; i < n; ++i) {
+                    if (i % 2 == 0) bot.ops.push_back(rect(b, t0, b + w[i] * m, t1));
+                    b += w[i] * m;
+                }
+            };
+            const int start_c[6] = {2, 1, 1, 2, 3, 2}, stop[7] = {2, 3, 3, 1, 1, 1, 2};
+            symbol(start_c, 6);
+            for (int k = 0; k < 10; ++k) {
+                // three bars and three spaces, each 1-4 modules, eleven in all
+                int w[6] = {1, 1, 1, 1, 1, 1};
+                for (int left = 5; left > 0;) {
+                    const int i = int(bars.uni() * 6.0) % 6;
+                    if (w[i] < 4) { ++w[i]; --left; }
+                }
+                symbol(w, 6);
+            }
+            symbol(stop, 7);
+        };
+        const long k_lo = long(std::floor((s_min - hole0) / pitch)) - 14, k_hi = long(std::ceil((s_max - hole0) / pitch)) + 1;
+        for (long k = k_lo; k <= k_hi; ++k) {
+            const double sc = hole0 + double(k) * pitch;
+            const long at = k_first + k + 120L * 100000L;
+            const int q = int(at % 120), count = count0 + int((at / 120) % 1000);
+            if (q == 0 || q == 40 || q == 80) key_number(sc, q, count);
+            if (q == 23) {
+                char tail[48];
+                std::snprintf(tail, sizeof tail, "%03d %04d %02d %s", emulsion, part, printer, year);
+                const double mcap = 0.98, slot = 6.5 * pitch;
+                std::string line = *product ? std::string("EASTMAN ") + product : o.edge_text;
+                line = fit_matrix_text(line, slot - matrix_text(std::string(" ") + tail, mcap, xs, false, 0, 0, nullptr), mcap, xs, false);
+                matrix_text(line.empty() ? std::string(tail) : line + " " + tail, mcap, xs, false, sc, W - 0.96, &bot.ops);
+            }
+            if (q == 57) bot.ops.push_back(rect(sc - 0.45, W - mid - 0.45, sc + 0.45, W - mid + 0.45));
+            if (q == 66) {
+                Op tri;
+                tri.kind = Op::Poly;
+                tri.pts = {sc - 0.52, W - mid - 0.45, sc + 0.52, W - mid - 0.45, sc, W - mid + 0.45};
+                bot.ops.push_back(tri);
+            }
+            for (int side = 0; side < 2; ++side) {
+                if (side == 1 && blocked(q)) continue;
+                std::vector<Op>& dst = side == 0 ? top.ops : bot.ops;
+                const double tc = side == 0 ? mid : W - mid;
+                if (q % 15 == 0) marker_plus(dst, sc, tc);
+                else if (q % 5 == 0) marker_dash(dst, sc, tc);
+                else if (q % 8 == 4) marker_key(dst, sc, tc);
             }
         }
         out.push_back(top);

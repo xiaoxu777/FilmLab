@@ -1,13 +1,9 @@
-//  MaskRows.swift — a single photograph's mask layers in the 图层 panel (design/masks/MASKS-SPEC.md §2–§4, §7, §9;
-//  drawings 01, 12, 13, 15, 16, 18): the head's + − ⋯, the selection row (主体 · 背景 · 人) and the tool row (画笔,
-//  线性渐变, 径向渐变, 橡皮), a mask layer's row, 不透明度 where a double's Balance sits, and 组合蒙版 · 完善蒙版….
+//  MaskRows.swift — a photograph's masks on the 蒙版 page (方案 A, 2026-12-26, drawing A-1's 3; design/masks/MASKS-SPEC.md
+//  §2, §4, §5, §7, §9): a mask's row, and folded in under the picked one what it is made of — its parts, each with its
+//  join, its eye and ×, and 添加 · 减去 · 相交 to join another.
 //
-//  A tool's slot lights it (`MaskTools`), the pill at the row's leading end says the lit tool and opens its settings
-//  (`MaskPopovers.swift`), and the picture takes the strokes and the drags (`MaskStage.swift`). 主体 · 背景 · 人 ask
-//  `SubjectFinder` through `MaskFinding` (正在查找 at the button's own width while it looks; 人's menu); 组合蒙版 and
-//  完善蒙版… open their popovers (`MaskCombinePopover`, `MaskRefinePopover`).
-//  The rows, the eye, 不透明度, + and − and the layer's menu are real: they act on the edit (`OpenFrameSession`'s
-//  layer acts), and every one is one step of Undo.
+//  Before, a mask was a 28-high row in the 图层 card, its parts were a section of a page further down, and joining one was
+//  a menu behind 组合蒙版. All of it acts on the edit (`OpenFrameSession`'s layer acts), and every act is one step of Undo.
 
 import Metal
 import SwiftUI
@@ -16,13 +12,13 @@ import UIKit
 // MARK: - a mask's thumbnail
 
 /// The rows' thumbnails: each layer's mask white on black, baked small by the same baker the develop's planes are
-/// (`MaskBaker`, at a 60 px long edge — 2x the 30 × 20 slot) and kept by what it is made of (`MaskBaker.planeKey`), so a
+/// (`MaskBaker`, at an 84 px long edge — 2x the 42 × 28 slot) and kept by what it is made of (`MaskBaker.planeKey`), so a
 /// rename, an opacity or a delta draws no new one. A mask that cannot be baked (a found part whose picture is not
 /// here: M1c's) is drawn black, as an empty one is.
 @MainActor @Observable
 final class MaskThumbnails {
     static let shared = MaskThumbnails()
-    static let longEdge = 60
+    static let longEdge = 84
 
     private var pictures: [String: UIImage] = [:]
     @ObservationIgnored private var asked: Set<String> = []
@@ -84,194 +80,46 @@ struct MaskGlyph: View {
     }
 }
 
-// MARK: - the head's buttons
+// MARK: - a mask's row
 
-/// + − ⋯: three 22 discs, 6 apart, ⋯ 10 from the card's right (MASKS-SPEC §2). − at 0.38 unless a mask layer is
-/// picked; on a pair or a double + and − are at 0.38 and take no click (§4.4).
-struct MaskHeadButtons<Menu: View>: View {
-    let takesMasks: Bool
-    let picked: UUID?
-    let add: () -> Void
-    let remove: () -> Void
-    @ViewBuilder let menu: () -> Menu
-    let menuEnabled: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            disc("plus", label: L("New Layer"), id: "layers.add", enabled: takesMasks, action: add)
-            disc("minus", label: L("Delete Layer"), id: "layers.remove", enabled: takesMasks && picked != nil, action: remove)
-            SwiftUI.Menu(content: menu) {
-                Image(systemName: "ellipsis").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.text)
-                    .frame(width: 22, height: 22).background(Theme.card, in: Circle()).contentShape(Circle())
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .opacity(menuEnabled ? 1 : Theme.disabledOpacity)
-            .disabled(!menuEnabled)
-            .accessibilityLabel(L("Layer actions"))
-            .accessibilityIdentifier("layers.menu")
-        }
-    }
-
-    private func disc(_ symbol: String, label: String, id: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.text)
-                .frame(width: 22, height: 22).background(Theme.card, in: Circle()).contentShape(Circle())
-        }
-        .buttonStyle(PressStyle())
-        .opacity(enabled ? 1 : Theme.disabledOpacity)
-        .disabled(!enabled)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(id)
-    }
-}
-
-// MARK: - the two rows
-
-/// 主体 · 背景 · 人: three equal buttons 28 high, radius 7, 8 apart, 14 from the card's sides; 人 with its chevron. While
-/// one looks it reads 正在查找 with a spinner in place of its glyph, at the width it had (the three are equal shares of
-/// the row, so no word moves another); the other two wait. A request this Mac's Vision cannot run stands its buttons
-/// down at 0.38, "not available on this Mac" their reason (drawing 16's 退下).
-struct MaskSelectionRow: View {
-    let session: OpenFrameSession
-    private var finding: MaskFinding { .shared }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            button(.subject, L("Subject"), "person.crop.rectangle")
-            button(.background, L("Background"), "photo")
-            button(.people, L("People"), "person.fill", menu: true)
-                .popover(isPresented: Binding(get: { finding.peopleOpen }, set: { finding.peopleOpen = $0 }), arrowEdge: .bottom) {
-                    MaskPeopleMenu(session: session, close: { finding.peopleOpen = false })
-                        .background(Theme.panel)
-                        .presentationCompactAdaptation(.popover)
-                }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: LayerRules.Metric.selectionRow)
-    }
-
-    private func button(_ what: MaskFinding.What, _ word: String, _ symbol: String, menu: Bool = false) -> some View {
-        let looking = finding.finding == what
-        let why = finding.unavailable[what.request]
-        let waits = finding.finding != nil && !looking
-        return Button { finding.find(what, session: session) } label: {
-            HStack(spacing: 6) {
-                if looking {
-                    ProgressView().controlSize(.mini).frame(width: 13, height: 11)
-                } else {
-                    Image(systemName: symbol).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.secondaryText)
-                }
-                Text(looking ? L("Finding") : word).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .overlay(alignment: .trailing) {
-                if menu, !looking {
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.dim)
-                        .padding(.trailing, 11)
-                }
-            }
-            .frame(height: 28)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(PressStyle())
-        .disabled(why != nil || waits)
-        .opacity(why != nil ? Theme.disabledOpacity : 1)
-        .help(why != nil ? L("not available on this Mac") : word)
-        .accessibilityLabel(word)
-        .accessibilityValue(looking ? L("Finding") : "")
-        .accessibilityHint(why != nil ? L("not available on this Mac") : menu ? L("Opens a menu") : "")
-        .accessibilityIdentifier("layers.select.\(what.rawValue)")
-    }
-}
-
-/// 画笔, 线性渐变, 径向渐变 | 橡皮: slots 30 × 28 laid from the card's right inset, a 0.5 × 20 divider with 6 each side;
-/// a lit slot a 28 × 24 accent ground, radius 6, its glyph `onSelection`. The tool's pill at the row's leading end
-/// (`MaskToolPill`). A click lights a tool, a second click (or Esc) puts it down (MASKS-SPEC §4.3).
-struct MaskToolRow: View {
-    let session: OpenFrameSession
-    let longEdge: Int
-    private var tools: MaskTools { .shared }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            MaskToolPill(session: session, longEdge: longEdge)
-            Spacer(minLength: 8)
-            slot(.brush)
-            slot(.linear)
-            slot(.radial)
-            Rectangle().fill(Theme.rule).frame(width: 0.5, height: 20).padding(.horizontal, 6)
-            slot(.eraser)
-        }
-        .padding(.horizontal, 14)
-        .frame(height: LayerRules.Metric.toolRow)
-    }
-
-    private func slot(_ tool: MaskTool) -> some View {
-        let lit = tools.lit == tool
-        return Button { tools.click(tool) } label: {
-            MaskGlyph(symbol: tool.symbol, size: 13, color: lit ? Theme.text : Theme.secondaryText)
-                .frame(width: 28, height: 24)
-                .background { if lit { RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.accent) } }
-                .frame(width: 30, height: 28).contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle())
-        .help(tool.title)
-        .accessibilityLabel(tool.title)
-        .accessibilityValue(lit ? L("on") : "")
-        .accessibilityAddTraits(lit ? [.isButton, .isSelected] : .isButton)
-        .accessibilityIdentifier("layers.tool.\(tool.rawValue)")
-    }
-}
-
-// MARK: - a mask layer's row
-
-/// A mask layer's row (MASKS-SPEC §2, §4.2): the eye a real switch, the mask white on black, the name (renamed in
-/// place by a double-click), and at its end [the geometry mark] [opacity, when not 100] its stage as a word.
+/// The mask white on black, its name (a double-click renames it in place), and at the end its mark, its opacity where it
+/// is not 100, ⋯ while it is picked, and its eye, a real switch (MASKS-SPEC §4.2). One click picks it.
 struct MaskLayerRowView: View {
     let row: LayerRow
     let layer: LocalLayer
     let picked: Bool
     let source: PixelSize
     let session: OpenFrameSession
-    @State private var hovering = false
     @State private var renaming = false
     @State private var draft = ""
     @FocusState private var nameFocused: Bool
     private var thumbnails: MaskThumbnails { .shared }
 
     private var off: Bool { row.eye == .off }
-    private var ink: Color { picked ? Theme.text : Theme.text }
 
     var body: some View {
         HStack(spacing: 0) {
-            eye.frame(width: 20, height: 28)
-            thumbnail
-                .frame(width: 30, height: 20)
-                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .strokeBorder(picked ? Theme.text.opacity(0.35) : Theme.rule, lineWidth: 0.5))
-                .opacity(off && !picked ? Theme.disabledOpacity : 1)
-                .padding(.leading, 6)
-            name.padding(.leading, 10)
-            Spacer(minLength: 8)
-            trailing
+            HStack(spacing: 0) {
+                thumbnail
+                    .frame(width: LayerRowMetric.thumbnail.width, height: LayerRowMetric.thumbnail.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .opacity(off ? 0.4 : 1)
+                name.padding(.leading, 11)
+                Spacer(minLength: 8)
+                trailing
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            // The pick is at once; a second click within the double-click's time renames. One gesture waiting for the
+            // other would hold every pick back by that time. Not on ⋯ and the eye: two quick clicks there are two clicks.
+            .onTapGesture { if !picked { session.pick(row: row.pick) } }
+            .simultaneousGesture(TapGesture(count: 2).onEnded { startRenaming() })
+            if picked { LayerRowMenu { MaskLayerMenu(session: session, layer: layer, rename: startRenaming) } }
+            eye
         }
-        .padding(.leading, 6).padding(.trailing, 10)
-        .frame(height: 28)
-        .background {
-            // FilmLab 暗房 (design A): the picked row raised with a hairline, not filled white.
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(picked ? Theme.field : .clear, lineWidth: 1)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(picked ? Theme.card : hovering ? Theme.card.opacity(0.5) : .clear))
-        }
+        .padding(.horizontal, 10)
+        .frame(height: LayerRowMetric.height)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { startRenaming() }
-        .onTapGesture { session.pick(row: row.pick) }
-        .onHover { hovering = $0 }
-        .padding(.horizontal, 6)
-        .frame(height: LayerRules.Metric.row)
         .contextMenu { MaskLayerMenu(session: session, layer: layer, rename: startRenaming) }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.name)
@@ -279,19 +127,19 @@ struct MaskLayerRowView: View {
         .accessibilityAddTraits(picked ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default) { session.pick(row: row.pick) }
         .accessibilityAction(named: L("Rename")) { startRenaming() }
-        .accessibilityAction(named: L("Duplicate Layer")) { session.duplicateLayer(layer.id) }
+        .accessibilityAction(named: L("Duplicate Mask")) { session.duplicateLayer(layer.id) }
         .accessibilityAction(named: L("Invert")) { session.setLayerInverted(layer.id, !layer.invert) }
         .accessibilityAction(named: MaskRules.switchTitle(to: layer.stage == .scene ? .finished : .scene)) {
             session.switchStage(layer.id, to: layer.stage == .scene ? .finished : .scene)
         }
-        .accessibilityAction(named: L("Delete Layer")) { session.removeLayer(layer.id) }
+        .accessibilityAction(named: L("Delete Mask")) { session.removeLayer(layer.id) }
         .accessibilityIdentifier("layers.row." + row.key)
         .onChange(of: nameFocused) { _, focused in if !focused, renaming { finishRenaming() } }
         #if DEBUG
         // Where the row is in the window, for `--masks-check` to open its menu as a secondary click does.
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { MaskRowFrames.frames[layer.id] = $0 }
         #endif
-        // 重命名 from the head's ⋯, which is not this row's own menu.
+        // 重命名 asked for from a menu that is not this row's own.
         .onChange(of: LayersStage.shared.renaming, initial: true) { _, id in
             guard id == layer.id else { return }
             LayersStage.shared.renaming = nil
@@ -299,7 +147,7 @@ struct MaskLayerRowView: View {
         }
     }
 
-    /// "场景，不透明度 60 %，已启用" (MASKS-SPEC §9); and what the mark says, where the row wears it.
+    /// "冲洗前，不透明度 60 %，已启用" (MASKS-SPEC §9); and what the mark says, where the row wears it.
     private var value: String {
         let percent = "\(Int((min(max(layer.opacity, 0), 1) * 100).rounded())) %"
         let base = L("\(MaskRules.word(layer.stage)), opacity \(percent), \(layer.on ? L("on") : L("off"))")
@@ -310,13 +158,14 @@ struct MaskLayerRowView: View {
 
     private var eye: some View {
         Button { session.setLayerOn(layer.id, !layer.on) } label: {
-            Image(systemName: off ? "eye.slash" : "eye").font(.system(size: 11, weight: .medium))
-                .foregroundStyle(picked ? Theme.text.opacity(off ? 0.45 : 0.8) : Theme.secondaryText.opacity(off ? 0.6 : 0.75))
-                .frame(width: 20, height: 28).contentShape(Rectangle())
+            Image(systemName: off ? "eye.slash" : "eye").font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(off ? Theme.dim : Theme.secondaryText)
+                .frame(width: 28, height: LayerRowMetric.height).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(L("Show Layer"))
-        .accessibilityLabel(L("Show Layer"))
+        .padding(.trailing, -4)
+        .help(layer.on ? L("Turn This Mask Off") : L("Turn This Mask On"))
+        .accessibilityLabel(layer.on ? L("Turn This Mask Off") : L("Turn This Mask On"))
         .accessibilityValue(layer.on ? L("on") : L("off"))
         .accessibilityAddTraits(.isToggle)
         .accessibilityIdentifier("layers.eye." + row.key)
@@ -335,17 +184,16 @@ struct MaskLayerRowView: View {
         if renaming {
             TextField("", text: $draft)
                 .textFieldStyle(.plain)
-                .font(Theme.Font.ui(13, .semibold))
-                .foregroundStyle(ink)
+                .font(Theme.Font.ui(13.5, .semibold))
+                .foregroundStyle(Theme.text)
                 .focused($nameFocused)
                 .onSubmit { finishRenaming() }
                 .onKeyPress(.escape) { renaming = false; MacLibraryBrowser.shared.typing = false; return .handled }
                 .accessibilityIdentifier("layers.rename")
         } else {
             Text(row.name)
-                .font(Theme.Font.ui(13, picked ? .semibold : .medium))
-                .foregroundStyle(ink)
-                .opacity(off && !picked ? Theme.disabledOpacity : 1)
+                .font(Theme.Font.ui(13.5, picked ? .semibold : .medium))
+                .foregroundStyle(off ? Theme.dim : Theme.text)
                 .lineLimit(1)
         }
     }
@@ -357,16 +205,14 @@ struct MaskLayerRowView: View {
                     .accessibilityHidden(true)
             }
             if let opacity = row.opacityText {
-                Text(opacity).font(Theme.Font.ui(12, .medium).monospacedDigit())
-                    .foregroundStyle(picked ? Theme.text.opacity(0.75) : Theme.secondaryText).lineLimit(1)
+                Text(opacity).font(Theme.Font.ui(12, .medium).monospacedDigit()).foregroundStyle(Theme.dim).lineLimit(1)
+                    .padding(.trailing, picked ? 0 : 8)
             }
-            Text(MaskRules.word(layer.stage)).font(Theme.Font.ui(12, .medium))
-                .foregroundStyle(picked ? Theme.text.opacity(0.75) : Theme.dim).lineLimit(1)
         }
-        .opacity(off && !picked ? Theme.disabledOpacity : 1)
     }
 
     private func startRenaming() {
+        guard !renaming else { return }
         draft = layer.name
         renaming = true
         // A field has the keys: ↑ ↓ and ⌫ are the field's while it is (trap 32).
@@ -382,9 +228,9 @@ struct MaskLayerRowView: View {
     }
 }
 
-/// A layer's menu (drawing 18; ⋯ and the secondary click are one list): 重命名, 复制图层, 显示蒙版 `M`, 仅显示蒙版 `⌥M`,
-/// 反相, 改为作用于… with 调整从零开始 under it, 删除图层. The two views act on the picked layer (they are the page's), so
-/// a row's menu picks its row first.
+/// A mask's menu (drawing 18; ⋯ and the secondary click are one list): 重命名, 复制蒙版, 显示蒙版 `M`, 仅显示蒙版 `⌥M`,
+/// 反相, 改为冲洗前 or 冲洗后调整 with 调整从零开始 under it, 删除蒙版. The two views act on the picked mask (they are the
+/// page's), so a row's menu picks its row first.
 struct MaskLayerMenu: View {
     let session: OpenFrameSession
     let layer: LocalLayer
@@ -393,7 +239,7 @@ struct MaskLayerMenu: View {
     var body: some View {
         let other: LayerStage = layer.stage == .scene ? .finished : .scene
         Button(action: rename) { Label(L("Rename"), systemImage: "pencil") }
-        Button { session.duplicateLayer(layer.id) } label: { Label(L("Duplicate Layer"), systemImage: "plus.square.on.square") }
+        Button { session.duplicateLayer(layer.id) } label: { Label(L("Duplicate Mask"), systemImage: "plus.square.on.square") }
         Divider()
         let tools = MaskTools.shared
         Button { session.pick(row: .mask(layer.id)); tools.alone = false; tools.held.toggle() } label: {
@@ -412,7 +258,7 @@ struct MaskLayerMenu: View {
             Text(L("its adjustments start again"))
         }
         Divider()
-        Button(role: .destructive) { session.removeLayer(layer.id) } label: { Label(L("Delete Layer"), systemImage: "trash") }
+        Button(role: .destructive) { session.removeLayer(layer.id) } label: { Label(L("Delete Mask"), systemImage: "trash") }
     }
 }
 
@@ -421,103 +267,157 @@ struct MaskLayerMenu: View {
 @MainActor enum MaskRowFrames { static var frames: [UUID: CGRect] = [:] }
 #endif
 
-// MARK: - under the rows
+// MARK: - what the picked mask is made of
 
-/// 不透明度: the picked layer's, where a double's Balance sits — a half-point rule, `ValueSlider`'s parts at 40 and its
-/// number's box 62, 4 under (MASKS-SPEC §2). 0–100 %, no rest mark; with 胶片 picked it is there at 0.38 and takes
-/// nothing (drawing 15's note).
-struct MaskOpacityRow: View {
+/// The parts in order, each with its join's glyph, and 添加 · 减去 · 相交 under them. In the picked mask's own ground, lined
+/// up with its name.
+struct MaskParts: View {
     let session: OpenFrameSession
-    @State private var dragging = false
-
-    private var layer: LocalLayer? { session.chromeMaskLayer }
-    private var value: Double { layer?.opacity ?? 1 }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Theme.rule).frame(height: 0.5).padding(.horizontal, 14)
-            HStack(alignment: .center, spacing: 8) {
-                Text(L("Opacity")).font(Theme.Font.ui(13.5, .semibold)).foregroundStyle(Theme.text)
-                    .lineLimit(1).frame(width: 64, alignment: .trailing)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { set(1) }
-                    .accessibilityHidden(true)
-                SliderTrack(value: Binding(get: { value }, set: { v in move(v) }),
-                            range: 0...1, rest: 1, step: 0.01, detentAtRest: false, showsRest: false,
-                            onEditingChanged: { down in
-                                guard down != dragging else { return }
-                                dragging = down
-                                down ? session.beganLayer() : session.endedLayer()
-                            })
-                    .frame(height: 28)
-                SliderField(shown: "\(Int((value * 100).rounded())) %", width: 62,
-                            parse: { SliderField.number(from: $0.replacingOccurrences(of: "%", with: "")).map { $0 / 100 } },
-                            commit: { set($0.clamped(to: 0...1)) })
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 40)
-            .padding(.bottom, 4)
-        }
-        .opacity(layer == nil ? Theme.disabledOpacity : 1)
-        .allowsHitTesting(layer != nil)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L("Opacity"))
-        .accessibilityValue("\(Int((value * 100).rounded())) %")
-        .accessibilityAdjustableAction { direction in
-            let step = direction == .increment ? 0.05 : -0.05
-            set((value + step).clamped(to: 0...1))
-        }
-        .accessibilityIdentifier("layers.opacity")
-    }
-
-    private func move(_ v: Double) {
-        guard let id = layer?.id else { return }
-        session.moveLayer(id) { $0.opacity = v }
-    }
-
-    private func set(_ v: Double) {
-        guard let id = layer?.id else { return }
-        session.changeLayer(id) { $0.opacity = v }
-    }
-}
-
-/// 组合蒙版 · 完善蒙版…: two equal buttons 28 high, radius 7, 8 apart; 2 above, 10 under (MASKS-SPEC §2). Each opens its
-/// popover under it (`MaskCombinePopover`, `MaskRefinePopover`), SwiftUI's own, as the pill's (G5).
-struct MaskButtonsRow: View {
-    let session: OpenFrameSession
+    let layer: LocalLayer
     private var tools: MaskTools { .shared }
+    private var finding: MaskFinding { .shared }
 
     var body: some View {
-        HStack(spacing: 8) {
-            button(L("Combine Masks"), chevron: true, id: "layers.combine") { tools.combineOpen.toggle() }
-                .popover(isPresented: Binding(get: { tools.combineOpen }, set: { tools.combineOpen = $0 }), arrowEdge: .bottom) {
-                    MaskCombinePopover(session: session, close: { tools.combineOpen = false })
-                }
-            button(L("Refine Mask…"), chevron: false, id: "layers.refine") { tools.refineOpen = tools.refineOpen == nil ? .panel : nil }
-                .popover(isPresented: Binding(get: { tools.refineOpen == .panel }, set: { if !$0 { tools.refineOpen = nil } }), arrowEdge: .bottom) {
-                    MaskRefinePopover(session: session)
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(layer.parts.enumerated()), id: \.element.id) { i, part in
+                MaskPartRow(session: session, layer: layer, part: part, number: i + 1)
+            }
+            // A part being looked for, where it will be.
+            if case .part(let join) = finding.landing, let what = finding.finding {
+                MaskPendingPart(join: join, what: what)
+            }
+            HStack(spacing: 6) {
+                ForEach(MaskPart.Join.allCases, id: \.self) { joinButton($0) }
+            }
+            .padding(.top, 6)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 2).padding(.bottom, 10)
-        .frame(height: LayerRules.Metric.buttons)
-        .opacity(session.chromeMaskLayer == nil ? Theme.disabledOpacity : 1)
-        .allowsHitTesting(session.chromeMaskLayer != nil)
+        .padding(.leading, LayerRowMetric.words - 11).padding(.trailing, 10).padding(.bottom, 10)
     }
 
-    private func button(_ word: String, chevron: Bool, id: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func joinButton(_ join: MaskPart.Join) -> some View {
+        Button { tools.sources = tools.sources == .join(join) ? nil : .join(join) } label: {
             HStack(spacing: 5) {
-                Text(word).font(Theme.Font.ui(12.5, .medium)).foregroundStyle(Theme.text).lineLimit(1)
-                if chevron { Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.dim) }
+                Image(systemName: MaskRules.symbol(join)).font(.system(size: 9.5, weight: .bold))
+                Text(MaskRules.action(join)).font(Theme.Font.ui(12.5, .medium)).lineLimit(1)
             }
+            .foregroundStyle(Theme.text)
             .frame(maxWidth: .infinity).frame(height: 28)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(Theme.field, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(PressStyle())
-        .accessibilityLabel(word)
-        .accessibilityHint(chevron ? L("Opens a menu") : "")
-        .accessibilityIdentifier(id)
+        .popover(isPresented: Binding(get: { tools.sources == .join(join) }, set: { if !$0, tools.sources == .join(join) { tools.sources = nil } }),
+                 arrowEdge: .bottom) {
+            MaskSourcePopover(session: session, join: join)
+        }
+        .accessibilityLabel(MaskRules.action(join))
+        .accessibilityHint(L("Opens a menu"))
+        .accessibilityIdentifier("layers.join.\(join.rawValue)")
+    }
+}
+
+/// "+ 主体": the join, the part's glyph, its word, its eye, ×. A click makes it the part the picture's handles are for
+/// (§5): a gradient's lights its tool, so its lines appear.
+private struct MaskPartRow: View {
+    let session: OpenFrameSession
+    let layer: LocalLayer
+    let part: MaskPart
+    let number: Int
+    @State private var hovering = false
+    private var tools: MaskTools { .shared }
+
+    var body: some View {
+        let chosen = tools.chosenPart == part.id
+        HStack(spacing: 8) {
+            Image(systemName: MaskRules.symbol(part.join)).font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.dim)
+                .frame(width: 14)
+            MaskGlyph(symbol: MaskRules.symbol(part), size: 12).frame(width: 18)
+            Text(MaskRules.word(part)).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.text).lineLimit(1)
+            Spacer(minLength: 8)
+            Button { session.changePart(layer.id, part: part.id) { $0.on.toggle() } } label: {
+                Image(systemName: part.on ? "eye" : "eye.slash").font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.secondaryText).frame(width: 24, height: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(part.on ? L("Hide") : L("Show"))
+            .accessibilityIdentifier("layers.part.\(number).eye")
+            Button { session.removePart(layer.id, part: part.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.dim).frame(width: 22, height: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("Remove"))
+            .accessibilityIdentifier("layers.part.\(number).remove")
+        }
+        .opacity(part.on ? 1 : Theme.disabledOpacity)
+        .padding(.horizontal, 6)
+        .frame(height: 30)
+        .background(chosen ? Theme.field.opacity(0.75) : hovering ? Theme.field.opacity(0.4) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture { choose(!chosen) }
+        .onHover { hovering = $0 }
+        // "加，主体", on or off; a button, its actions 移除 and 显示 / 隐藏 (MASKS-SPEC §9).
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L("\(MaskRules.word(part.join)), \(MaskRules.word(part))"))
+        .accessibilityValue(part.on ? L("on") : L("off"))
+        .accessibilityAddTraits(chosen ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default) { choose(!chosen) }
+        .accessibilityAction(named: L("Remove")) { session.removePart(layer.id, part: part.id) }
+        .accessibilityAction(named: part.on ? L("Hide") : L("Show")) { session.changePart(layer.id, part: part.id) { $0.on.toggle() } }
+        .accessibilityIdentifier("layers.part.\(number)")
+    }
+
+    private func choose(_ on: Bool) {
+        tools.chosenPart = on ? part.id : nil
+        if on, part.kind == .linear { tools.light(.linear) } else if on, part.kind == .radial { tools.light(.radial) }
+    }
+}
+
+/// A part's place while it is looked for.
+private struct MaskPendingPart: View {
+    let join: MaskPart.Join
+    let what: MaskFinding.What
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: MaskRules.symbol(join)).font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.dim).frame(width: 14)
+            ProgressView().controlSize(.mini).frame(width: 18)
+            Text(L("Finding")).font(Theme.Font.ui(13, .medium)).foregroundStyle(Theme.dim).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6).frame(height: 30)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("layers.part.pending")
+    }
+}
+
+/// A mask's place while it is looked for: where the newest will be, over the rows.
+struct MaskPendingRow: View {
+    var body: some View {
+        HStack(spacing: 11) {
+            ZStack { Color.black; ProgressView().controlSize(.mini) }
+                .frame(width: LayerRowMetric.thumbnail.width, height: LayerRowMetric.thumbnail.height)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Text(L("Finding")).font(Theme.Font.ui(13.5, .medium)).foregroundStyle(Theme.dim).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: LayerRowMetric.height)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("layers.row.pending")
+    }
+}
+
+/// The list a mask is chosen from, in its popover.
+struct MaskSourcePopover: View {
+    let session: OpenFrameSession
+    var join: MaskPart.Join? = nil
+
+    var body: some View {
+        MaskSourceList(session: session, join: join, close: { MaskTools.shared.sources = nil })
+            .frame(width: 230)
+            .background(Theme.popover)
+            .presentationCompactAdaptation(.popover)
+            .onDisappear { MaskFinding.shared.peopleOpen = false }
     }
 }

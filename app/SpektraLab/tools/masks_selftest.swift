@@ -1,16 +1,15 @@
-// masks_selftest.swift — a photograph's mask layers in the 图层 panel, as rules (design/masks/MASKS-SPEC.md §2–§5,
+// masks_selftest.swift — a photograph's masks and their page, as rules (design/masks/MASKS-SPEC.md §2–§5,
 // §10, §11, §12 step 1).
 //
 // Compiled with the model, `Features/Layers/LayerRules.swift` and `Features/Layers/MaskRules.swift`
 // (tools/selftest.sh): the rows (胶片, then the edit's mask layers newest first) and what each row says (its stage
 // as a word, its opacity only when not 100, the eye a switch, the geometry mark); the pick held only while its
-// layer is there; ↑ ↓ over mask rows; the card's heights (32 folded, 140 with no mask layer, 224.5 + 30 n to four,
-// the cap at 344.5 with the list scrolling inside 150); the page a mask row scopes, the same in both modes; the
-// folded head's words ("蒙版 3 · 渐变 1"); a pair and a double take no mask layer and say why; names and numbering
-// per kind; 8 a stage; each stage's controls; when a stage switch says its line.
+// layer is there; ↑ ↓ over mask rows; when the column is the 蒙版 page, what it lists, which mask it opens on and whether
+// it follows to the next photograph; the page a mask row scopes, the same in both modes; a pair and a double take no
+// mask layer and say why; names and numbering per kind; 8 a stage; each stage's controls; when a stage switch says its line.
 //
 // And **every string of MASKS-SPEC §10 this stage shows, measured against its room** in English and 简体中文: the
-// widths are AppKit's for the system font at the size and weight the panel and the page draw it in, in units (one
+// widths are AppKit's for the system font at the size and weight the page draws it in, in units (one
 // unit is one point of the develop page's scene: the column is 393), and the zh-Hans words are read from
 // `Resources/Localizable.xcstrings` (the path is the first argument). A string the catalog lacks in zh-Hans fails.
 //
@@ -28,19 +27,29 @@ extension Color {
 @main struct MasksSelftest {
     static let rules = ["the newest layer is not under 胶片", "a mask row's stage is not said", "opacity 100 is said",
                         "an off layer's eye is on", "the pick outlives its layer", "the arrows skip the mask rows",
-                        "a single photograph's panel is one line", "the card grows past five rows",
-                        "a mask row's page is 胶片 in Edit", "the folded head leaves out the count",
+                        "返回 leaves the masks up", "a tool in the hand has no page", "the page opens on the oldest mask",
+                        "the page does not follow to the next photograph",
+                        "a mask row's page is 胶片 in Edit",
                         "a pair takes mask layers", "a new layer reuses a taken name", "a ninth layer of a stage is made",
                         "a 成片 layer's page has the 场景 controls", "a switch from zero says its line",
                         "a label is cut", "a 成片 Blacks is the field's sense",
                         // M1b: the tools on the picture (MASKS-SPEC §6.2, §6.3, §8).
                         "] is not a tenth larger", "⇧] is not ten harder", "an end's turn misses 15°",
                         "an end turns about itself", "⌥ moves one radius", "the feather handle runs the wrong way",
-                        "a line wins over a handle", "the pill says 加", "橡皮 joins as 加", "metric is per axis of S"]
+                        "a line wins over a handle", "the tool says 加", "橡皮 joins as 加", "metric is per axis of S"]
 
     static var catalog: [String: Any] = [:]
 
     static func main() {
+        // These are 专业版's rules. Since FilmLab's simple window (2026-11-22) the mask layers follow 专业版
+        // (`FeatureFlags.maskLayers = !simpleWindow`), read from UserDefaults.standard, which a test does not own
+        // (trap 24): without this, a single photograph had no 蒙版 page and its mask rows were
+        // gone. Set in the argument domain, for this process alone: nothing is written to any preferences file.
+        let defaults = UserDefaults.standard
+        var argued = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        argued[FeatureFlags.showAdvancedKey] = true
+        defaults.setVolatileDomain(argued, forName: UserDefaults.argumentDomain)
+        guard FeatureFlags.maskLayers else { print("FAIL: 专业版 could not be set: the mask layers are off"); exit(1) }
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("--") }
         guard let path = args.first, let data = FileManager.default.contents(atPath: path),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -65,7 +74,7 @@ extension Color {
         return unit["value"] as? String
     }
 
-    /// The width of `text` in the system font, as the panel draws it (`Theme.Font.ui`: `.system(size:weight:)`), **as the
+    /// The width of `text` in the system font, as the page draws it (`Theme.Font.ui`: `.system(size:weight:)`), **as the
     /// running window lays it out**: AppKit's width times `uikit`. Under Catalyst the window's text is UIKit's, whose
     /// line is wider than AppKit's for the same font and size — measured in the window by `--masks-check` (the stage
     /// note's room 361.2, and UIKit's own widths of the two notes, 2026-11-13): 368 for AppKit's 350.7, 376 for 359.0.
@@ -142,20 +151,31 @@ extension Color {
         expect(step(.film, 1, r) == .mask(subject.id) && step(.mask(subject.id), 1, r) == .mask(gradient.id)
                && step(.mask(brush.id), 1, r) == .mask(brush.id) && step(.mask(subject.id), -1, r) == .film, "↑ ↓ over the mask rows, stopping at the ends")
 
-        // The panel and its heights (MASKS-SPEC §2).
-        func oneLine(_ piece: LayerPiece) -> Bool { on("a single photograph's panel is one line") ? piece.isSingle : LayerRules.isOneLine(piece) }
-        expect(!oneLine(.single) && !oneLine(.pair(pair)) && !oneLine(.double(double)), "nothing is one line on the Mac: a single photograph's panel unfolds")
-        func height(_ piece: LayerPiece, _ n: Int, folded: Bool = false) -> CGFloat {
-            if on("the card grows past five rows"), n > 4 { return 224.5 + 30 * CGFloat(n) }
-            return LayerRules.height(piece, masks: n, folded: folded)
+        // The 蒙版 page (方案 A, 2026-12-26): open with a mask picked, or where it was opened with none, or while a tool is
+        // in the hand; closed it is the mode's own column, where 返回 and Esc lead.
+        func shows(_ pick: LayerPick, open: Bool = false, tool: Bool = false) -> Bool {
+            if on("返回 leaves the masks up"), pick == .film, !open, !tool { return true }
+            if on("a tool in the hand has no page"), pick == .film, !open { return false }
+            return LayerRules.showsPage(.single, pick: pick, open: open, tool: tool)
         }
-        expect(height(.single, 0) == 140, "a single photograph, no mask layer: 140 (32 + 36 + 36 + 30 + 6)")
-        expect(height(.single, 1) == 254.5 && height(.single, 2) == 284.5 && height(.single, 4) == 344.5, "224.5 + 30 n: 254.5, 284.5, 344.5")
-        expect(height(.single, 5) == 344.5 && height(.single, 16) == 344.5, "past five rows the card stops at 344.5")
-        expect(LayerRules.listHeight(masks: 4) == 150 && LayerRules.listHeight(masks: 9) == 150 && LayerRules.listHeight(masks: 1) == 60,
-               "the list scrolls inside 150")
-        expect(height(.single, 3, folded: true) == 32, "folded: 32")
-        expect(height(.pair(pair), 0) == 128 && height(.double(double), 0) == 172.5, "a pair's and a double's heights are today's")
+        expect(shows(.mask(subject.id)) && shows(.film, open: true) && shows(.film, tool: true) && !shows(.film),
+               "the page: a mask picked, opened with none, or a tool in the hand; else the mode's own column")
+        expect(!shows(.watermark(UUID()), open: true), "a watermark's page is not the masks'")
+        expect(LayerRules.listed(r).map(\.pick) == [.mask(subject.id), .mask(gradient.id), .mask(brush.id)] && LayerRules.listed(rows(.single, nil)).isEmpty,
+               "it lists the masks, not 胶片; none: what one can be made from")
+        func entry(_ rs: [LayerRow], last: LayerPick?) -> LayerPick? {
+            on("the page opens on the oldest mask") ? LayerRules.listed(rs).last?.pick : LayerRules.entry(rs, last: last)
+        }
+        expect(entry(r, last: nil) == .mask(subject.id) && entry(r, last: .mask(gradient.id)) == .mask(gradient.id)
+               && entry(r, last: .mask(UUID())) == .mask(subject.id) && entry(rows(.single, nil), last: nil) == nil,
+               "it opens on the newest mask, or the one it was last on while that is there; with none, on none")
+        func follows(_ a: LayerPiece, _ b: LayerPiece, open: Bool) -> Bool {
+            on("the page does not follow to the next photograph") ? false : LayerRules.follows(from: a, to: b, open: open)
+        }
+        expect(follows(.single, .single, open: true) && !follows(.single, .single, open: false)
+               && !follows(.single, .double(double), open: true) && !follows(.pair(pair), .single, open: true),
+               "open, it stays open from one photograph to the next; never to or from a pair or a double")
+        expect(LayerRules.step(.mask(subject.id), by: -1, in: LayerRules.listed(r)) == .mask(subject.id), "↑ stops at the first mask: it does not leave the page")
 
         // The page a pick scopes.
         func page(_ p: LayerPick, _ mode: LayerMode) -> LayerPage {
@@ -170,28 +190,21 @@ extension Color {
         expect(LayerRules.page(.mask(UUID()), piece: .single, mode: .develop, has: all, layers: layers) == .film, "a gone layer's pick: 胶片")
         expect(!LayerPick.mask(subject.id).isPicture, "a mask layer is not a picture (a pair's or a double's page)")
 
-        // The folded head.
-        func summary(_ p: LayerPick, _ rs: [LayerRow]) -> String {
-            on("the folded head leaves out the count") ? (rs.first { $0.pick == p }?.name ?? "") : LayerRules.summary(p, in: rs)
-        }
-        expect(summary(.mask(gradient.id), r) == "3 masks" + Fmt.dot + "Gradient 1", "folded: \"蒙版 3 · 渐变 1\"")
-        expect(summary(.film, rows(.single, nil)) == "Film", "no mask layer: the picked row's name alone")
-
         // A pair and a double.
         func takes(_ piece: LayerPiece) -> Bool { on("a pair takes mask layers") ? true : LayerRules.takesMasks(piece) }
         expect(takes(.single) && !takes(.pair(pair)) && !takes(.double(double)), "mask layers: a single photograph's only (M1)")
         expect(rows(.pair(pair), layers).count == 3 && rows(.double(double), layers).count == 3, "a pair's and a double's rows are today's")
-        expect(LayerRules.maskRefusal(.pair(pair)) == "Mask layers are for single photographs for now"
-               && LayerRules.maskRefusal(.double(double)) != nil && LayerRules.maskRefusal(.single) == nil, "and the foot line says why")
+        expect(LayerRules.maskRefusal(.pair(pair)) == "Masks are for single photographs for now"
+               && LayerRules.maskRefusal(.double(double)) != nil && LayerRules.maskRefusal(.single) == nil, "and it says why where one is asked for")
 
         // Names, numbered within their kind.
         func name(_ made: MaskRules.Made, _ l: LocalLayers?) -> String {
             on("a new layer reuses a taken name") ? made.name(1) : MaskRules.name(made, among: l)
         }
-        expect(name(.empty, nil) == "Layer 1" && name(.subject, nil) == "Subject 1" && name(.gradient, nil) == "Gradient 1"
+        expect(name(.empty, nil) == "Mask 1" && name(.subject, nil) == "Subject 1" && name(.gradient, nil) == "Gradient 1"
                && name(.brush, nil) == "Brush 1" && name(.background, nil) == "Background 1" && name(.person, nil) == "Person 1",
-               "the first of each kind: 图层 1, 主体 1, 渐变 1, 画笔 1, 背景 1, 人物 1")
-        expect(name(.gradient, layers) == "Gradient 2" && name(.subject, layers) == "Subject 2" && name(.empty, layers) == "Layer 1",
+               "the first of each kind: 蒙版 1, 主体 1, 渐变 1, 画笔 1, 背景 1, 人物 1")
+        expect(name(.gradient, layers) == "Gradient 2" && name(.subject, layers) == "Subject 2" && name(.empty, layers) == "Mask 1",
                "numbered within the kind: 渐变 2 after 渐变 1")
         expect(MaskRules.duplicateName(of: "Gradient 1", among: layers) == "Gradient 2" && MaskRules.duplicateName(of: "Sky", among: nil) == "Sky 2",
                "a duplicate is numbered on")
@@ -248,12 +261,11 @@ extension Color {
                "the keys stop at the ends of their ranges")
         expect(b0.sizePixels(longEdge: 6000) == 120 && abs(BrushSettings.radius(pixels: 120, longEdge: 6000) - 0.01) < 1e-12,
                "大小 is the diameter in the photograph's pixels: 0.01 of a 6000 px edge is 120")
-        // The pill (§2, §7): the tool and its size; a join only when it is not the tool's own; none for a plain gradient.
-        let pill = on("the pill says 加") ? "Add · Brush · Size 120" : MaskRules.pill(.brush, join: .add, sizePixels: 120)
-        expect(pill == "Brush · Size 120" && MaskRules.pill(.brush, join: .subtract, sizePixels: 120) == "Subtract · Brush · Size 120"
-               && MaskRules.pill(.eraser, join: .subtract, sizePixels: 80) == "Eraser · Size 80"
-               && MaskRules.pill(.linear, join: .add, sizePixels: nil) == nil && MaskRules.pill(.radial, join: .intersect, sizePixels: nil) == "Intersect · Radial Gradient",
-               "the pill: the tool and its size, a join only when not its own, none for a plain gradient")
+        // The tool in words (§2, §7): its name, with a join only when it is not the tool's own.
+        let said = on("the tool says 加") ? "Add · Brush" : MaskRules.title(.brush, join: .add)
+        expect(said == "Brush" && MaskRules.title(.brush, join: .subtract) == "Subtract · Brush" && MaskRules.title(.eraser, join: .subtract) == "Eraser"
+               && MaskRules.title(.linear, join: .add) == "Linear Gradient" && MaskRules.title(.radial, join: .intersect) == "Intersect · Radial Gradient",
+               "the tool in words: its name, a join only when not its own")
         let eraserJoin = on("橡皮 joins as 加") ? MaskPart.Join.add : MaskTool.eraser.join
         expect(eraserJoin == .subtract && MaskTool.brush.join == .add && MaskTool.brush.other == .eraser && MaskTool.eraser.other == .brush
                && MaskTool.linear.other == .linear, "橡皮 is 画笔 with 减去; ⌥ is the other of the two")
@@ -295,70 +307,62 @@ extension Color {
 
         // MASKS-SPEC §10's strings this stage shows, against their rooms (units), in en and zh-Hans.
         // (key, size, weight, room): the room is what its place leaves it, from §2's numbers.
-        let cardInner: CGFloat = 369 - 28           // the card less its 14 each side
-        let selection: CGFloat = 108.3 - 11 - 6     // a selection button less its glyph and gap (it has no insets of its own)
-        let column: CGFloat = 393 - 32              // the page's rows, 16 each side
-        let half: CGFloat = (cardInner - 8) / 2 - 20 // one of the two buttons, less its insets
+        let column: CGFloat = 393 - 32              // the page's lines, 16 each side
+        let slider: CGFloat = 92                    // a slider's name
+        let segment: CGFloat = 84 - 8               // 冲洗前 | 冲洗后
+        let join: CGFloat = (393 - 12 - 52 - 10 - 12) / 3 - 15 - 12 // 添加 · 减去 · 相交, less its glyph and insets
+        let listed: CGFloat = 230 - 12 - 24 - 31    // a source's word in its popover, less its insets and its glyph
         var measured: [(String, CGFloat, NSFont.Weight, CGFloat)] = [
-            ("Subject", 12.5, .medium, selection), ("Background", 12.5, .medium, selection),
-            ("Scene", 12.5, .semibold, 76 - 8), ("Finished", 12.5, .semibold, 76 - 8),
-            ("Changes the light reaching the film. The film develops again.", 11.5, .regular, column),
-            ("Changes the finished picture. The film and print stay as made.", 11.5, .regular, column),
-            ("Adjust", 12.5, .semibold, column - 60),
-            ("Undo", 12.5, .semibold, 60),
-            ("Film, paper and effects belong to Film", 12.5, .medium, column - 22 - 10 - 20),
-            ("Curve, wheels, HSL, channels and lens are Film’s", 12.5, .medium, column - 22 - 10 - 20),
-            ("Mask layers are for single photographs for now", 12, .regular, cardInner),
-            ("A photograph holds at most 8 Scene layers.", 12, .regular, cardInner),
-            ("A photograph holds at most 8 Finished layers.", 12, .regular, cardInner),
-            ("Exposure", 13.5, .semibold, 92), ("Temperature", 13.5, .semibold, 92), ("Tint", 13.5, .semibold, 92),
-            ("%@ masks", 12, .medium, cardInner - 20 - 60 - 8 - 90),
-            // The panel's (MASKS-SPEC §12 step 2) and the page's (step 3).
-            ("People", 12.5, .medium, selection - 19),
-            ("Opacity", 13.5, .semibold, 64), ("Combine Masks", 12.5, .medium, half - 14), ("Refine Mask…", 12.5, .medium, half),
-            ("Works on", 13, .semibold, column - 152 - 8),
-            ("Mask", 12.5, .semibold, column - 60), ("Invert", 13, .medium, column - 60), ("Feather", 13, .medium, column - 80),
-            ("The mask is empty. Choose a tool and draw it.", 12, .regular, column - 20),
-            ("Its adjustments start again from zero.", 12.5, .medium, column - 24 - 16 - 70),
-            // The panel's foot wraps (it is measured where it is drawn); one line is what it is drawn for.
-            ("This picture is being exported. Its layers wait until the export is done.", 12, .regular, 2 * cardInner),
-        ]
-        // M1b's: the tool's pill at the tool row's leading end (the four slots, the divider and 8 left to it, less the pill's
-        // own insets, glyph and chevron), the popover's labels (64), the picture's tag and the end tags (no room but their
-        // own: they are drawn on the picture), the menu's and the keys' titles (a menu's own width).
-        let pillWords = cardInner - 4 * 30 - 12.5 - 8 - (20 + 10 + 5 + 8 + 5)
-        // The longest pills, composed in each language from the catalog's words: the whole line where it fits, and
-        // where it does not (English), the line the pill falls back to (`pillLines`: the tool's name left off).
-        for (words, tool) in [(["Subtract", "Brush", "Size {a brush's}"], 1), (["Eraser", "Size {a brush's}"], 0), (["Intersect", "Radial Gradient"], 1)] {
-            for zhs in [false, true] {
-                var parts = words.map { zhs ? (zh($0) ?? "?") : $0.replacingOccurrences(of: " {a brush's}", with: "") }
-                let sized = words.last == "Size {a brush's}"
-                if sized { parts[parts.count - 1] += " 1200" }
-                let line = parts.joined(separator: " · ")
-                var less = parts; less.remove(at: tool)
-                let short = less.joined(separator: " · ")
-                let fits = width(line, 12, .medium) <= pillWords || (!zhs && width(short, 12, .medium) <= pillWords)
-                expect(!line.contains("?") && fits, "the pill \"\(line)\" fits \(Int(pillWords)) at 12, or its short line \"\(short)\" does (\(Int(width(line, 12, .medium))), \(Int(width(short, 12, .medium))))")
-            }
-        }
-        let lines = MaskRules.pillLines(.brush, join: .subtract, sizePixels: 1200)
-        expect(lines == ["Subtract · Brush · Size 1200", "Subtract · Size 1200"] && MaskRules.pillLines(.eraser, join: .subtract, sizePixels: 80) == ["Eraser · Size 80", "Size 80"],
-               "the pill's lines: whole, then without the tool's name (\(lines))")
-        measured += [
-            ("Hardness", 13.5, .semibold, 72), ("Flow", 13.5, .semibold, 72),
+            // The entry row and the way back.
+            ("Masks", 13.5, .semibold, 100), ("Adjust part of the photo", 12, .medium, 393 - 8 - 56 - 60 - 12 - 24),
+            ("%@ {how many masks}", 12.5, .medium, 60), ("%@ pictures", 12.5, .medium, 100), ("%@ missing", 12.5, .medium, 100),
+            ("Half-Frame Pair", 13.5, .semibold, 180), ("Double Exposure", 13.5, .semibold, 180),
+            // What a mask is made from.
+            ("New Mask", 13.5, .semibold, 220), ("Automatic {making a mask}", 12, .medium, 190), ("Drawn by Hand", 12, .medium, 190),
+            ("Subject", 13.5, .medium, listed - 60), ("Sky", 13.5, .medium, listed - 60), ("Background", 13.5, .medium, listed - 60),
+            ("People", 13.5, .medium, listed - 60), ("Finding", 12, .medium, 60),
+            ("Brush", 13.5, .medium, listed - 28), ("Linear Gradient", 13.5, .medium, listed), ("Radial Gradient", 13.5, .medium, listed),
+            ("Empty Mask", 13.5, .medium, listed),
+            ("Add", 12.5, .medium, join), ("Subtract", 12.5, .medium, join), ("Intersect", 12.5, .medium, join),
+            // The picked mask.
+            ("Show Mask", 13.5, .medium, 200), ("Adjust it", 13.5, .semibold, column - 160),
+            ("Before Film", 12.5, .semibold, segment), ("After Film", 12.5, .semibold, segment),
+            ("Its adjustments start again from zero.", 12.5, .medium, column - 8 - 60), ("Undo", 12.5, .semibold, 60),
+            ("Exposure", 13.5, .semibold, slider), ("Temperature", 13.5, .semibold, slider), ("Tint", 13.5, .semibold, slider),
+            ("Opacity", 13.5, .semibold, slider), ("Feather", 13.5, .semibold, slider), ("Invert", 13.5, .semibold, column - 60),
+            // The tool in the hand.
+            ("Paint", 12.5, .semibold, 62 - 8), ("Erase {a mask's brush}", 12.5, .semibold, 62 - 8), ("Done {drawing a mask}", 13, .semibold, 70),
+            ("Paint on the photo.", 12.5, .medium, column), ("Drag on the photo.", 12.5, .medium, column),
+            ("Hardness", 13.5, .semibold, slider), ("Flow", 13.5, .semibold, slider), ("Size {a brush's}", 13.5, .semibold, slider),
+            // A line that wraps: two are what it is drawn for.
+            ("Masks are for single photographs for now", 11.5, .medium, column),
+            ("A photograph holds at most 8 masks before film.", 12.5, .medium, 2 * column),
+            ("A photograph holds at most 8 masks after film.", 12.5, .medium, 2 * column),
+            ("This picture is being exported. Change it when the export is done.", 12.5, .medium, 2 * column),
+            // On the picture, and the menus' and the keys' titles (a menu's own width).
             ("Mask · %@", 12, .medium, 240), ("100 % line", 11.5, .medium, 120), ("0 % line", 11.5, .medium, 120),
-            ("Show Mask", 13, .regular, 220), ("Show Mask Alone", 13, .regular, 220), ("Put the Tool Down", 13, .regular, 220),
+            ("Show Mask Alone", 13, .regular, 220), ("Put the Tool Down, or Leave Masks", 13, .regular, 240),
+            ("Adjust After Film", 13, .regular, 220), ("Adjust Before Film", 13, .regular, 220),
             ("Larger Brush", 13, .regular, 220), ("Smaller Brush", 13, .regular, 220), ("Harder Brush", 13, .regular, 220),
             ("Softer Brush", 13, .regular, 220),
         ]
-        // A row's name at 13 semibold: what's left of the capsule past the eye, the thumbnail, "60 %" and the stage.
-        let rowName: CGFloat = 357 - 72 - 10 - 40 - 10 - 40 - 10
-        for key in ["Layer %@", "Subject %@", "Background %@", "Person %@", "Gradient %@", "Brush %@"] {
-            measured.append((key, 13, .semibold, rowName))
+        // The tool's words with a join, in each language, beside Esc and 画好了.
+        for words in [["Subtract", "Linear Gradient"], ["Intersect", "Radial Gradient"]] {
+            for zhs in [false, true] {
+                let line = words.map { zhs ? (zh($0) ?? "?") : $0 }.joined(separator: " · ")
+                let room = 393 - 28 - 2 - 8 - 34 - 10 - 98
+                expect(!line.contains("?") && width(line, 13.5, .semibold) <= CGFloat(room), "the tool's words \"\(line)\" fit \(room) (\(Int(width(line, 13.5, .semibold))))")
+            }
+        }
+        // A mask's name at 13.5 semibold: what is left of its row past the thumbnail, "60 %", ⋯ and the eye.
+        let rowName: CGFloat = 393 - 12 - 20 - 53 - 8 - 36 - 34 - 24
+        for key in ["Mask %@", "Subject %@", "Background %@", "Person %@", "Gradient %@", "Brush %@", "Sky %@"] {
+            measured.append((key, 13.5, .semibold, rowName))
         }
         if on("a label is cut") { measured.append(("Changes the light reaching the film. The film develops again.", 14, .bold, 200)) }
         for (key, size, weight, room) in measured {
-            let en = key.replacingOccurrences(of: "%@", with: "8")
+            // A key with its sense said ("Done {drawing a mask}") is its words alone in English.
+            let en = (key.components(separatedBy: " {").first ?? key).replacingOccurrences(of: "%@", with: "8")
             expect(width(en, size, weight) <= room, "en \"\(en)\" fits \(Int(room)) at \(size) (is \(Int(width(en, size, weight))))")
             guard let z = zh(key) else { expect(false, "zh-Hans has \"\(key)\""); continue }
             let filled = z.replacingOccurrences(of: "%@", with: "8")

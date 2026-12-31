@@ -543,7 +543,7 @@ private struct FilmEdgeFlowPage: View {
                           // The flow's film edge goes on the frame first, as Next would write it;
                           // this flow goes, and when it has gone the sheet that asks for the pair's
                           // second frame comes over the page under it (design/pair v2, H2).
-                          enterPair: frame.isPair ? nil : {
+                          enterPair: frame.isPair || FilmLabJPEG.barred(frame.fileName) ? nil : {
                               guard snapshot == nil else { return }
                               writeFilmEdge()
                               PairWay.leaveFilmEdge(of: frame.id, on: router)

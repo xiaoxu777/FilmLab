@@ -184,7 +184,7 @@ struct ArrangeColumn: View {
     var body: some View {
         let placement = subject.placement ?? HalfFramePair.Placement()
         VStack(spacing: 0) {
-            // Which picture: its name here, and another picture's row in the panel above moves 摆放 to it.
+            // Which picture: its name here, and another picture's row above moves 摆放 to it.
             HStack(spacing: 8) {
                 Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondaryText)
                 Text(L("Arrange") + Fmt.dot + (rows.first { $0.pick == pick }?.name ?? ""))

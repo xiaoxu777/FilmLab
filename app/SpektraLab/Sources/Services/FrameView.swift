@@ -79,12 +79,13 @@ struct FrameView: View {
             // file is missing (`DevelopedPicture.isMissing`) is drawn as no
             // develop is, from the camera's preview, until it is made again.
             let shown = FramePicture(picture: Layer2Copies.shared.served(frame) ?? developed.picture, pointSize: pointSize, contentMode: contentMode)
-            if frame.edit.printCrop.isIdentity || frame.isPair || developed.size.width <= 0 {
+            let crop = FollowedCrops.shared.onDevelop(frame)
+            if crop.isIdentity || frame.isPair || developed.size.width <= 0 {
                 shown
             } else {
                 // Edit's crop, of the finished picture (2026-10-20).
                 let base = CGSize(width: developed.size.width, height: developed.size.height)
-                GeometryPicture(geometry: frame.edit.printCrop.onFinished(base), imageSize: base, contentMode: contentMode) { points in
+                GeometryPicture(geometry: crop.onFinished(base), imageSize: base, contentMode: contentMode) { points in
                     FramePicture(picture: Layer2Copies.shared.served(frame) ?? developed.picture,
                                  pointSize: max(points, pointSize), contentMode: .fit)
                 }
@@ -131,7 +132,7 @@ struct CroppedPicture: View {
                 // place by a projection instead (`GeometryPicture`), the same one
                 // the crop page draws with.
                 GeometryPicture(geometry: geometry, imageSize: sourceSize, contentMode: contentMode) { _ in
-                    if let shown { Image(uiImage: shown).resizable() } else { Theme.plot }
+                    if let shown { Image(uiImage: DisplayPicture.drawn(shown)).resizable() } else { Theme.plot }
                 }
             } else {
                 flat(shown)
@@ -158,7 +159,7 @@ struct CroppedPicture: View {
             if contentMode == .fit { ctx.clip(to: Path(CGRect(origin: .zero, size: out))) }
             // source pixels -> output pixels
             ctx.concatenate(geometry.outputToSourceTransform(imageSize: sourceSize).inverted())
-            ctx.draw(Image(uiImage: shown), in: CGRect(origin: .zero, size: sourceSize))
+            ctx.draw(Image(uiImage: DisplayPicture.drawn(shown)), in: CGRect(origin: .zero, size: sourceSize))
         }
     }
 }

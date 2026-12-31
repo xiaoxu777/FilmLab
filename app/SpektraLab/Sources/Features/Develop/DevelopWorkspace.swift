@@ -112,8 +112,8 @@ struct DevelopWorkspace: View {
         #endif
         .onDisappear { original = false; asksReset = false }
         .onChange(of: navigation.surface) { _, _ in
-            // The pick is kept across 冲洗 and 编辑 (the owner's decision 4): a picture's row in Edit stands the
-            // tools down and says so (`LayerStandsDown`), where this used to move the pick to the film.
+            // The pick is not this page's to move: 二级调色 opens on its own column and 冲洗 gets its row back
+            // (`FilmLabGradeState.enter`, `leave`).
             original = false; asksReset = false
         }
         .onChange(of: navigation.tool) { _, _ in
@@ -145,6 +145,9 @@ struct DevelopWorkspace: View {
         next.darkroom = opening.darkroom
         next.decodeTool = opening.decodeTool
         next.panelFolded = MacDevelopWanted.step == nil ? opening.panelFolded : false
+        // The mode row's 二级调色 from the library: 调整 on the whole picture (`FilmLabGradeState.enter`). The next
+        // photograph opened while grading carries `opening.surface` and is not an entry.
+        if MacDevelopWanted.surface == .edit { FilmLabGradeState.shared.enter(session) }
         session.show(next.surface)
         if session.pageNavigation != next { session.pageNavigation = next }
         if !edgeEverywhere {
@@ -415,7 +418,7 @@ struct DevelopWorkspace: View {
     func layerPicker(_ pair: HalfFramePair) -> some View {
         HStack(spacing: 0) {
             ForEach([HalfFramePair.Layer.left, .film, .right], id: \.self) { layer in
-                choice(pair.title(layer), selected: session.layer == layer) { session.pick(layer) }
+                choice(pair.title(layer), selected: session.layer == layer) { session.pick(row: LayerPick(layer)) }
                     .disabled(navigation.surface == .edit && navigation.tool.isLive && layer != .film)
             }
         }
@@ -426,7 +429,7 @@ struct DevelopWorkspace: View {
     var pieceMarks: PieceMarks? {
         guard let pair else { return nil }
         let rects = session.developed == nil && frame.developed == nil ? pair.holeRects : session.frameRects
-        return PieceMarks(rects: rects, picked: session.layer) { session.pick($0) }
+        return PieceMarks(rects: rects, picked: session.layer) { session.pick(row: LayerPick($0)) }
     }
 
     var resetScope: PageResetScope? {

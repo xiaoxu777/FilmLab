@@ -161,7 +161,7 @@ private struct MacExportScreen: View {
     /// The picture in front (the viewer's); nil after a click on the grid's empty space.
     @State private var focus: Int? = 0
     /// The viewer beside the grid, or the grid alone (the library's switch); kept for the next batch.
-    @AppStorage("mac.export.viewerShown") private var viewerShown = true
+    @KeptSetting("mac.export.viewerShown") private var viewerShown = true
     /// The cells' size, Mac points, as the library's slider sets its own.
     @State private var cell: Double = 150
     /// Frames whose develop this page has asked for (`want`): asked once.
@@ -576,7 +576,7 @@ private struct MacExportScreen: View {
     private func viewer(frameBorder: ExportRecipe.FrameBorder?) -> some View {
         let picture = focus.flatMap { pictures.indices.contains($0) ? pictures[$0] : nil }
         return BrowserViewerSplit(image: picture?.image, open: { _ in }, frameBorder: frameBorder, exportFrameID: picture?.frameID,
-                                  credit: picture?.frameID.flatMap(credit(for:)))
+                                  credit: picture?.frameID.flatMap(credit(for:)), loupeOffered: false)
     }
 
     /// 导出's FilmLab mark over the picture in front, as its file will carry it: a running batch's own for a frame of
@@ -587,7 +587,8 @@ private struct MacExportScreen: View {
         let recipe = recipeWithFrame(recipe ?? opening)
         let running = run.isRunning && run.line(for: id) != nil
         return FilmLabCreditMarkSettings.shared.overlay(frame, edit: frame.edit, recipe: recipe, platformPad: nil, model: model,
-                                                        batch: running ? .some(exporter.batch?.creditMark) : .none)
+                                                        batch: running ? .some(exporter.batch?.creditMark) : .none,
+                                                        captionBatch: running ? .some(exporter.batch?.cameraCaption) : .none)
     }
 
     /// The switch, the count, the cells' size: the library's header, for the batch.

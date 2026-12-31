@@ -260,13 +260,15 @@ enum MacMasksCheck {
             return await MacMaskFlatCheck.run(m, r, flat: flat, broken: broken)
         }
         if broken?.hasPrefix("geometry-") == true { return await MacMaskToolsCheck.run(m, r, a: a, b24: nil, out: out, broken: broken) }
-        // A run of one part alone, while it is being worked on (`MASKS_CHECK_ONLY=find|flat`): not a gate.
+        // A run of one part alone, while it is being worked on (`MASKS_CHECK_ONLY=find|kept|flat`): not a gate.
         switch ProcessInfo.processInfo.environment["MASKS_CHECK_ONLY"] {
         case "find": return await MacMaskFindCheck.run(m, r, a: a, b: [b, c].first { $0.fileName.contains("bund") } ?? b, out: out, broken: nil)
         // The finding's cases, then M1a's kept: run 2 is M1a's kept case after them (the M1c review's item 1).
         case "findkept":
             await MacMaskFindCheck.run(m, r, a: a, b: [b, c].first { $0.fileName.contains("bund") } ?? b, out: out, broken: nil)
             return await keptRun1(m, r, a: a, c: c, clone: nil, cloneRows: [], out: out)
+        // What run 2 reads back, alone.
+        case "kept": return await keptRun1(m, r, a: a, c: c, clone: nil, cloneRows: [], out: out)
         case "flat": if let flat { return await MacMaskFlatCheck.run(m, r, flat: flat, broken: nil) }
         case "cost":
             if let b24 { await MacMaskToolsCheck.cost(m, r, a: a, b: b24) }
@@ -291,6 +293,7 @@ enum MacMasksCheck {
         if broken?.hasPrefix("find-") == true { return await MacMaskFindCheck.run(m, r, a: a, b: [b, c].first { $0.fileName.contains("bund") } ?? b, out: out, broken: broken) }
         guard let s = await develop(m, a.id) else { return r.check(false, "A opens in Develop") }
         func act(_ f: () -> Void) async { f(); await pause(0.25) }
+        let closed = !s.showsLayersPage
         // M1b's keys, pressed for real, first: after M1a's drawings they do not land (`MacMaskToolsCheck.keys`' note).
         if broken == nil { await MacMaskToolsCheck.keys(m, r, s, a: a) }
 
@@ -300,9 +303,15 @@ enum MacMasksCheck {
         // neutral): the canvas is the develop itself, as before the feature. A layer that acts would make one.
         _ = await shown(s, layers: nil)
         r.check(baseBytes != nil && !s.layer2.isActive && s.layer2.shown == nil, "neutral: with no layer the pass is idle and the canvas is the develop")
-        r.check(LayersPanel.height(s.layerPiece, session: s) == 140 + LayersPanel.margin,
-                "the panel with no mask layer is 140 high (\(LayersPanel.height(s.layerPiece, session: s) - LayersPanel.margin))")
-        await act { s.makeLayer() }                                                       // +
+        // In and out (LAYERS-SPEC §3): the page opens on nothing made yet, 返回 is the mode's own column again. The keys'
+        // ⌫ took the last mask and left the page open, as it should: it is left before it is entered.
+        await act { LayersStage.shared.leave(s) }
+        await act { LayersStage.shared.enter(s) }
+        let opened = s.showsLayersPage && s.layerPick == .film
+        await act { LayersStage.shared.leave(s) }
+        r.check(closed && opened && !s.showsLayersPage, "the 蒙版 page: closed at first, opened by its row with no mask picked, left by 返回")
+        await act { s.makeLayer() }                                                       // 空白蒙版
+        r.check(s.showsLayersPage, "a mask made is on the page")
         let id = s.layerPick.maskID
         var neutral: [(String, Bool)] = []
         func same(_ what: String) async {
@@ -432,7 +441,7 @@ enum MacMasksCheck {
         r.check(rowsAreModel(s) && rows(s).count == 2, "panel: Redo takes it away again")
         let dup = s.duplicateLayer(p1)
         await pause(0.25)
-        r.check(rowsAreModel(s) && dup.flatMap { s.edit.layers?[$0]?.name } == "Sky 2", "panel: 复制图层 — a copy, picked, numbered on")
+        r.check(rowsAreModel(s) && dup.flatMap { s.edit.layers?[$0]?.name } == "Sky 2", "panel: 复制蒙版 — a copy, picked, numbered on")
         if let dup { await act { s.removeLayer(dup) } }
         // 8 a stage.
         for _ in 0..<9 { s.makeLayer(stage: .scene) }
@@ -530,13 +539,13 @@ enum MacMasksCheck {
             await act { cs.change { $0.layers = nil; $0.setAppliesFilm(true) } }
         }
 
-        // ---- a pair: no mask rows, + and − refused, the foot says why ----
+        // ---- a pair: no mask rows, none can be made, 局部 says why ----
         if let pair = m.makePair(b.id, c.id), let ps = await develop(m, pair) {
-            let refusal = LayersPanel.foot(ps.layerPiece, session: ps)
+            let refusal = LayerRules.maskRefusal(ps.layerPiece)
             ps.makeLayer()
             r.check(!LayerRules.takesMasks(ps.layerPiece) && rows(ps).allSatisfy { $0.pick.maskID == nil } && ps.edit.layers == nil
-                    && refusal == "Mask layers are for single photographs for now",
-                    "a pair: no mask rows, + takes nothing, the foot's line (\(refusal ?? "none"))")
+                    && refusal == "Masks are for single photographs for now",
+                    "a pair: no mask rows, none is made, 局部's line (\(refusal ?? "none"))")
             await captured("13-pair-stands-down")
         } else {
             r.check(false, "a pair made of B and C opens in Develop")
@@ -579,6 +588,9 @@ enum MacMasksCheck {
             if let cs = await develop(m, c.id) {
                 cs.change { $0.layers = nil }
                 cs.pick(row: .film)
+                // The library saved just before them, so its next save is four seconds off (`LibraryPersistence.scheduleSave`)
+                // and the strokes are on disk only if the quit writes them.
+                m.library.flush()
                 MacMaskToolsCheck.stroke(cs, c.id, [MaskPoint(0.3, 0.3), MaskPoint(0.4, 0.35)])
                 MacMaskToolsCheck.stroke(cs, c.id, [MaskPoint(0.5, 0.6), MaskPoint(0.6, 0.62)])
                 MaskTools.shared.putDown()
@@ -591,30 +603,30 @@ enum MacMasksCheck {
             try? enc.encode(k).write(to: out.appendingPathComponent("kept.json"))
             r.check(true, "kept: written", k.rows.map(\.name).joined(separator: ", "))
             m.router.toLibrary()
-            await pause(1.5)        // the library and layers.json written as the page leaves
+            await pause(1.5)
+            // The check ends in `exit`, which posts none of a quit's notifications: what a quit writes is written here
+            // (without it 0 of 2 strokes were read back, by luck of the save's time: 2026-12-27).
+            m.settleForQuit()
         }
     }
 
-    /// Drawings 01, 02, 03, 11, 12 (and the folded head), 18, in the window, in both languages, on C.
+    /// Drawings 01, 02, 03, 11, 12, 18, in the window, in both languages, on C: the entry row, the page with nothing made,
+    /// and with masks.
     static func drawings(_ m: AppServices, _ r: Report, a: UUID, c: UUID, out: URL) async {
         guard let s = await develop(m, c) else { return r.check(false, "drawings: C opens in Develop") }
         s.change { $0.layers = nil }
         s.pick(row: .film)
         await settle(m)
-        await captured("01-panel-no-masks")
+        await captured("01-entry-row")
+        LayersStage.shared.enter(s)
+        await captured("01-page-no-masks")
         // 02: after 主体 (a stand-in radial part: found masks are M1c's), 场景, 曝光 +0.7.
         s.makeLayer(.subject, parts: [.radial(MaskRadial(centre: MaskPoint(0.5, 0.45), rx: 0.22, ry: 0.3, feather: 0.4))], stage: .scene)
         if let x = s.layerPick.maskID { s.changeLayer(x) { $0.scene?.exposure = 0.7 } }
         await settle(m)
-        MaskPageState.shared.maskOpen = true; MaskPageState.shared.adjustOpen = true
         await captured("02-subject-scene-page")
-        await noteIsOneLine(r, .scene)
-        r.check(LayersPanel.height(s.layerPiece, session: s) == 254.5 + LayersPanel.margin, "drawing 02: the card is 254.5 with one layer")
         // 11: the stage switched with adjustments that were not zero.
         if let x = s.layerPick.maskID { s.switchStage(x, to: .finished) }
-        // (Edit's tools are folded and ordered as the person left them: `AdjustLayout` keeps the app's own defaults
-        // domain, which a check must not write. The check's earlier build did, once: see the report.)
-        MaskPageState.shared.maskOpen = false
         await settle(m)
         await captured("11-stage-switch")
         // 03: 编辑, a 成片 layer, its six tools.
@@ -624,9 +636,8 @@ enum MacMasksCheck {
         if let x = s.layerPick.maskID { s.changeLayer(x) { $0.finished?.brightness = -18; $0.finished?.exposure = -0.4 } }
         await settle(m)
         await captured("03-finished-layer-edit")
-        await noteIsOneLine(r, .finished)
         s.show(.develop)
-        // 12: three layers, one off, one at 60 %, the middle picked; then the folded head.
+        // 12: three layers, one off, one at 60 %, the middle picked.
         s.change { $0.layers = nil }
         s.makeLayer(.subject, parts: [.radial(MaskRadial(centre: MaskPoint(0.5, 0.45), rx: 0.22, ry: 0.3, feather: 0.4))], stage: .finished)
         if let x = s.layerPick.maskID { s.setLayerOn(x, false) }
@@ -635,14 +646,9 @@ enum MacMasksCheck {
         if let x = mid { s.changeLayer(x) { $0.opacity = 0.6; $0.scene?.exposure = -1.2 } }
         s.makeLayer(.brush, parts: [.linear(MaskLinear(a: MaskPoint(0.2, 0.8), b: MaskPoint(0.4, 0.6)))], stage: .scene)
         if let x = mid { s.pick(row: .mask(x)) }
-        MaskPageState.shared.maskOpen = false
         await settle(m)
         await captured("12-several-layers")
-        r.check(LayersPanel.height(s.layerPiece, session: s) == 314.5 + LayersPanel.margin, "drawing 12: the card is 314.5 with three layers")
-        LayersStage.shared.foldedForCheck = true
-        await captured("12-several-layers-folded")
-        r.check(LayerRules.summary(s.layerPick, in: rows(s)) == "3 masks" + Fmt.dot + "Gradient 1", "drawing 12: the folded head says the count and the pick")
-        LayersStage.shared.foldedForCheck = false
+        r.check(LayerRules.listed(rows(s)).map(\.name) == ["Brush 1", "Gradient 1", "Subject 1"], "drawing 12: the page lists the three, the newest on top")
         // 18: a layer's menu open on its row, three parts on its page.
         s.change { $0.layers = nil }
         s.makeLayer(.brush, parts: [.linear(MaskLinear(a: MaskPoint(0.2, 0.8), b: MaskPoint(0.4, 0.6)))], stage: .scene)
@@ -653,30 +659,11 @@ enum MacMasksCheck {
         ], stage: .scene)
         if let x = s.layerPick.maskID {
             s.changeLayer(x) { $0.scene?.exposure = 0.7; $0.parts[1].on = false }
-            MaskPageState.shared.maskOpen = true
             await settle(m)
             await menu(on: x, named: "18-layer-menu")
         }
         s.change { $0.layers = nil }
         s.show(.develop)
-    }
-
-    /// The stage's note under the switch is one line at the column's real width (MASKS-SPEC §2, §5): measured where it
-    /// is laid out, in the running window, with the room and UIKit's own width of both sentences in the detail.
-    static func noteIsOneLine(_ r: Report, _ stage: LayerStage) async {
-        for lang in [AppLanguage.english, .simplified] {
-            Language.shared.choose(lang)
-            await pause(0.6)
-            let size = MaskPageState.shared.noteSize
-            let font = UIFont.systemFont(ofSize: 11.5, weight: .regular)
-            let widths = [LayerStage.scene, .finished].map { Int((MaskRules.note($0) as NSString).size(withAttributes: [.font: font]).width.rounded(.up)) }
-            r.check(size.height > 0 && size.height < font.lineHeight * 1.5,
-                    "the \(stage.rawValue) note is one line in \(lang.rawValue)",
-                    String(format: "room %.1f, height %.1f (a line %.1f); UIKit's widths at 11.5 regular: scene %d, finished %d",
-                           size.width, size.height, font.lineHeight, widths[0], widths[1]))
-        }
-        Language.shared.choose(.english)
-        await pause(0.3)
     }
 
     /// A row's menu presented as a secondary click presents it (`_presentMenuAtLocation:`, as `MacVariantActsCheck`),

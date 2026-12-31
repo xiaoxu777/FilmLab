@@ -93,6 +93,8 @@ struct ExportOrder: Equatable, Sendable {
     /// 导出's FilmLab mark (`ExportCreditMark`): captured when the batch started, with this frame's photograph box.
     /// Laid by the encoder on the finished file, after the border's sheet. Nil: none.
     var creditMark: ExportCreditMark.Mark? = nil
+    /// 导出's 相机信息 (`ExportCameraCaption`): this frame's words, laid with the mark. Nil: none.
+    var cameraCaption: ExportCameraCaption.Caption? = nil
     /// How the file carries its map (RFC-046): the recipe's `hdrLayoutInEffect`. Nothing without a map.
     var hdrLayout: ExportRecipe.HDRLayout = .iso
 }
@@ -570,7 +572,7 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
             bytes += pixels * UInt64(image.bitsPerPixel / 8) * 3 + (map == nil ? 0 : 2 * pixels)
         }
         // The FilmLab mark is laid on a copy of the file's picture (`ExportCreditMark.stamp`).
-        if order.creditMark != nil {
+        if order.creditMark != nil || order.cameraCaption != nil {
             let output = order.borderLayout?.output ?? PixelSize(width: image.width, height: image.height)
             bytes += UInt64(output.width * output.height) * UInt64(image.bitsPerPixel / 8)
         }
@@ -626,18 +628,32 @@ final class ExportEncodingWork: ImageEncodingWork, @unchecked Sendable {
                 }
                 // 导出's FilmLab mark, last on the pixels: in the photograph's lower right, or on the paper under it,
                 // its gain held to none.
-                if let mark = order.creditMark {
-                    let stamped = try ExportCreditMark.stamp(base, mark: mark, picture: order.borderLayout?.pictureOutput,
-                                                             band: order.borderLayout?.bandOutput)
+                // 相机信息 beside it (`ExportCameraCaption.arrange`), held the same way.
+                if order.creditMark != nil || order.cameraCaption != nil {
+                    let stamped = try ExportCameraCaption.stamp(base, mark: order.creditMark, caption: order.cameraCaption,
+                                                                picture: order.borderLayout?.pictureOutput,
+                                                                band: order.borderLayout?.bandOutput)
                     base = stamped.image
-                    if let placed = stamped.placed, var held = attachment {
-                        ExportCreditMark.hold(&held.map.codes, width: held.map.width, height: held.map.height,
-                                              subsample: held.map.subsample, under: placed)
+                    if var held = attachment {
+                        if let placed = stamped.mark {
+                            ExportCreditMark.hold(&held.map.codes, width: held.map.width, height: held.map.height,
+                                                  subsample: held.map.subsample, under: placed)
+                        }
+                        if let placed = stamped.caption {
+                            ExportCameraCaption.hold(&held.map.codes, width: held.map.width, height: held.map.height,
+                                                     subsample: held.map.subsample, under: placed)
+                        }
                         attachment = held
                     }
-                    Log.note(.export, "credit mark", ["style": stamped.placed?.plan.style.rawValue ?? "none: no room",
-                                                     "module": stamped.placed?.plan.module ?? 0,
-                                                     "on": stamped.placed.map { $0.onBand ? "border" : "photo" } ?? "-"])
+                    if order.creditMark != nil {
+                        Log.note(.export, "credit mark", ["style": stamped.mark?.plan.style.rawValue ?? "none: no room",
+                                                         "module": stamped.mark?.plan.module ?? 0,
+                                                         "on": stamped.mark.map { $0.onBand ? "border" : "photo" } ?? "-"])
+                    }
+                    if let c = order.cameraCaption {
+                        Log.note(.export, "camera caption", ["layout": stamped.caption?.plan.layout.rawValue ?? "none: no room",
+                                                            "asked": c.layout.rawValue])
+                    }
                 }
                 let written: ExportWriter.Written
                 do {

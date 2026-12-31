@@ -10,7 +10,7 @@
 //  - **A card is its picture and, under it, its name** (`StockGridCard`), as the library's tiles keep what is set
 //    on a picture under it. The chosen card's ring is round the picture; a favourite's star is at the picture's top
 //    right and a failed card's arrow on its left, as on the old card; **a cine stock wears the CINE pill at the
-//    picture's top left**, in the accent; a paper the film recommends wears the film's dot before its name. A
+//    picture's top left**, in white (the accent's until 2026-12-26: a kind of stock is not a state); a paper the film recommends wears the film's dot before its name. A
 //    greyed card (a paper that cannot print the film) is still and grey and keeps its menu.
 //  - **Only the cards on screen are asked for**: the rows in the strip's window where it is scrolled to
 //    (`StockGridLayout.shown`), so a strip scrolled past is not rendered.
@@ -304,11 +304,32 @@ private struct StockGridCell: View, Equatable {
             && a.panelActivity === b.panelActivity && a.panelVisit == b.panelVisit
     }
 
+    @State private var hovered = false
+    #if DEBUG && targetEnvironment(macCatalyst)
+    /// `--stock-compare-check` says which card is under its pointer (`StockCompareProbe.forced`).
+    private var probed: Bool { StockCompareProbe.on && StockCompareProbe.forced.film == card.film }
+    #else
+    private var probed: Bool { false }
+    #endif
+
     var body: some View {
+        let imageHeight = CGFloat(StockGridRule.imageHeight(width: Double(width)))
         StockCardButton(session: session, strip: strip, card: card, selected: chosen, live: live, tapped: tapped, face: { state, starred in
             StockGridCard(session: session, card: card, state: state, starred: starred, selected: chosen, live: live,
-                          imageHeight: CGFloat(StockGridRule.imageHeight(width: Double(width))))
+                          imageHeight: imageHeight)
         }, panelActivity: panelActivity)
+        // 胶片对比's mark (`StockCompareMark`): the picture's foot-left corner, over the button, never inside it.
+        .overlay(alignment: .topLeading) {
+            if card.strip == .film, live {
+                StockCompareMark(film: card.film, hovered: hovered || probed)
+                    .padding(.top, max(0, imageHeight - StockCompareMark.zone.height))
+            }
+        }
+        .onHover { hovered = $0 }
+        #if DEBUG && targetEnvironment(macCatalyst)
+        // `--stock-compare-check`: where the card is in the window.
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { if StockCompareProbe.on { StockCompareProbe.cells[card.film] = $0 } }
+        #endif
     }
 }
 
@@ -385,6 +406,9 @@ struct StockGridCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 3) {
             if display.recommended {
                 Circle().fill(display.filmColour).frame(width: 5, height: 5)
+                    // What the dot means, to a pointer resting on it (2026-12-26: it said nothing of itself). Its
+                    // place in the line is the 5 pt dot's; only what the pointer finds is wider.
+                    .padding(5).contentShape(Rectangle()).help(L("The paper this film recommends")).padding(-5)
                     .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
             }
             Text(verbatim: display.name)

@@ -56,6 +56,26 @@ struct HighDynamicRangeGroup: View {
         return nil
     }
 
+    /// The line under the greyed EDR switch: why, in plain words (the owner, 2026-12-21: "加个小说明吧，为什么会是灰色的").
+    /// EDR is the paper's, so it says what kept the paper away — a slide is always scanned, No Paper prints nothing —
+    /// and, where the picture can still be made brighter, what does that. Its own keys: Enlarger's reasons are terse.
+    private var edrStandsDownNote: String? {
+        guard edrReason != nil else { return nil }
+        let why: String
+        if !edit.appliesFilm {
+            why = L("Film emulation is off, so nothing is printed on paper. EDR is the paper's, so it has nothing to work on.")
+        } else if params.digitalIntermediate {
+            why = L("A Digital Intermediate is never printed on paper. EDR is the paper's, so it has nothing to work on.")
+        } else if StockCatalog.shared.isSlide(params.filmStock) {
+            why = L("A slide film is scanned as it is, never printed on paper. EDR is the paper's, so it has nothing to work on.")
+        } else {
+            why = L("No Paper is chosen, so nothing is printed. EDR is the paper's, so it has nothing to work on.")
+        }
+        // Not for a Digital Intermediate: the engine refuses Enable HDR's curve there (API-SPEC §19.2).
+        guard highlightEnabled, !params.digitalIntermediate else { return why }
+        return why + "\n" + L("For brighter highlights, use Highlight Brightness above.")
+    }
+
     @Environment(AppServices.self) private var model
 
     /// Under this the slider reads 关 (Enable HDR off); from it up it is the peak, at least the curve's smallest.
@@ -143,7 +163,7 @@ struct HighDynamicRangeGroup: View {
                         .padding(.horizontal, 16).padding(.bottom, 4)
                 }
                 toggleRow(L("Extended Dynamic Range (EDR)"),
-                          note: edrReason ?? (displays.showsHDR ? L("Contrast only; the screen gets no brighter")
+                          note: edrStandsDownNote ?? (displays.showsHDR ? L("Contrast only; the screen gets no brighter")
                                                                 : L("Brighter highlights, deeper shadows; midtones unchanged")),
                           isOn: Binding(get: { params.extendedDynamicRange },
                                         set: { on in switchPrintEDR(on) }),

@@ -8,6 +8,7 @@
 //  | 主体 (背景 by the part's invert) | `GenerateForegroundInstanceMaskRequest`, all instances, `generateScaledMask(for:scaledToImageFrom:)` | a float mask at the rendition's size, from a 512 × 512 model mask |
 //  | 人 n | whole-frame instances + human/face rectangle crops (instance first, segmentation fallback) | up to eight deduplicated people, left to right, in S |
 //  | 全部人物 | `VNGeneratePersonSegmentationRequest` `.accurate`, union every selectable row | rendition size; never excludes a person who has a row |
+//  | 天空 | `VNGenerateSkySegmentationRequest`, quality 0 (not in the SDK's headers: `VisionDetector.sky`), then `Sky.cleaned` | rendition size, half-float, edges already refined by Vision |
 //
 //  Each mask request's revision is **pinned** (`.revision1`, the only one this system lists, and recorded in the asset's
 //  provenance), never "the latest": a later system's revision 2 is a new detector, asked for by name in a later
@@ -37,6 +38,7 @@
 
 import CoreGraphics
 import CoreImage
+import Accelerate
 import CoreVideo
 import CryptoKit
 import Foundation
@@ -111,9 +113,14 @@ protocol MaskDetector: Sendable {
     func people(_ image: CGImage) async throws -> FoundPicture?
     /// Independent proposals for people the whole-frame model's four slots missed. Stand-ins need none.
     func personRegions(_ image: CGImage) async throws -> [PersonRegion]
+    /// The sky as the detector sees it, at the image's size, before `SubjectFinder.Sky.cleaned`; nil where it answers
+    /// nothing.
+    func sky(_ image: CGImage) async throws -> FoundPicture?
 }
 extension MaskDetector {
     func personRegions(_ image: CGImage) async throws -> [PersonRegion] { [] }
+    /// A stand-in with no sky of its own: the request is not there, as on a system without it.
+    func sky(_ image: CGImage) async throws -> FoundPicture? { throw SubjectFinder.Failure.unavailable("no sky request") }
 }
 
 /// All rectangles are in S (top-left). The anchor is the expected head/upper chest, not a second mask.
@@ -162,6 +169,7 @@ actor SubjectFinder {
     static let subjectDetector = "GenerateForegroundInstanceMaskRequest"
     static let personDetector = "GeneratePersonInstanceMaskRequest"
     static let peopleDetector = "GeneratePersonSegmentationRequest.accurate"
+    static let skyDetector = "VNGenerateSkySegmentationRequest.quality0+Sky.cleaned.1"
     static let revision = 1
     /// L_c (RFC-052 §4.4): a found picture is never larger.
     static let maxLongEdge = 4096
@@ -179,7 +187,7 @@ actor SubjectFinder {
     let files: FoundMaskFiles
     let renditionLongEdge: Int
     private var focused: FindTag?
-    private struct Memo { var tag: FindTag; var subject: FoundResult?; var people: PeopleResult? }
+    private struct Memo { var tag: FindTag; var subject: FoundResult?; var people: PeopleResult?; var sky: FoundResult? }
     private var memo: Memo?
     private var context: CIContext?
     private(set) var renditionProxyUsed = false
@@ -217,6 +225,21 @@ actor SubjectFinder {
         guard let found else { return nil }
         let result = Self.result(found, what: .subject, instance: 0, detector: Self.subjectDetector, tag: tag, fingerprint: fingerprint)
         remember(tag) { $0.subject = result }
+        return result
+    }
+
+    /// 天空: the sky, cleaned (`Sky.cleaned`: a lake's reflection and a snowfield cut away, its edges fitted to the
+    /// photograph). `again` as for `subject`. Nil where no sky is found.
+    func sky(_ source: FindSource, again: Bool = false) async throws -> FoundResult? {
+        let tag = source.tag
+        if !again, let memo, memo.tag == tag, let kept = memo.sky { return kept }
+        let (image, fingerprint) = try rendition(source)
+        let found: FoundPicture?
+        do { found = try await detector.sky(image) } catch { throw Self.failure(error) }
+        try landed(tag)
+        guard let found, let cleaned = Sky.cleaned(found, photograph: image) else { return nil }
+        let result = Self.result(cleaned, what: .sky, instance: 0, detector: Self.skyDetector, tag: tag, fingerprint: fingerprint)
+        remember(tag) { $0.sky = result }
         return result
     }
 
@@ -979,7 +1002,43 @@ struct VisionDetector: MaskDetector {
         return regions
     }
 
-    /// A one-component mask (8-bit or 32-bit float) as 8 bits, rows tight: v ↦ round(255 · clamp(v, 0, 1)).
+    /// 天空 through `VNGenerateSkySegmentationRequest`, a class Vision exports (its `.tbd`, and the runtime of macOS 27.2,
+    /// 2026-12-21) that neither its headers nor its Swift interface declare: asked for by name, never linked against, so
+    /// a system without it builds and runs and its 天空 stands down as "not available on this Mac". Revision 1 pinned,
+    /// as the others (the only one it lists here). Quality 0 answers at the image's size with its edges already refined
+    /// (half-float); 1 answers the model's 512 × 384 (measured `tools/sky_mask_selftest`'s Vision cases' first run,
+    /// 0.35–0.45 s cold, 0.03–0.06 s warm at 800–2048 px on an M1 Max under load).
+    func sky(_ image: CGImage) async throws -> FoundPicture? {
+        guard let request = Self.skyRequestClass, request.supportedRevisions.contains(SubjectFinder.revision),
+              request.instancesRespond(to: NSSelectorFromString("setQualityLevel:")) else {
+            throw SubjectFinder.Failure.unavailable("VNGenerateSkySegmentationRequest revision 1 is not on this system")
+        }
+        let r = request.init()
+        r.revision = SubjectFinder.revision
+        r.setValue(0, forKey: "qualityLevel")
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([r])
+        guard let o = r.results?.first as? VNPixelBufferObservation else { return nil }
+        return try Self.picture(o.pixelBuffer)
+    }
+
+    /// The request's class where this system's Vision has it (`VNImageRequestHandler` named first, so Vision is loaded
+    /// before the class is looked up by name).
+    static var skyRequestClass: VNImageBasedRequest.Type? {
+        _ = VNImageRequestHandler.self
+        return NSClassFromString("VNGenerateSkySegmentationRequest") as? VNImageBasedRequest.Type
+    }
+    static var skyAvailable: Bool { skyRequestClass?.supportedRevisions.contains(SubjectFinder.revision) ?? false }
+
+    /// IEEE half as float, by its bits (`Float16` is not on an Intel Mac).
+    static func float(half h: UInt16) -> Float {
+        let sign: Float = h & 0x8000 != 0 ? -1 : 1
+        let e = Int((h >> 10) & 0x1f), m = Float(h & 0x3ff)
+        if e == 0 { return sign * m * powf(2, -24) }
+        if e == 31 { return m == 0 ? sign * .infinity : .nan }
+        return sign * (1 + m / 1024) * powf(2, Float(e - 15))
+    }
+
+    /// A one-component mask (8-bit, 16-bit half or 32-bit float) as 8 bits, rows tight: v ↦ round(255 · clamp(v, 0, 1)).
     static func picture(_ b: CVPixelBuffer) throws -> FoundPicture {
         CVPixelBufferLockBaseAddress(b, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
@@ -999,6 +1058,14 @@ struct VisionDetector: MaskDetector {
                 let r = (base + y * row).assumingMemoryBound(to: Float.self)
                 for x in 0..<w { out[y * w + x] = UInt8((min(max(r[x], 0), 1) * 255).rounded()) }
             }
+        case kCVPixelFormatType_OneComponent16Half:
+            for y in 0..<h {
+                let r = (base + y * row).assumingMemoryBound(to: UInt16.self)
+                for x in 0..<w {
+                    let v = float(half: r[x])
+                    out[y * w + x] = v.isNaN ? 0 : UInt8((min(max(v, 0), 1) * 255).rounded())
+                }
+            }
         case let f: throw SubjectFinder.Failure.failed("a mask of pixel format \(f)")
         }
         return FoundPicture(width: w, height: h, bytes: out)
@@ -1012,4 +1079,221 @@ struct UnavailableDetector: MaskDetector {
     func subject(_ image: CGImage) async throws -> FoundPicture? { throw SubjectFinder.Failure.unavailable(why) }
     func persons(_ image: CGImage) async throws -> [FoundPicture] { throw SubjectFinder.Failure.unavailable(why) }
     func people(_ image: CGImage) async throws -> FoundPicture? { throw SubjectFinder.Failure.unavailable(why) }
+}
+
+// MARK: - 天空's clean-up
+
+extension SubjectFinder {
+    /// What is done to the detector's sky before it is a mask (the owner's pick of "A+", 2026-12-21; the comparison:
+    /// side-session notes `sky-mask/天空蒙版-方案对比.md`). Measured on `plain_bund.jpg`, `plain_street.jpg`, the
+    /// README's Iceland lake (`docs/readme/film-velvia-50.jpg`), the thumbs' snowfield and Yosemite, two dark interiors:
+    ///
+    /// 1. **Below the land, no sky** (`cutBelowBand`). Vision called the lake's mirror of the sky sky (77 % of the frame
+    ///    for 56 % of sky) and a bright snowfield sky. Each lies below a band of rows, after the sky has begun, in which
+    ///    (almost) no column is sky: the land. Everything below the first such band is cut. What it costs: sky seen
+    ///    under a bridge deck that spans the whole frame is cut with it (the brush puts it back).
+    /// 2. **Sky or nothing** (`isSky`). A dark stage answered a faint 0.58 "sky" over its floor, never ≥ 0.75; a real
+    ///    sky answers 0.98–1.0. Below `leastPeak`, or covering less than `leastShare` of the frame at ½: no sky.
+    /// 3. **Sure where Vision is nearly sure, edges on the photograph** (`refined`). Above the Iceland ridge Vision's
+    ///    edge is on the photograph's (row 292 of 535, 201 → 3 in one row) but the 20 rows of sky over it are only
+    ///    0.78–0.97 sky: a haze the sky's adjustment would fade through. So the mask is first pushed to 0 and 1 where
+    ///    it is nearly so (`sure`: a smoothstep from 0.3 to 0.7; what lies between — a fog's long fade into the sky —
+    ///    stays a fade, steeper), then, only where it is undecided (a band round its ½ edge), fitted to the
+    ///    photograph by a colour guided filter (`guidedFilter`); the sky's inside and the land are left as `sure` made
+    ///    them.
+    enum Sky {
+        /// The least peak a sky reaches (0.75).
+        static let leastPeak: UInt8 = 191
+        /// The least share of the frame a sky covers at ½.
+        static let leastShare = 0.003
+        /// A row is sky-free below this share of its columns at ½; a band is `bandRows` such rows running.
+        static let bandShare = 0.005
+        static func bandRows(_ height: Int) -> Int { max(3, height / 200) }
+
+        /// The three steps on the detector's picture (stretched over the photograph first where its size differs); nil
+        /// where no sky is left.
+        static func cleaned(_ found: FoundPicture, photograph: CGImage) -> FoundPicture? {
+            var p = found
+            if p.width != photograph.width || p.height != photograph.height {
+                p = SubjectFinder.placed(p, in: SubjectFinder.unit, width: photograph.width, height: photograph.height)
+            }
+            p = cutBelowBand(p).picture
+            guard isSky(p) else { return nil }
+            return refined(p, photograph: photograph)
+        }
+
+        /// Step 1: the rows from the first sky-free band after the sky begins cleared; `band` its first row, nil where
+        /// there is none (nothing cut).
+        static func cutBelowBand(_ p: FoundPicture) -> (picture: FoundPicture, band: Int?) {
+            let w = p.width, h = p.height
+            guard w > 0, h > 0 else { return (p, nil) }
+            var share = [Double](repeating: 0, count: h)
+            for y in 0..<h {
+                var n = 0
+                for x in 0..<w where p.bytes[y * w + x] >= 128 { n += 1 }
+                share[y] = Double(n) / Double(w)
+            }
+            guard let top = share.firstIndex(where: { $0 > 0.02 }) else { return (p, nil) }
+            let need = bandRows(h)
+            var run = 0, band: Int?
+            for y in top..<h {
+                if share[y] < bandShare { run += 1; if run >= need { band = y - need + 1; break } } else { run = 0 }
+            }
+            guard let band else { return (p, nil) }
+            var out = p
+            for i in (band * w)..<(w * h) { out.bytes[i] = 0 }
+            return (out, band)
+        }
+
+        /// Step 2: whether what is left is a sky at all.
+        static func isSky(_ p: FoundPicture) -> Bool {
+            guard !p.bytes.isEmpty, (p.bytes.max() ?? 0) >= leastPeak else { return false }
+            let covered = p.bytes.reduce(0) { $0 + ($1 >= 128 ? 1 : 0) }
+            return Double(covered) / Double(p.bytes.count) >= leastShare
+        }
+
+        /// The guided filter's window radius, in the rendition's pixels: 13 at 2048 (a long edge / 150, at least 4). A
+        /// window sharpens only within its radius of an edge and smooths beyond it, so it must reach across Vision's
+        /// rim: above the Iceland ridge ~1.2 % of the long edge. Compared on that ridge and the Bund's tree at / 300,
+        /// / 150 and / 100, ε 10⁻³ and 10⁻⁴ (2026-12-21): / 300 left half the rim; / 150 and / 100 fitted it, the tree
+        /// alike at all; ε 10⁻³ for the least noise taken from the photograph.
+        static func radius(_ p: FoundPicture) -> Int { max(4, max(p.width, p.height) / 150) }
+        static let epsilon = 1e-3
+
+        /// `sure`'s smoothstep: below `sureLow` nothing, above `sureHigh` all.
+        static let sureLow: Float = 0.3, sureHigh: Float = 0.7
+        static func sure(_ p: FoundPicture) -> FoundPicture {
+            var lut = [UInt8](repeating: 0, count: 256)
+            for v in 0..<256 {
+                let t = min(max((Float(v) / 255 - sureLow) / (sureHigh - sureLow), 0), 1)
+                lut[v] = UInt8((t * t * (3 - 2 * t) * 255).rounded())
+            }
+            return FoundPicture(width: p.width, height: p.height, bytes: p.bytes.map { lut[Int($0)] })
+        }
+
+        /// Step 3: `sure`, then inside the undecided band (a box mean of radius 2r neither ~0 nor ~1) the guided
+        /// filter's mask, faded in over the band's rim; elsewhere `sure`'s.
+        static func refined(_ found: FoundPicture, photograph: CGImage) -> FoundPicture {
+            let p = sure(found)
+            let w = p.width, h = p.height, r = radius(p)
+            let mean = boxMean(p, radius: 2 * r)
+            guard let first = mean.firstIndex(where: { $0 > 0.01 && $0 < 0.99 }),
+                  let last = mean.lastIndex(where: { $0 > 0.01 && $0 < 0.99 }),
+                  let guided = guidedFilter(p, photograph: photograph, radius: r, rows: (first / w)..<(last / w + 1)) else { return p }
+            var out = p
+            for i in 0..<(w * h) {
+                let u = mean[i]
+                guard u > 0.01 && u < 0.99 else { continue }
+                let t = min(u / 0.08, (1 - u) / 0.08, 1)
+                let v = Float(p.bytes[i]) / 255 * (1 - t) + Float(guided[i]) / 255 * t
+                out.bytes[i] = UInt8((min(max(v, 0), 1) * 255).rounded())
+            }
+            return out
+        }
+
+        /// He, Sun & Tang's colour guided filter of the mask, the photograph's colour (sRGB values, 0…1) its guide, at the
+        /// mask's size, over `rows` (the rest the mask as it was); nil where the photograph cannot be drawn. In strips of
+        /// 256 rows with a halo of 2r + 2 (the two box means' reach), so it holds ~50 MB at 2048 and not the ~200 MB of
+        /// whole planes; a strip is the same as one pass over the whole (`sky_mask_selftest` D). `CIGuidedFilter` was
+        /// tried first (2026-12-21) and is not this: at one size it hands the mask back untouched, and as an upsampler
+        /// it scales the mask's values (255 came back 73). The box means are vImage's (`vImageSepConvolve_PlanarF`,
+        /// edges extended).
+        static func guidedFilter(_ p: FoundPicture, photograph: CGImage, radius r: Int, rows: Range<Int>? = nil) -> [UInt8]? {
+            let w = p.width, h = p.height
+            guard w > 0, h > 0, let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let data = c.data else { return nil }
+            c.interpolationQuality = .high
+            c.draw(photograph, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let rgba = data.assumingMemoryBound(to: UInt8.self)
+            var out = p.bytes
+            let halo = 2 * r + 2, strip = 256, rows = (rows ?? 0..<h).clamped(to: 0..<h)
+            var y0 = rows.lowerBound
+            while y0 < rows.upperBound {
+                let y1 = min(rows.upperBound, y0 + strip), a0 = max(0, y0 - halo), a1 = min(h, y1 + halo), sh = a1 - a0, n = w * sh
+                var R = [Float](repeating: 0, count: n), G = R, B = R, P = R
+                for i in 0..<n {
+                    let j = a0 * w + i
+                    R[i] = Float(rgba[j * 4]) / 255; G[i] = Float(rgba[j * 4 + 1]) / 255; B[i] = Float(rgba[j * 4 + 2]) / 255
+                    P[i] = Float(p.bytes[j]) / 255
+                }
+                let q = guided(R, G, B, P, width: w, height: sh, radius: r, epsilon: Float(epsilon))
+                for y in y0..<y1 {
+                    for x in 0..<w { out[y * w + x] = UInt8((min(max(q[(y - a0) * w + x], 0), 1) * 255).rounded()) }
+                }
+                y0 = y1
+            }
+            return out
+        }
+
+        /// The filter on one strip's planes.
+        static func guided(_ R: [Float], _ G: [Float], _ B: [Float], _ P: [Float], width w: Int, height h: Int,
+                           radius r: Int, epsilon eps: Float) -> [Float] {
+            let n = w * h
+            func box(_ a: [Float]) -> [Float] { mean(a, width: w, height: h, radius: r) }
+            func mul(_ a: [Float], _ b: [Float]) -> [Float] { var o = [Float](repeating: 0, count: n); vDSP_vmul(a, 1, b, 1, &o, 1, vDSP_Length(n)); return o }
+            let mR = box(R), mG = box(G), mB = box(B), mP = box(P)
+            let RP = box(mul(R, P)), GP = box(mul(G, P)), BP = box(mul(B, P))
+            let RR = box(mul(R, R)), RG = box(mul(R, G)), RB = box(mul(R, B)), GG = box(mul(G, G)), GB = box(mul(G, B)), BB = box(mul(B, B))
+            var aR = [Float](repeating: 0, count: n), aG = aR, aB = aR, b = aR
+            for i in 0..<n {
+                let cR = RP[i] - mR[i] * mP[i], cG = GP[i] - mG[i] * mP[i], cB = BP[i] - mB[i] * mP[i]
+                let s11 = RR[i] - mR[i] * mR[i] + eps, s12 = RG[i] - mR[i] * mG[i], s13 = RB[i] - mR[i] * mB[i]
+                let s22 = GG[i] - mG[i] * mG[i] + eps, s23 = GB[i] - mG[i] * mB[i], s33 = BB[i] - mB[i] * mB[i] + eps
+                // the symmetric 3 × 3's inverse by its cofactors
+                let i11 = s22 * s33 - s23 * s23, i12 = s13 * s23 - s12 * s33, i13 = s12 * s23 - s13 * s22
+                let i22 = s11 * s33 - s13 * s13, i23 = s13 * s12 - s11 * s23, i33 = s11 * s22 - s12 * s12
+                let det = s11 * i11 + s12 * i12 + s13 * i13
+                let x = (i11 * cR + i12 * cG + i13 * cB) / det, y = (i12 * cR + i22 * cG + i23 * cB) / det
+                let z = (i13 * cR + i23 * cG + i33 * cB) / det
+                aR[i] = x; aG[i] = y; aB[i] = z
+                b[i] = mP[i] - x * mR[i] - y * mG[i] - z * mB[i]
+            }
+            let maR = box(aR), maG = box(aG), maB = box(aB), mb = box(b)
+            var q = [Float](repeating: 0, count: n)
+            for i in 0..<n { q[i] = maR[i] * R[i] + maG[i] * G[i] + maB[i] * B[i] + mb[i] }
+            return q
+        }
+
+        /// A (2r + 1)² box mean, edges extended (vImage's separable convolution).
+        static func mean(_ a: [Float], width w: Int, height h: Int, radius r: Int) -> [Float] {
+            var src = a, dst = [Float](repeating: 0, count: a.count)
+            let k = [Float](repeating: 1 / Float(2 * r + 1), count: 2 * r + 1)
+            src.withUnsafeMutableBufferPointer { s in
+                dst.withUnsafeMutableBufferPointer { d in
+                    var bs = vImage_Buffer(data: s.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                    var bd = vImage_Buffer(data: d.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                    _ = vImageSepConvolve_PlanarF(&bs, &bd, nil, 0, 0, k, UInt32(k.count), k, UInt32(k.count), 0, 0,
+                                                  vImage_Flags(kvImageEdgeExtend))
+                }
+            }
+            return dst
+        }
+
+        /// The mean of a (2·radius + 1)² box round each texel, in 0…1, its window cut at the picture's edges.
+        static func boxMean(_ p: FoundPicture, radius r: Int) -> [Float] {
+            let w = p.width, h = p.height
+            var t = [Float](repeating: 0, count: w * h), o = t
+            for y in 0..<h {
+                let base = y * w
+                var s: Float = 0, n: Float = 0
+                for x in 0...min(r, w - 1) { s += Float(p.bytes[base + x]); n += 1 }
+                for x in 0..<w {
+                    t[base + x] = s / n
+                    if x + r + 1 < w { s += Float(p.bytes[base + x + r + 1]); n += 1 }
+                    if x - r >= 0 { s -= Float(p.bytes[base + x - r]); n -= 1 }
+                }
+            }
+            for x in 0..<w {
+                var s: Float = 0, n: Float = 0
+                for y in 0...min(r, h - 1) { s += t[y * w + x]; n += 1 }
+                for y in 0..<h {
+                    o[y * w + x] = s / n / 255
+                    if y + r + 1 < h { s += t[(y + r + 1) * w + x]; n += 1 }
+                    if y - r >= 0 { s -= t[(y - r) * w + x]; n -= 1 }
+                }
+            }
+            return o
+        }
+    }
 }

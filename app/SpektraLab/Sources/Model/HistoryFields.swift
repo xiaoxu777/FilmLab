@@ -387,7 +387,7 @@ enum HistoryFields {
     }
 
     /// A layer's name as a label shows it: as it was named, or the stage's word where it has none.
-    private static func title(_ l: LocalLayer) -> String { l.name.isEmpty ? L("Layers") : l.name }
+    private static func title(_ l: LocalLayer) -> String { l.name.isEmpty ? L("Masks") : l.name }
 
     private static func scene<V: Equatable>(_ path: String, _ get: @escaping (SceneDeltas) -> V,
                                            _ named: @escaping (LocalLayer, SceneDeltas) -> HistoryLabel) -> HistoryField {
@@ -503,7 +503,9 @@ enum HistoryFields {
         var first: HistoryField?
         var groups = Set<HistoryGroup>()
         var count = 0
-        for field in table where field.differs(before, after) {
+        // Edit's crop goes with the photograph when the film edge is switched (`HeldEdgePlace.follow`): the edge's own step.
+        let edge = before.edit.filmEdge != after.edit.filmEdge
+        for field in table where field.differs(before, after) && !(edge && field.paths == ["edit.printCrop"]) {
             count += 1
             groups.insert(field.group)
             if first == nil || field.group.rawValue < first!.group.rawValue { first = field }

@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// The presets of the "…" menu: one sheet, and nothing over it. Saving a preset is the sheet's own second page, and a
+/// preset is renamed in its own row (2026-12-26: both used to open over the sheet — a sheet on a sheet, and an alert on
+/// a sheet). What each does is unchanged: the same name field and groups, the same Save and Cancel, Undo Delete.
 struct PresetSheet: View {
     let session: OpenFrameSession
     @Environment(AppServices.self) private var model
@@ -8,6 +11,7 @@ struct PresetSheet: View {
     @State private var renaming: LookPreset?
     @State private var rename = ""
     @State private var missing: String?
+    @FocusState private var renameFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -17,34 +21,24 @@ struct PresetSheet: View {
                 Section(L("Presets")) {
                     if model.presets.presets.isEmpty { Text(L("No presets yet")).foregroundStyle(Theme.secondaryText) }
                     ForEach(model.presets.presets) { preset in
-                        HStack {
-                            Button(preset.name) { apply(preset) }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            Menu {
-                                Button(L("Rename")) { renaming = preset; rename = preset.name }
-                                Button(L("Delete"), role: .destructive) { model.presets.delete(preset.id) }
-                            } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-                                .accessibilityLabel(preset.name + ", " + L("Presets"))
-                        }
+                        if renaming?.id == preset.id { renameRow } else { row(preset) }
                     }
                     if model.presets.canRestore { Button(L("Undo Delete")) { model.presets.restoreDeleted() } }
                 }
                 Section {
-                    Button(L("Save Preset")) { saving = true }
+                    Button(L("Save Preset")) { cancelRename(); saving = true }
                         .disabled(!model.presets.canWrite)
                 }
             }
             .navigationTitle(L("Presets")).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done")) { dismiss() } } }
-            .sheet(isPresented: $saving) { PresetSaveSheet(session: session).appEnvironment(model) }
-            .alert(L("Rename"), isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField(L("Name"), text: $rename)
-                Button(L("Save")) { if let p = renaming { _ = model.presets.rename(p.id, to: rename) }; renaming = nil }
-                Button(L("Cancel"), role: .cancel) { renaming = nil }
-            }
+            .navigationDestination(isPresented: $saving) { PresetSaveForm(session: session) }
         }
-        .macPageActions(confirmEnabled: !saving && renaming == nil,
-                        cancelEnabled: !saving && renaming == nil,
-                        confirm: { dismiss() }, cancel: { dismiss() })
+        // Return and Escape are the row's while a name is being typed, the second page's while it is up.
+        .macPageActions(confirmTitle: renaming == nil ? L("Done") : L("Save"), confirmEnabled: !saving,
+                        cancelEnabled: !saving,
+                        confirm: { if renaming == nil { dismiss() } else { commitRename() } },
+                        cancel: { if renaming == nil { dismiss() } else { cancelRename() } })
         #if DEBUG
         // MacDriver's `presetApply`: the preset of that name pressed, for a check without a mouse.
         .onReceive(NotificationCenter.default.publisher(for: MacDriver.presetApply)) { n in
@@ -52,6 +46,42 @@ struct PresetSheet: View {
         }
         #endif
     }
+
+    /// A preset: the whole row applies it (it was only the name's own letters), its menu at the end.
+    private func row(_ preset: LookPreset) -> some View {
+        HStack {
+            Button { apply(preset) } label: {
+                Text(preset.name).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Menu {
+                Button(L("Rename")) { renaming = preset; rename = preset.name; renameFocused = true }
+                Button(L("Delete"), role: .destructive) { model.presets.delete(preset.id) }
+            } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                .accessibilityLabel(preset.name + ", " + L("Presets"))
+        }
+    }
+
+    /// The row being renamed: the name's field in the name's place, Save and Cancel in the menu's.
+    private var renameRow: some View {
+        HStack(spacing: 10) {
+            TextField(L("Name"), text: $rename).submitLabel(.done)
+                .focused($renameFocused)
+                .onSubmit { commitRename() }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .accessibilityIdentifier("presets.rename.field")
+            Button(L("Cancel")) { cancelRename() }.buttonStyle(.borderless).foregroundStyle(Theme.secondaryText)
+            Button(L("Save")) { commitRename() }.buttonStyle(.borderless)
+        }
+        .onAppear { renameFocused = true }
+    }
+
+    private func commitRename() {
+        if let p = renaming { _ = model.presets.rename(p.id, to: rename) }
+        renaming = nil
+    }
+    private func cancelRename() { renaming = nil }
+
     private func apply(_ preset: LookPreset) {
         if let line = preset.clip.missingMaterialsLine { missing = line; return }
         // One step of the frame's history, named for the preset (PRD-F §3.3).
@@ -60,7 +90,14 @@ struct PresetSheet: View {
     }
 }
 
+/// Save Preset as a sheet of its own (the snapshot harness draws it alone).
 struct PresetSaveSheet: View {
+    let session: OpenFrameSession
+    var body: some View { NavigationStack { PresetSaveForm(session: session) } }
+}
+
+/// Save Preset's form: the presets sheet's second page (`PresetSheet`), Cancel and Save where they were.
+struct PresetSaveForm: View {
     let session: OpenFrameSession
     @Environment(AppServices.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -68,18 +105,18 @@ struct PresetSaveSheet: View {
     @State private var picked = ClipboardGroup.defaultSelection
 
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField(L("Name"), text: $name).submitLabel(.done)
-                    .onSubmit { save() }
-                SettingsGroupPicker(picked: $picked, edit: session.transferableSettings)
-                if let error = model.presets.error { Text(error).foregroundStyle(.red) }
-            }
-            .navigationTitle(L("Save Preset")).navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L("Cancel")) { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button(L("Save")) { save() }.disabled(!canSave) }
-            }
+        Form {
+            TextField(L("Name"), text: $name).submitLabel(.done)
+                .onSubmit { save() }
+            SettingsGroupPicker(picked: $picked, edit: session.transferableSettings)
+            if let error = model.presets.error { Text(error).foregroundStyle(.red) }
+        }
+        .navigationTitle(L("Save Preset")).navigationBarTitleDisplayMode(.inline)
+        // Cancel is the way back, as it was the way out of the sheet this used to be.
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button(L("Cancel")) { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { Button(L("Save")) { save() }.disabled(!canSave) }
         }
         .macPageActions(confirmTitle: L("Save"), confirmEnabled: canSave, confirm: save, cancel: { dismiss() })
     }
@@ -144,6 +181,9 @@ struct SettingsGroupPicker: View {
                 Text(title ?? group.title)
                 Text(group.summary(of: edit)).font(.caption).foregroundStyle(Theme.secondaryText).lineLimit(2)
             }
+            // The row has one thing to do: its words do it too, not the switch alone.
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            .onTapGesture { ticked(group).wrappedValue.toggle() }
         }.tint(Theme.accent).frame(minHeight: 44)
     }
 }

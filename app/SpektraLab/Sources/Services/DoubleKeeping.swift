@@ -111,7 +111,7 @@ extension AppServices {
     /// the first picked is the bottom — with neither held.
     func makeDouble(_ bottom: LibraryFrame.ID, _ top: LibraryFrame.ID, beginsWithFirst: Bool = false,
                     keepsOrder: Bool = false) -> LibraryFrame.ID? {
-        guard let a = library.frame(bottom), let b = library.frame(top), !a.isComposite, !b.isComposite else { return nil }
+        guard let a = library.frame(bottom), let b = library.frame(top), a.mayCombine, b.mayCombine else { return nil }
         var order = [a, b]
         if !beginsWithFirst, !keepsOrder {
             // The library's order, not the order they were picked in (the pair's `PairStart.make(.new…)`).
@@ -387,16 +387,51 @@ extension AppServices {
     /// exposure holding it was sized from the old one, and its frame is sized again (RFC-048 §5) — and
     /// developed again, where its develop is not already on its way and no page has it open.
     func resizedDoubles(holding id: LibraryFrame.ID) {
-        for item in library.frames {
-            guard let double = item.double, double.frameIDs.contains(id) else { continue }
-            let own = double.ownSize(darkroom.held(by: double))
-            guard own.width > 0, own.height > 0, own != item.originalSize else { continue }
-            library.update(item.id) { f in
-                f.originalSize = own
-                f.previewSize = own.scaled(toLongEdge: settings.previewLongEdge)
-            }
+        for item in library.frames where item.double?.frameIDs.contains(id) == true {
+            guard layDoubleAgain(item.id) else { continue }
             if library.frame(item.id)?.develop.isBusy == false, openSession(item.id) == nil { queueDouble(item.id) }
         }
+    }
+
+    /// **A double exposure's frame, sized as its photographs are cut now** — asked before anything prices a
+    /// develop of it: its page (`session(for:)`, and `OpenFrameSession.ask` for a photograph edited under an
+    /// open one), the queue (`queueDevelop`), one exposure alone (`developAlone`), an export (`ExportService`).
+    ///
+    /// Every develop reads each exposure's cut from its photograph again (`mirrored`), and the frame is the
+    /// bottom's shape: a photograph cropped, turned or given another film-edge format **by itself** makes its
+    /// double another shape, and nothing told the item. Its size stayed the one it was made at, the job was
+    /// priced by that, and the engine refuses a frame larger than the one priced (`RenderJob.isOverOpened`:
+    /// "decoded 800x800 exceeds the priced open 800x533"). It was refused the same way every time it was
+    /// asked, so the page stood on "developing" for good, over a guide of the old shape (2026-12-27).
+    ///
+    /// Asked for where it is used, not at the photograph's edit: a library made by an earlier build has such
+    /// doubles already, and an edit of a photograph does not pay for the guides of doubles nobody is looking at.
+    ///
+    /// **The size, the guide, and the film's long edge**, which is the frame's shape to say (`FrameEdit.held(to:)`):
+    /// a page holds its edit to the frame when it opens, and an export of a double nobody opened has to be on the
+    /// same film. The piece kept is not written (its cuts are read again wherever they are used), so this is no
+    /// edit of the double: its history gets no step (`DevelopRevision.isSameEdit`), and its page's Undo no entry
+    /// that undoes nothing. True when the frame was another size.
+    @discardableResult
+    func layDoubleAgain(_ id: LibraryFrame.ID) -> Bool {
+        guard let item = library.frame(id), let kept = item.double else { return false }
+        let frames = darkroom.held(by: kept)
+        guard !frames.isEmpty else { return false }
+        let double = kept.mirrored(frames)
+        let own = double.ownSize(frames)
+        guard own.width > 0, own.height > 0, own != item.originalSize else { return false }
+        // Owed while a finger is on the page's control, as `changeDouble`'s is, and drawn when it lifts.
+        let dragging = openSession(id)?.isDragging ?? false
+        if dragging { DoubleGuideOwed.ids.insert(id) } else { DoubleGuideOwed.ids.remove(id) }
+        let guide = dragging ? nil : DoubleGuide.write(double, frames: frames, id: id, in: doubleGuideFolder)
+        library.update(id) { f in
+            f.originalSize = own
+            f.previewSize = own.scaled(toLongEdge: settings.previewLongEdge)
+            f.edit = f.edit.held(to: own)
+            if let guide { f.picture = .file(guide) }
+        }
+        if guide != nil { Task.detached(priority: .utility) { DoubleGuide.discard(item.picture) } }
+        return true
     }
 
     /// The engine's meter has read one exposure of a double exposure alone (`EngineHost.Delivery.metered`,

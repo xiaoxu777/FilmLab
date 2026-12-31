@@ -5,7 +5,7 @@ import SwiftUI
 enum FilmLabSectionMotion {
     static func animation(_ reduce: Bool) -> Animation {
         reduce || FilmLabModeMotion.calmCheck ? .easeOut(duration: 0.18)
-            : .spring(response: 0.42, dampingFraction: 0.86)
+            : .spring(response: 0.42 * FilmLabSpring.slow, dampingFraction: 0.86) // 1 but for a check's `--filmlab-mode-slow`
     }
 }
 
@@ -187,6 +187,17 @@ struct FilmLabSectionHeader<Accessory: View>: View {
         case "hdr": "sun.max.circle"
         case "effects": "circle.dotted"
         case "film-format", "film-size": "viewfinder"
+        // 导出's sections, each its own (the owner, 2026-12-26: 「把小图标改成对应的，而不是全删掉」 — all of them wore
+        // the sliders below, which said nothing): where it goes, the border, the mark's QR code, the camera, the folder.
+        // 用在哪儿 is a signpost, not the paper plane: that one is 发给朋友's in the list under it, and one glyph twice
+        // on a page is the repetition this pass removes.
+        case "export.presets": "signpost.right"
+        case "export.file": "doc"
+        case "export.credit": "signature"
+        case "export.frame": "square.inset.filled"
+        case "export.creditMark": "qrcode"
+        case "export.cameraCaption": "camera"
+        case "export.save": "folder"
         default: "slider.horizontal.3"
         }
     }
@@ -208,7 +219,9 @@ struct FilmLabSectionCheck: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @MainActor private static var visited: Set<String> = []
     func body(content: Content) -> some View {
-        content.task {
+        // The perf tour presses a header by the closure its own tap runs (`FilmLabPerfTour`'s `menu:fold:`).
+        if FilmLabPerfTour.enabled { FilmLabTourHooks.folds[id] = (open, toggle) }
+        return content.task {
             guard Self.visited.insert(id).inserted else { return }
             let help = FilmLabCheckArgs.value("--filmlab-help")
             let helpOpen = (id == "decode" && ["enlarger", "edr"].contains(help ?? ""))
@@ -226,6 +239,13 @@ struct FilmLabSectionCheck: ViewModifier {
             withAnimation(FilmLabSectionMotion.animation(reduce), toggle)
         }
     }
+}
+
+/// What the perf tour presses (`menu:` steps): each section header's own fold closure, and 个性化's switches' bindings.
+@MainActor
+enum FilmLabTourHooks {
+    static var folds: [String: (open: Bool, toggle: () -> Void)] = [:]
+    static var switches: [String: Binding<Bool>] = [:]
 }
 
 /// Launch-only navigation for captures; never stored as a new preference.

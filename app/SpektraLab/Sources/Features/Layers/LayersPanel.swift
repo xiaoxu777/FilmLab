@@ -1,18 +1,19 @@
-//  LayersPanel.swift — the 图层 (Layers) panel: the card under the histogram, in 冲洗 and 编辑 alike
+//  LayersPanel.swift — what the 蒙版 page keeps, and the rows of a pair's or a double's pictures
 //  (design/layers/LAYERS-SPEC.md §2–§4, PRD-D §3.7).
 //
-//  One row per thing the page's controls can be about: 胶片 — the whole, always first — and under it a pair's
-//  two frames or a double exposure's two exposures, the top over the bottom as they lie. A single frame has one
-//  row and nothing to choose, so its panel is the head's one line. The pick is the session's
-//  (`OpenFrameSession.layerPick`): what the column under the panel shows follows it (`LayerPage`), and it is
-//  kept across 冲洗 and 编辑. A double's rows carry the eye (one exposure alone: the page's state, nothing
-//  written) and its share, and Balance is the panel's own row under them — it is about both exposures, so it
-//  is on neither's page. Which rows, their names, the eye's states and the card's height are `LayerRules`.
+//  **In and out** (方案 A, the owner's pick 2026-12-26: "图三，图层功能不明确，用户根本找不到怎么返回上级菜单。图层的显示方式
+//  请参考 Lightroom"). Until then a 图层 card stood over every column: its rows were the pictures and the masks, and the
+//  only ways back to the film's column were its 胶片 row and a line at the page's foot. Now the column holds one row
+//  (`LayersEntryRow`), and a press on it opens a page of its own (`LayersPage`) under a bar that leads back
+//  (`LayersBackBar`; Esc does the same). What is picked is still the session's (`OpenFrameSession.layerPick`): 胶片 is the
+//  column, any other row is on the page, so nothing of what a pick means has moved. `LayersStage` holds the page's own
+//  state and the ways in and out; which rows there are and when the page is shown is `LayerRules`.
 
 import SwiftUI
 
-/// What of the 图层 panel is the page's and not the piece's: the picture being arranged, the exposure a double
-/// was last about, the sheet that asks for a photograph. One for the window — there is one develop page.
+/// What of the 蒙版 page is the window's and not the piece's: which picture it is open on, the picture being arranged,
+/// the exposure a double was last about, the sheet that asks for a photograph. One for the window — there is one
+/// develop page.
 @MainActor @Observable final class LayersStage {
     static let shared = LayersStage()
 
@@ -34,21 +35,132 @@ import SwiftUI
     var asking: Asking?
     /// Export was refused, and why: the alert over the page (`LayerRules.refusal`).
     var refused: Asking?
-    /// The panel's foot line's height as drawn (it wraps): what the column lays the card by (`LayersPanel.height`).
-    var footHeight: CGFloat = 26
-    /// A mask layer asked to be renamed from the head's ⋯ (its row starts the field when it sees its id).
+    /// A mask asked to be renamed from its ⋯ (its row starts the field when it sees its id).
     var renaming: UUID?
-    #if DEBUG
-    /// The card drawn folded for `--masks-check`'s capture of the folded head, without writing the fold, which
-    /// `DevelopPanelPrefs.shared` keeps in the app's own defaults domain (a check's suite does not reach it; trap 24).
-    var foldedForCheck = false
-    #endif
+
+    /// The picture the page is open on, whether or not a row is picked there (`LayerRules.showsPage`).
+    private(set) var openOn: LibraryFrame.ID?
+    /// The row each picture's page was last on: it opens there again.
+    @ObservationIgnored private var last: [LibraryFrame.ID: LayerPick] = [:]
+    /// A pick made for the page (a photograph handed over, a change of mode) moves nothing of its own.
+    @ObservationIgnored private var quiet = false
 
     func arranging(_ frame: LibraryFrame.ID) -> LayerPick? { arranging?.frame == frame ? arranging?.pick : nil }
+
+    // MARK: in and out
+
+    /// The entry row pressed: the page, on the row it was last on, else the first (`LayerRules.entry`).
+    func enter(_ session: OpenFrameSession) {
+        guard !session.showsLayersPage else { return }
+        if let row = entry(session) {
+            session.pick(row: row)
+        } else {
+            openOn = session.frameID
+            step(forward: true)
+        }
+    }
+
+    /// A new mask with `tool`: the page with nothing picked and the tool lit, so its first stroke or drag makes the mask
+    /// (`MaskTools.beginStroke`). Put down with nothing drawn, the page goes back to the mask it was on (`rest`).
+    func begin(_ tool: MaskTool, on session: OpenFrameSession) {
+        guard LayerRules.takesMasks(session.layerPiece) else { return }
+        let was = session.showsLayersPage
+        keepLast(session)
+        session.maskPick = nil
+        openOn = session.frameID
+        MaskTools.shared.join = nil
+        MaskTools.shared.light(tool)
+        if !was { step(forward: true) }
+    }
+
+    /// 返回 and Esc: back to the mode's own column. What was only the page's goes with it: the tool in the hand, the mask
+    /// or the exposure shown alone, the open list. The edit is not touched.
+    func leave(_ session: OpenFrameSession) {
+        guard session.showsLayersPage else { return }
+        let tools = MaskTools.shared
+        keepLast(session)
+        openOn = session.frameID
+        tools.putDown()
+        tools.sources = nil
+        tools.alone = false
+        MaskFinding.shared.peopleOpen = false
+        if session.alone != nil { session.alone = nil }
+        session.maskNote = nil
+        session.pick(row: .film)
+    }
+
+    /// A mask picked by an act on the edit (made, duplicated): the page is open on its picture.
+    func holds(_ session: OpenFrameSession) {
+        if openOn != session.frameID { openOn = session.frameID }
+    }
+
+    /// The tool put down with nothing drawn and nothing picked: the mask the page was on before.
+    func rest(_ session: OpenFrameSession) {
+        guard openOn == session.frameID, session.layerPick == .film, MaskTools.shared.lit == nil, let row = entry(session) else { return }
+        session.pick(row: row)
+    }
+
+    /// Another photograph (`DevelopWorkspace.switchFrame`): the page stays open from a photograph's masks to another's,
+    /// as Lightroom's does; anything else opens on its own column. 人's rows were this photograph's people.
+    func follow(from session: OpenFrameSession, to next: LibraryFrame?) {
+        MaskFinding.shared.peopleOpen = false
+        keepLast(session)
+        guard let next else { openOn = nil; return }
+        let piece: LayerPiece = if let d = next.double { .double(d) } else if let p = next.pair { .pair(p) } else { .single }
+        openOn = LayerRules.follows(from: session.layerPiece, to: piece, open: session.showsLayersPage) ? next.id : nil
+    }
+
+    /// The photograph is on the page: with the page open on it, its mask picked; with the page not open, a row still
+    /// picked from an earlier visit is let go, so the page is never found open where nobody opened it.
+    func arrived(_ session: OpenFrameSession) {
+        quietly {
+            if openOn == session.frameID { rest(session) }
+            else if session.layerPick != .film, session.layerPick.watermarkID == nil { session.pick(row: .film) }
+        }
+    }
+
+    /// Closed without a move of its own: 二级调色 entered from another mode, whose own move it is.
+    func close(_ session: OpenFrameSession) {
+        quietly { leave(session) }
+    }
+
+    func quietly(_ act: () -> Void) {
+        let was = quiet
+        quiet = true
+        act()
+        quiet = was
+    }
+
+    /// A row picked on `session`'s picture (`OpenFrameSession.pick(row:)`): a mask or a picture is on the page, 胶片 is the
+    /// way out of it.
+    fileprivate func picked(_ row: LayerPick, on session: OpenFrameSession, wasOpen: Bool) {
+        if row.maskID != nil || row.isPicture {
+            openOn = session.frameID
+            last[session.frameID] = row
+        } else if openOn == session.frameID {
+            openOn = nil
+        }
+        let open = session.showsLayersPage
+        if open != wasOpen { step(forward: open) }
+    }
+
+    private func entry(_ session: OpenFrameSession) -> LayerPick? {
+        LayerRules.entry(LayerRules.rows(session.layerPiece, layers: session.maskLayers, has: { _ in true }), last: last[session.frameID])
+    }
+
+    private func keepLast(_ session: OpenFrameSession) {
+        let row = session.layerPick
+        if row.maskID != nil || row.isPicture { last[session.frameID] = row }
+    }
+
+    /// The column steps to the page or back as between two modes (`FilmLabModeMotion.step`).
+    private func step(forward: Bool) {
+        if !quiet { FilmLabModeMotion.step(forward: forward) }
+    }
 }
 
 extension OpenFrameSession {
-    /// What this page is of, as the 图层 panel reads it.
+    /// What this page is of, as the 蒙版 page reads it.
     var layerPiece: LayerPiece {
         if let double { return .double(double) }
         if FeatureFlags.halfFramePair, let pair { return .pair(pair) }
@@ -67,8 +179,14 @@ extension OpenFrameSession {
         }
     }
 
+    /// Whether the column is the 蒙版 page (`LayerRules.showsPage`).
+    var showsLayersPage: Bool {
+        LayerRules.showsPage(layerPiece, pick: layerPick, open: LayersStage.shared.openOn == frameID, tool: MaskTools.shared.lit != nil)
+    }
+
     /// Pick a row. Nothing is developed for it: a pick changes what the controls are about.
     func pick(row: LayerPick) {
+        let wasOpen = showsLayersPage
         stageNotice = nil
         switch layerPiece {
         case .single:
@@ -79,247 +197,91 @@ extension OpenFrameSession {
             if let l = row.doubleLayer { pickLayer(l) }
             if case .exposure(let p) = row { LayersStage.shared.lastExposure[frameID] = p }
         }
+        LayersStage.shared.picked(row, on: self, wasOpen: wasOpen)
     }
 }
 
-struct LayersPanel: View {
+/// The rows of a pair's frames or a double's exposures, the top over the bottom as they lie, and a double's Balance under
+/// them — it is about both exposures, so it is on neither's own part of the page. Over the page's controls, and over 摆放
+/// while it is open, where a row moves 摆放 to its picture.
+struct LayerPictureRows: View {
     let session: OpenFrameSession
     let frame: LibraryFrame
-    var prefs = DevelopPanelPrefs.shared
-    var stage = LayersStage.shared
+    private var stage: LayersStage { .shared }
     @Environment(AppServices.self) private var model
     @Environment(FrameCatalog.self) private var library
 
-    /// The card's margin in the column: none above (the histogram's is over it), the histogram's below.
-    static let margin = HistogramPanel.margin
-
-    /// The panel's height as the column lays it: the card (`LayerRules.height`, by the mask layers it lists), its foot
-    /// line where it has one (measured where it is drawn, `LayersStage.footHeight`), and the margin.
-    @MainActor static func height(_ piece: LayerPiece, session: OpenFrameSession, prefs: DevelopPanelPrefs = .shared) -> CGFloat {
-        let masks = LayerRules.takesMasks(piece) ? LayerRules.maskRows(session.maskLayers).count : 0
-        // A single photograph's watermark rows are rows of the same list (`LayerRules.watermarkRows`): 30 each, inside
-        // the list's cap; the mask layers' own rows under the list (不透明度, the buttons) only where there are masks.
-        let marks = piece.isSingle ? session.shownMarks.count : 0
-        let folded = folded(piece, prefs: prefs)
-        let foot = folded || foot(piece, session: session) == nil ? 0 : LayersStage.shared.footHeight
-        let list = LayerRules.takesMasks(piece) && !folded && !LayerRules.isOneLine(piece)
-            ? LayerRules.listHeight(masks: masks + marks) - LayerRules.listHeight(masks: masks) : 0
-        return LayerRules.height(piece, masks: masks, folded: folded) + list + foot + margin
-    }
-
-    /// The line at the panel's foot: why a pair or a double has no mask layer (MASKS-SPEC §4.4), or why the last layer
-    /// act was refused (8 a stage, an export reading the frame). Nil: no foot. Shown only with the mask panel.
-    @MainActor static func foot(_ piece: LayerPiece, session: OpenFrameSession) -> String? {
-        guard FeatureFlags.maskLayers else { return nil }
-        return session.maskNote ?? LayerRules.maskRefusal(piece)
-    }
-
     private var piece: LayerPiece { session.layerPiece }
-    private var folded: Bool { Self.folded(piece, prefs: prefs) }
-
-    @MainActor static func folded(_ piece: LayerPiece, prefs: DevelopPanelPrefs = .shared) -> Bool {
-        #if DEBUG
-        if LayersStage.shared.foldedForCheck { return true }
-        #endif
-        return prefs.layersCollapsed || LayerRules.isOneLine(piece)
-    }
     private var has: (UUID) -> Bool { { library.frame($0) != nil } }
-    private var rows: [LayerRow] {
-        LayerRules.rows(piece, layers: session.chromeMaskLayers, lensCorrection: session.edit.decode.lensCorrection,
-                        lensWord: session.lensWord,
-                        alone: session.alone, marks: session.shownMarks, names: model.watermarks.namesNow, has: has)
-    }
-    private var maskCount: Int { rows.filter { $0.pick.maskID != nil }.count }
-    private var markCount: Int { rows.filter { $0.pick.watermarkID != nil }.count }
 
     var body: some View {
-        let rows = rows
-        VStack(spacing: 0) {
-            head(rows)
-            FilmLabFoldBody(open: !folded) {
-                // 主体 · 背景 · 人 and the tools: a single photograph's (MASKS-SPEC §4.4: not shown on a pair or a double).
-                if LayerRules.takesMasks(piece) {
-                    MaskSelectionRow(session: session)
-                    MaskToolRow(session: session, longEdge: frame.originalSize.longEdge)
-                }
-                list(rows)
-                    .padding(.bottom, LayerRules.Metric.underRows)
-                if LayerRules.takesMasks(piece), maskCount > 0 {
-                    MaskOpacityRow(session: session)
-                    MaskButtonsRow(session: session)
-                }
-                if LayerRules.showsBalance(piece), case .double(let double) = piece {
-                    LayerBalance(frameID: frame.id, double: double)
-                }
-                if let foot = Self.foot(piece, session: session) {
-                    Text(foot).font(Theme.Font.ui(12)).foregroundStyle(Theme.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 10)
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { stage.footHeight = $0 }
-                        .accessibilityIdentifier("layers.foot")
-                }
+        VStack(spacing: 2) {
+            ForEach(LayerRules.listed(LayerRules.rows(piece, alone: session.alone, has: has))) { row($0) }
+            if LayerRules.showsBalance(piece), case .double(let double) = piece {
+                LayerBalance(frameID: frame.id, double: double)
             }
         }
-        .filmLabFoldAnimation(value: folded)
-        // The shared card's vertical margins total the same 6 pt as the former bottom margin.
-        .filmLabAdjustmentCard()
+        .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("layers.panel")
+        .accessibilityIdentifier("layers.pictures")
         // An exposure that has gone takes its eye with it.
         .onChange(of: piece) { _, now in
             if case .double(let d) = now, LayerRules.alone(session.alone, in: d, has: has) != session.alone { session.alone = nil }
         }
     }
 
-    /// The rows: 胶片, a pair's frames or a double's exposures, a photograph's mask layers. Past five rows they scroll
-    /// inside 150 and the card stops growing (MASKS-SPEC §2).
-    @ViewBuilder private func list(_ rows: [LayerRow]) -> some View {
-        let content = VStack(spacing: 0) {
-            ForEach(rows) { row in
-                if let id = row.pick.maskID, let layer = session.chromeMaskLayers?[id] {
-                    MaskLayerRowView(row: row, layer: layer, picked: row.pick == session.layerPick, source: frame.originalSize,
-                                     session: session)
-                } else if let id = row.pick.watermarkID, let mark = session.shownMarks.first(where: { $0.id == id }) {
-                    WatermarkLayerRowView(row: row, placement: mark, picked: row.pick == session.layerPick, session: session)
-                } else {
-                    pictureRow(row)
-                }
-            }
-        }
-        if LayerRules.takesMasks(piece), rows.count > 5 {
-            ScrollView(.vertical) { content }
-                .scrollIndicators(.automatic)
-                .frame(height: LayerRules.listHeight(masks: maskCount + markCount))
-        } else {
-            content
-        }
-    }
-
-    private func pictureRow(_ row: LayerRow) -> some View {
-        // 摆放 open: a picture's row moves 摆放 to that picture; 胶片 stands down until it closes.
+    private func row(_ row: LayerRow) -> some View {
         let arranging = stage.arranging(frame.id) != nil
-        return LayerRowView(row: row, picked: row.pick == session.layerPick, picture: picture(row),
+        return LayerRowView(row: row, picked: row.pick == session.layerPick,
+                            picture: row.photograph.flatMap { library.frame($0)?.picture },
                             pick: {
                                 guard arranging else { session.pick(row: row.pick); return }
                                 guard LayerRules.arrangeable(row) else { return }
                                 session.pick(row: row.pick)
                                 stage.arranging = .init(frame: frame.id, pick: row.pick)
                             },
-                            eye: { eye(row) }, add: { stage.asking = .init(frame: frame.id, pick: row.pick) })
+                            eye: {
+                                guard case .exposure(let position) = row.pick else { return }
+                                model.showAlone(frame.id, LayerRules.eyeTapped(position, alone: session.alone))
+                            },
+                            add: { stage.asking = .init(frame: frame.id, pick: row.pick) },
+                            menu: { if !arranging { LayerMenu(session: session, frame: frame, row: row.pick) } })
             .opacity(arranging && !LayerRules.arrangeable(row) ? 0.4 : 1)
-            .contextMenu { if !arranging { LayerMenu(session: session, frame: frame, row: row.pick) } }
-    }
-
-    private func head(_ rows: [LayerRow]) -> some View {
-        let single = LayerRules.isOneLine(piece)
-        let summary = LayerRules.summary(session.layerPick, in: rows)
-        return FilmLabAdjustmentHeader(open: !folded, symbol: "square.3.layers.3d",
-                                       toggle: { if !single { prefs.layersCollapsed.toggle() } }) {
-            HStack(spacing: 6) {
-                FilmLabSectionTitle(L("Layers"), open: !folded)
-                if folded {
-                    Text(summary).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.secondaryText).lineLimit(1)
-                        .layoutPriority(-1)
-                }
-            }
-            .accessibilityLabel(L("Layers"))
-            .accessibilityValue(LayerRules.takesMasks(piece)
-                                ? L("\(rows.count) layers, \(rows.first { $0.pick == session.layerPick }?.name ?? "") picked") : summary)
-            .accessibilityHint(single ? "" : folded ? L("Shows the layers") : L("Folds the layers away"))
-            .accessibilityIdentifier("layers.fold")
-        } accessory: {
-            HStack(spacing: 0) {
-                if FeatureFlags.maskLayers, !folded {
-                    // + − ⋯ (MASKS-SPEC §2): ⋯ is the picked mask layer's menu on a photograph, today's on a pair or a double.
-                    // Folded, the head is its title and its words alone (drawing 12's inset): nothing to act on is shown.
-                    WatermarkAddDisc(session: session)
-                        .padding(.leading, 8)
-                    MaskHeadButtons(takesMasks: LayerRules.takesMasks(piece), picked: session.layerPick.maskID ?? session.layerPick.watermarkID,
-                                    add: { session.makeLayer() },
-                                    remove: {
-                                        if let id = session.layerPick.maskID { session.removeLayer(id) }
-                                        else if let id = session.layerPick.watermarkID { session.removeWatermark(id) }
-                                    },
-                                    menu: { headMenu },
-                                    menuEnabled: !piece.isSingle || session.chromeMaskLayer != nil || session.pickedMark != nil)
-                        .padding(.leading, 6)
-                } else if !single {
-                    Menu { LayerMenu(session: session, frame: frame, row: session.layerPick) } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondaryText)
-                            .frame(width: 28, height: 28).contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .padding(.leading, 6)
-                    .accessibilityLabel(L("Layer actions"))
-                    .accessibilityIdentifier("layers.menu")
-                }
-            }
-        }
-        .frame(height: LayerRules.Metric.head)
-        .accessibilityAction(named: folded ? L("Shows the layers") : L("Folds the layers away")) {
-            if !single { prefs.layersCollapsed.toggle() }
-        }
-        .modifier(FilmLabSectionCheck(id: "layers", open: !folded, toggle: { if !single { prefs.layersCollapsed.toggle() } }))
-    }
-
-    @ViewBuilder private var headMenu: some View {
-        if let mark = session.pickedMark {
-            WatermarkLayerMenu(session: session, placement: mark)
-        } else if let layer = session.chromeMaskLayer {
-            MaskLayerMenu(session: session, layer: layer, rename: { LayersStage.shared.renaming = layer.id })
-        } else {
-            LayerMenu(session: session, frame: frame, row: session.layerPick)
-        }
-    }
-
-    private func picture(_ row: LayerRow) -> PictureRef? {
-        row.photograph.flatMap { library.frame($0)?.picture }
-    }
-
-    private func eye(_ row: LayerRow) {
-        guard case .exposure(let position) = row.pick else { return }
-        model.showAlone(frame.id, LayerRules.eyeTapped(position, alone: session.alone))
     }
 }
 
-/// One row of the panel: the eye's slot, the thumbnail, the name, and what trails it.
-struct LayerRowView: View {
+/// One picture's row: its thumbnail, its name, and at its end its share, its menu while it is picked, and its eye.
+struct LayerRowView<Actions: View>: View {
     let row: LayerRow
     let picked: Bool
     let picture: PictureRef?
     let pick: () -> Void
     let eye: () -> Void
     let add: () -> Void
+    @ViewBuilder let menu: () -> Actions
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 0) {
-            eyeSlot.frame(width: 20, height: 28)
-            thumbnail.frame(width: 30, height: 20)
-                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                .padding(.leading, 6)
+            thumbnail.frame(width: LayerRowMetric.thumbnail.width, height: LayerRowMetric.thumbnail.height)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             Text(row.name)
-                .font(Theme.Font.ui(13, picked ? .semibold : .medium))
-                .foregroundStyle(picked ? Theme.text : row.isEmpty ? Theme.secondaryText : Theme.text)
+                .font(Theme.Font.ui(13.5, picked ? .semibold : .medium))
+                .foregroundStyle(row.isEmpty && !picked ? Theme.secondaryText : Theme.text)
                 .lineLimit(1)
-                .padding(.leading, 10)
+                .padding(.leading, 11)
             Spacer(minLength: 8)
             trailing
+            if picked { LayerRowMenu(menu: menu) }
+            eyeSlot
         }
-        .padding(.leading, 6).padding(.trailing, 10)
-        .frame(height: 28)
-        .background {
-            // FilmLab 暗房 (design A): the picked row raised with a hairline, not filled white.
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(picked ? Theme.field : .clear, lineWidth: 1)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(picked ? Theme.card : hovering ? Theme.card : .clear))
-        }
+        .padding(.horizontal, 10)
+        .frame(height: LayerRowMetric.height)
         .contentShape(Rectangle())
         .onTapGesture(perform: pick)
+        .contextMenu(menuItems: menu)
+        .modifier(LayerRowGround(picked: picked, hovering: hovering))
         .onHover { hovering = $0 }
-        .padding(.horizontal, 6)
-        .frame(height: LayerRules.Metric.row)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.name)
         .accessibilityValue(value)
@@ -346,12 +308,12 @@ struct LayerRowView: View {
         if row.eye != .none, case .exposure(let position) = row.pick {
             Button(action: eye) {
                 Image(systemName: row.eye == .out ? "eye.slash" : "eye")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(row.eye == .alone ? Theme.accent : picked ? Theme.text.opacity(row.eye == .out ? 0.45 : 0.8)
-                                     : row.eye == .out ? Theme.dim : Theme.secondaryText)
-                    .frame(width: 20, height: 28).contentShape(Rectangle())
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(row.eye == .alone ? Theme.accent : row.eye == .out ? Theme.dim : Theme.secondaryText)
+                    .frame(width: 28, height: LayerRowMetric.height).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.trailing, -4)
             .help(row.eye == .alone ? L("Show Both Exposures") : L("Show Alone"))
             .accessibilityLabel(row.eye == .alone ? L("Show Both Exposures") : L("Show Alone"))
             .accessibilityIdentifier("layers.eye." + (position == .top ? "top" : "bottom"))
@@ -360,23 +322,18 @@ struct LayerRowView: View {
 
     @ViewBuilder private var thumbnail: some View {
         switch row.content {
-        case .film:
-            ZStack {
-                (picked ? Theme.text.opacity(0.12) : Theme.card)
-                Image(systemName: "film").font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(picked ? Theme.accent : Theme.secondaryText)
-            }
         case .photograph:
-            if let picture { FramePicture(picture: picture, pointSize: 30) } else { Theme.card }
+            if let picture { FramePicture(picture: picture, pointSize: LayerRowMetric.thumbnail.width) } else { Theme.card }
         case .missing:
             ZStack {
                 Theme.card
-                Image(systemName: "questionmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.dim)
+                Image(systemName: "questionmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.dim)
             }
         case .empty:
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .strokeBorder(picked ? Theme.text.opacity(0.5) : Theme.dim, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))        case .mask, .watermark:
-            // A mask layer's row is `MaskLayerRowView`'s, a watermark's `WatermarkLayerRowView`'s, never this one's.
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(picked ? Theme.text.opacity(0.5) : Theme.dim, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+        case .film, .mask, .watermark:
+            // 胶片 is the column the page came from; a mask's row is `MaskLayerRowView`'s.
             Color.black
         }
     }
@@ -384,25 +341,59 @@ struct LayerRowView: View {
     @ViewBuilder private var trailing: some View {
         if row.isEmpty {
             Button(action: add) {
-                Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(picked ? Theme.text : Theme.accent)
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
+                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 28, height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(L("Add a photograph"))
             .accessibilityLabel(L("Add a photograph"))
             .accessibilityIdentifier("layers.add." + row.pick.key)
         } else if case .missing = row.content {
-            Text(L("Not in the library")).font(Theme.Font.ui(12, .medium))
-                .foregroundStyle(picked ? Theme.text.opacity(0.7) : Theme.dim).lineLimit(1)
+            Text(L("Not in the library")).font(Theme.Font.ui(12, .medium)).foregroundStyle(Theme.dim).lineLimit(1)
         } else if let share = row.shareText {
-            Text(share).font(Theme.Font.ui(12, .medium).monospacedDigit())
-                .foregroundStyle(picked ? Theme.text.opacity(0.75) : Theme.secondaryText).lineLimit(1)
+            Text(share).font(Theme.Font.ui(12, .medium).monospacedDigit()).foregroundStyle(Theme.dim).lineLimit(1)
+                .padding(.trailing, picked ? 0 : 8)      // the picked row's ⋯ has room of its own
         }
     }
 }
 
-/// Balance, the panel's own row: the top's share of the frame's light, developed while it is dragged (R2).
+/// The page's rows, a mask's and a picture's alike.
+enum LayerRowMetric {
+    static let height: CGFloat = 40
+    static let thumbnail = CGSize(width: 42, height: 28)
+    /// Where the words start, from the card's inner edge: the parts under a mask line up with its name.
+    static let words: CGFloat = 10 + 42 + 11
+}
+
+/// The picked row's ground, and the hovered one's: a plain fill, no line round it.
+struct LayerRowGround: ViewModifier {
+    let picked: Bool
+    let hovering: Bool
+    func body(content: Content) -> some View {
+        content
+            .background(picked ? Theme.card : hovering ? Theme.card.opacity(0.5) : .clear,
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .padding(.horizontal, 6)
+    }
+}
+
+/// ⋯ on the picked row: what a secondary click on the row opens.
+struct LayerRowMenu<Actions: View>: View {
+    @ViewBuilder let menu: () -> Actions
+    var body: some View {
+        Menu(content: menu) {
+            Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.text)
+                .frame(width: 28, height: LayerRowMetric.height).contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .padding(.leading, 6)
+        .accessibilityLabel(L("More"))
+        .accessibilityIdentifier("layers.menu")
+    }
+}
+
+/// Balance, under the rows: the top's share of the frame's light, developed while it is dragged (R2).
 struct LayerBalance: View {
     let frameID: LibraryFrame.ID
     let double: DoubleExposure
@@ -413,18 +404,13 @@ struct LayerBalance: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Rectangle().fill(Theme.rule).frame(height: 0.5)
             // The one slider's parts (`ValueSlider`): its field reads and takes a percentage, which the whole
             // slider's field cannot (it parses a bare number as the value), and "Top 50 %" does not fit 62 units.
             HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(L("Balance")).font(Theme.Font.ui(13.5, .semibold)).foregroundStyle(Theme.text)
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                    // Whose share the number is: the top's.
-                    Text(L("Top’s share")).font(Theme.Font.ui(10.5)).foregroundStyle(Theme.dim)
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                }
-                    .frame(width: 64, alignment: .trailing)
+                // Whose share the number is (the top's) its tip says; each row over it has its own share.
+                Text(L("Balance")).font(Theme.Font.ui(13.5, .semibold)).foregroundStyle(Theme.text)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(width: 92, alignment: .trailing)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) { model.setDoubleBalance(frameID, 0.5) }
                     .accessibilityHidden(true)
@@ -439,13 +425,12 @@ struct LayerBalance: View {
                                 model.balanceDrag(frameID, down ? .began : .ended)
                             })
                     .frame(height: 28)
-                SliderField(shown: "\(Int((share * 100).rounded())) %", width: 62,
+                SliderField(shown: "\(Int((share * 100).rounded())) %", width: 78,
                             parse: { SliderField.number(from: $0.replacingOccurrences(of: "%", with: "")).map { $0 / 100 } },
                             commit: { model.setDoubleBalance(frameID, $0.clamped(to: BalanceTrack.range)) })
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .frame(height: 40)
-            .padding(.bottom, 4)
         }
         .help(L("Top’s share"))
         .accessibilityElement(children: .contain)
@@ -455,7 +440,7 @@ struct LayerBalance: View {
     }
 }
 
-/// What a row can be asked to do: the head's menu, and the row's own on a secondary click.
+/// What a picture's row can be asked to do: its ⋯, and a secondary click.
 struct LayerMenu: View {
     let session: OpenFrameSession
     let frame: LibraryFrame

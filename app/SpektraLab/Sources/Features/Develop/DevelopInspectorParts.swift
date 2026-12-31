@@ -80,6 +80,7 @@ extension DevelopWorkspace {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 5)
                 .frame(minHeight: FoldHeader<EmptyView, EmptyView>.height)
+                .switchRow(session.binding(\.params.antihalationRemoved))
                 wideEffects
                 // 漏光 (PRD-D §3.3): light on the film, beside its other effects; a single frame's, on an engine that has it.
                 if pair == nil, frame.pair == nil, EngineFeatures.offers(.leaks) { LeakSection(session: session) }
@@ -158,13 +159,10 @@ final class DevelopPanelPrefs {
     private static let enlargerFoldKey = "develop.wide.enlarger.collapsed"
     private static let effectsFoldKey = "develop.wide.effects.collapsed"
     private static let filmSizeFoldKey = "develop.wide.filmSize.collapsed"
-    private static let layersFoldKey = "develop.wide.layers.collapsed"
     private static let sideUnitKey = "develop.wide.filmSize.sideUnit"
     static let filmEdgeFilterKey = "develop.filmEdge.formatFilter"
 
     var histogramCollapsed: Bool { didSet { defaults.set(histogramCollapsed, forKey: Self.histogramFoldKey) } }
-    /// 图层, the card under the histogram, folds to its head (LAYERS-SPEC §3): open until folded.
-    var layersCollapsed: Bool { didSet { defaults.set(layersCollapsed, forKey: Self.layersFoldKey) } }
     var filmRowCollapsed: Bool { didSet { defaults.set(filmRowCollapsed, forKey: Self.filmFoldKey) } }
     var paperRowCollapsed: Bool { didSet { defaults.set(paperRowCollapsed, forKey: Self.paperFoldKey) } }
     /// Decode, 片边 Film Edge and 日期后背
@@ -198,7 +196,6 @@ final class DevelopPanelPrefs {
         enlargerCollapsed = defaults.bool(forKey: Self.enlargerFoldKey)
         effectsCollapsed = defaults.bool(forKey: Self.effectsFoldKey)
         filmSizeCollapsed = defaults.bool(forKey: Self.filmSizeFoldKey)
-        layersCollapsed = defaults.bool(forKey: Self.layersFoldKey)
         sideUnit = defaults.string(forKey: Self.sideUnitKey).flatMap(SideUnit.init(rawValue:)) ?? .mm
         filmEdgeFilter = defaults.string(forKey: Self.filmEdgeFilterKey).flatMap(FilmEdgeFormat.Filter.init(rawValue:)) ?? .all
     }

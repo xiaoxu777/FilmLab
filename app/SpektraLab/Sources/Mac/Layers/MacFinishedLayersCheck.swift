@@ -18,6 +18,9 @@
 //    - **a tile's copy**: `Layer2Copies.served`, the library's, the browser's and the Light Table's picture;
 //    - **the export**: a PNG at the page's long edge, through `ExportService` (the file is already cut).
 //
+//  The film edge's framing is looked at as 个性化 and 导出 show it (`OpenFrameSession.showsFilmEdge`): 冲洗 and 二级调色
+//  hold the edge back on purpose (the owner, 2026-11-24), and their page has another picture for Edit's crop to cut.
+//
 //  Each against the export: 16 × 16 block means in sRGB codes (MacLayersCheck's bar: mean ≤ 3), and the layers' own
 //  move on the page beside it (the same means, the page against its develop without Edit: it must be several times
 //  the bar, or agreement within it says nothing). Writes `<out>/finished-layers-check.json` and the pictures. Exit 0
@@ -107,9 +110,10 @@ enum MacFinishedLayersCheck {
         ]
         for (name, file, develops, mutate) in cases {
             let stamp = session.developed?.stamp
+            session.showsFilmEdge = file == "edge"
             session.change(mutate)
             if develops {
-                for _ in 0..<600 where session.developed?.stamp == stamp { try? await Task.sleep(for: .milliseconds(100)) }
+                for _ in 0..<600 where session.developed?.stamp == stamp || session.isCatchingUp { try? await Task.sleep(for: .milliseconds(100)) }
             }
             guard let frame = model.library.frame(id), let base = session.developedCGImage else { step(name, false, "no develop"); continue }
             let expected = model.finishedLayers(frame, edit: session.edit)
@@ -210,6 +214,7 @@ enum MacFinishedLayersCheck {
         }
         // Back as it was: no layer, no framing.
         session.change { $0 = .default }
+        session.showsFilmEdge = false
     }
 
     // MARK: helpers (MacLayersCheck's)

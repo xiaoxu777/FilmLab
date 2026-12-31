@@ -32,10 +32,20 @@ struct DevicePolicy: Sendable {
 
     let tier: Tier
     let limits: Limits
+    /// A film-side control's drag is developed as it moves, one develop out at a time (`OpenFrameSession.commit`),
+    /// where a preview develop is a fraction of a second: on the Mac's standard and high tiers (57–68 ms of engine at
+    /// 1,920 px on an M1 Max, the owner's log of 2.8.3, 862 develops). The low tier and the touch hosts (203–216 ms on
+    /// the reference device) keep the develop at the hand's rest (RFC-036 §3.5).
+    var filmSideFollowsDrag: Bool
 
     init(developCapMegapixels: Double, tier: Tier = .standard) {
         self.developCapMegapixels = developCapMegapixels
         self.tier = tier
+        #if targetEnvironment(macCatalyst)
+        filmSideFollowsDrag = tier != .low
+        #else
+        filmSideFollowsDrag = false
+        #endif
         limits = switch tier {
         case .low:
             Limits(previewLongEdge: 1600, thumbnailCacheBytes: 48 << 20, thumbnailDecodes: 2,

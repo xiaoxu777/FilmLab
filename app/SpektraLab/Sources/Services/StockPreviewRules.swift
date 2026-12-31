@@ -54,7 +54,9 @@ enum StockCardLoadingFace {
 
 /// One card of a strip: the film and paper it shows the frame through.
 struct StockPreviewCard: Identifiable, Hashable, Sendable {
-    enum Strip: String, Hashable, Sendable { case film, paper }
+    /// `compare`: 胶片对比's candidates (`StockPreviewCompare.swift`), rendered larger than a card and whole, never cut
+    /// to a card's shape; asked for by the compare page, not by a strip.
+    enum Strip: String, Hashable, Sendable { case film, paper, compare }
 
     let strip: Strip
     let film: String
@@ -113,6 +115,22 @@ enum StockPreviewRules {
         let papers = brandOrder(catalog.papers, catalog).filter { catalog.canPrint(film: film, on: $0.id) }
             .map { StockPreviewCard(strip: .paper, film: film, paper: $0.id) }
         return first + (takesDigitalIntermediate(film, catalog) ? [digitalIntermediateCard(under: film)] : []) + papers
+    }
+
+    /// 胶片对比's card of `film` (`StockPreviewCompare.swift`): its own slot, its own picture size.
+    /// The edit 胶片对比 renders a candidate at full size with (`StockCompareFull`): the candidate's own
+    /// (`edit(_:from:)`), and of the picture its tile shows — a card's, with no date back drawn on it. Nil where the
+    /// full render would be another picture than the card (a film edge's border round it): there the zoom stays the
+    /// card's own pixels.
+    static func compareFullEdit(_ film: String, from frame: FrameEdit, _ catalog: StockCatalog = .shared) -> FrameEdit? {
+        var e = edit(compareCard(film), from: frame, catalog)
+        guard !(e.appliesFilm && e.filmEdge.effective) else { return nil }
+        e.dateBack.active = false
+        return e
+    }
+
+    static func compareCard(_ film: String) -> StockPreviewCard {
+        StockPreviewCard(strip: .compare, film: film, paper: nil)
     }
 
     static func noPaperCard(under film: String) -> StockPreviewCard {
@@ -192,8 +210,18 @@ enum StockPreviewRules {
 
     /// The frame's edit as a card renders it: `params` in place of its own,
     /// and the rest as it is (the decode, the crop, the film's framing).
+    ///
+    /// A compare candidate (`Strip.compare`) is what keeping it gives: the frame's own film as the frame stands —
+    /// its paper, its No Paper or DI as chosen — and any other film loaded as a tap on its card loads it
+    /// (`FilmParams.load(film:)`: its own paper, the DI off).
     static func edit(_ card: StockPreviewCard, from frame: FrameEdit, _ catalog: StockCatalog = .shared) -> FrameEdit {
         var e = frame
+        if card.strip == .compare {
+            guard card.film != frame.params.filmStock else { return e }
+            e.params.load(film: card.film, catalog: catalog)
+            e.params = e.params.heldToItsFilm(catalog: catalog)
+            return e
+        }
         e.params = params(card, from: frame.params, catalog)
         return e
     }
@@ -241,7 +269,7 @@ extension StockPreviewRules {
     /// over a paper picked since).
     static func pick(_ card: StockPreviewCard, film: String, paper: String) -> StockPick? {
         switch card.strip {
-        case .film: return card.film == film ? nil : .film(card.film)
+        case .film, .compare: return card.film == film ? nil : .film(card.film)
         case .paper:
             guard let p = card.paper, p != paper else { return nil }
             return card.isNoPaper ? .noPaper : card.isDigitalIntermediate ? .digitalIntermediate : .paper(p)
@@ -282,6 +310,11 @@ enum StockPreviewSize {
     /// (`preview_long_edge`'s range is 800…8192). The live tier, labelled as
     /// that, never as `full`.
     static let renderLongEdge = 800
+    /// 胶片对比's pictures (`StockPreviewCompare.swift`): rendered from the strip's own open, at its size — no decode of
+    /// their own, and no larger than the pixels the strip holds — and kept whole, in the picture's shape. Two to
+    /// four tiles of a window are 600–1,200 px wide on a Retina screen; 1,600 px is each one sharp, and zoomed in
+    /// the page's own develop is the one to judge grain by.
+    static let compareLongEdge = openLongEdge
 
     /// What a card keeps of its render: the smallest picture that covers the
     /// card at 3× in this picture's shape — 336 × 252 for a 4:3 frame on its
@@ -324,6 +357,12 @@ enum StockPreviewKey {
             }
         }
         return hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A compare picture's key (`StockPreviewSize.compareLongEdge`, kept whole): its card's, moved, so a compare
+    /// picture and a card are never one file or one place in memory, whatever sizes they are rendered at.
+    static func whole(_ key: String) -> String {
+        SHA256.hash(data: Data(("compare whole " + key).utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Eight hex of a word: what a frame's pixels are read from, in its cards' names.

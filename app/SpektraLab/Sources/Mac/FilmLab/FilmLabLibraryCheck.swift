@@ -16,6 +16,7 @@
 //    mark:NAME             nothing here: the script outside takes a picture
 //    filter:NAME           a roll filter (all, flagged, rejected, …)      hide-rejected:on|off
 //    window:1500x900       the window's size, points
+//    loupe:0.3+0.6 | off   the viewer's loupe opened on that spot (`MacLoupe`) | put away   loupe-mag:2   its magnification
 //    say                   one line of the state to ~/Library/Logs/FilmLab-library-check.txt
 //  Every step also writes its name and the time to that file, so a script outside knows when to take its pictures.
 //  `--filmlab-library-hover NAME` draws the cell whose file name starts with NAME as under the pointer.
@@ -102,6 +103,10 @@ enum FilmLabLibraryCheck {
             var frame = scene.effectiveGeometry.systemFrame
             frame.size = CGSize(width: size[0], height: size[1])
             scene.requestGeometryUpdate(.Mac(systemFrame: frame))
+        case "loupe":
+            let xy = arg.split(separator: "+").compactMap { Double($0) }
+            if xy.count == 2 { MacLoupe.shared.open(at: CGPoint(x: xy[0], y: xy[1])) } else { MacLoupe.shared.close() }
+        case "loupe-mag": if let m = Double(arg) { MacLoupe.shared.magnification = CGFloat(m) }
         case "say":
             let flags = chosen.map { "\($0.fileName)=\(FilmLabFlags.shared.flag($0)?.rawValue ?? "none")" }.joined(separator: " ")
             let all = store.images
@@ -110,7 +115,8 @@ enum FilmLabLibraryCheck {
                 + " · preview \(FilmLabLibraryLayout.shared.previewShown) \(FilmLabLibraryLayout.shared.previewShare)"
                 + " · filter \(FilmLabRollFilterState.shared.current.rawValue) · project \(store.selectedSource?.name ?? "-")"
                 + " · focus \(rows.firstIndex { $0.id == browser.focus }.map(String.init) ?? "-")"
-                + " · develop \(MacShellBar.shared.develop != nil) · pro \(ProMode.shared.on) · hide \(FilmLabRollFilterState.shared.hideRejected)")
+                + " · develop \(MacShellBar.shared.develop != nil) · pro \(ProMode.shared.on) · hide \(FilmLabRollFilterState.shared.hideRejected)"
+                + " · loupe \(MacLoupe.shared.checkLine)")
         default: log("unknown step \(name)")
         }
     }

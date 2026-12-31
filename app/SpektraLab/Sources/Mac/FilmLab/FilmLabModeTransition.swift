@@ -41,6 +41,18 @@ enum FilmLabModeMotion {
     /// page opening, a photo change remaking the histogram) is simply there.
     static var switchedAt: CFTimeInterval = -.infinity
     static var switching: Bool { CACurrentMediaTime() - switchedAt < max(1, FilmLabSpring.settlingTime + 0.3 * slow) }
+    /// When the 蒙版 page was last entered or left (`step`).
+    private static var steppedAt: CFTimeInterval = -.infinity
+    /// The last move was a step, not a change of mode, and is still running: a part kept for its mode arrives for it too
+    /// (`FilmLabKeptStockPanel.Memory.modeArrival`).
+    static var stepping: Bool { steppedAt == switchedAt && switching }
+    /// **A step inside a mode**: into the 蒙版 page and back (`LayersStage`). The column moves as it does between two modes,
+    /// in from the right and out to the right, so where 返回 leads can be seen.
+    static func step(forward: Bool) {
+        direction = forward ? 1 : -1
+        switchedAt = CACurrentMediaTime()
+        steppedAt = switchedAt
+    }
     /// The mode 图库's row was asked for (`MacLibraryGo.choose`): what the switch wears for the frame between the develop
     /// page arriving and its first word to the bar, so the tab never visits 冲洗 on its way to 导出.
     static var wanted: WorkspaceMode?

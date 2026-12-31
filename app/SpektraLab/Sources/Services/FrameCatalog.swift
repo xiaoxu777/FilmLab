@@ -655,6 +655,9 @@ final class FrameCatalog {
 
     func endSelecting() { isSelecting = false; picked = [] }
 
+    /// A frame's edit after a change made here that switched its film edge (`AppServices.cropFollowing`). Set by the app's model.
+    @ObservationIgnored var cropFollows: (LibraryFrame, FrameEdit) -> FrameEdit = { $1 }
+
     /// Paste the clipboard onto frames: settings, not solved numbers. Returns
     /// the frames that changed, which must develop again. A frame whose
     /// paste changed Edit's layer alone (Light, Curve, Colour) is not one of
@@ -676,6 +679,8 @@ final class FrameCatalog {
             var pasted = clip.applied(to: frames[i].edit, picture: frames[i].originalSize).held(to: frames[i].originalSize)
             // Onto a half-frame pair: its look has no cut and no film edge of a frame's own.
             if frames[i].isPair { pasted = pasted.asPairLook }
+            // A film edge pasted: this picture's own crop stays on the same part of its photograph.
+            pasted = cropFollows(frames[i], pasted)
             guard pasted != frames[i].edit else { continue }
             var beside = pasted
             beside.adjustments = frames[i].edit.adjustments

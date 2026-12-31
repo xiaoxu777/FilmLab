@@ -115,7 +115,10 @@ struct FilmLabUpdateSheet: View {
                 }
                 .font(MacMetric.font(14)).foregroundStyle(Theme.text)
             }
+            // The bar's room is the sheet's from the start (2026-12-26): it used to arrive with the press of 更新并重新打开,
+            // the sheet grew, and the buttons moved from under the pointer. A failure's sentence may still take more.
             FilmLabUpdateProgress()
+                .frame(maxWidth: .infinity, minHeight: MacMetric.pt(FilmLabUpdateProgress.room), alignment: .topLeading)
             HStack(spacing: MacMetric.pt(12)) {
                 Spacer(minLength: 0)
                 Button(L("Later")) { updater.later() }
@@ -157,6 +160,9 @@ struct FittedSheet: ViewModifier {
 /// Downloading / checking / installing, or what went wrong: one line, a thin bar while it downloads.
 struct FilmLabUpdateProgress: View {
     @State private var updater = FilmLabUpdater.shared
+    /// Its tallest ordinary state in Mac points — the bar, the gap and the line under it — which the update sheet
+    /// keeps free for it before anything is downloading.
+    static let room: CGFloat = 28
 
     var body: some View {
         switch updater.phase {
@@ -177,7 +183,8 @@ struct FilmLabUpdateProgress: View {
         case .installing:
             Text(L("Updating. FilmLab will reopen by itself.")).font(MacMetric.font(12)).foregroundStyle(Theme.secondaryText)
         case .failed(let message), .cannotUpdateInPlace(let message, _):
-            Text(verbatim: message).font(MacMetric.font(12)).foregroundStyle(Theme.accent)
+            // Something went wrong: the warning colour, not the accent an ordinary action wears.
+            Text(verbatim: message).font(MacMetric.font(12)).foregroundStyle(Theme.danger)
                 .fixedSize(horizontal: false, vertical: true)
         default:
             EmptyView()

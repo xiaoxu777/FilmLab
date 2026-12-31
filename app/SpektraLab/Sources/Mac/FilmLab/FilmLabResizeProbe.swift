@@ -45,7 +45,9 @@ final class FilmLabResizeProbe: NSObject {
         // left on the screen, so it keeps its display and its display link), for scripted runs that measure the main
         // thread's work without taking the owner's screen. Layout is by size, so a parked window lays out as a shown one.
         if CommandLine.arguments.contains("--filmlab-window-park") {
-            for delay in [1.0, 3.0] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { park() } }
+            // From the first moment a window is there (2026-12-22): parked a second in, a background copy's window stood
+            // at its own place on the owner's screen for that second of every run.
+            for delay in [0.02, 0.1, 0.25, 0.5, 1.0, 3.0] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { park() } }
         }
         for kind in ["resize", "move", "watch", "appear"] {
             let name = "com.filmlab.check.window-probe." + kind

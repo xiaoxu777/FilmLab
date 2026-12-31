@@ -1,5 +1,60 @@
 [
   {
+    "version": "2.9.0",
+    "build": "10",
+    "date": "2026-12-31",
+    "notes": {
+      "zh-Hans": [
+        "新增「胶片对比」：同一张照片，同时看 2 到 4 款胶片的效果",
+        "裁剪里新增「自动校平」：照片拍歪了，点一下就摆正",
+        "看大图时点一下照片，就能放大看细节，检查有没有拍糊",
+        "蒙版里新增「天空」：自动选出天空，单独调整（专业版）",
+        "导出时可以加上相机信息：相机、拍摄参数和用的胶片",
+        "拖动滑块、换胶片、切换照片都更流畅",
+        "片边、导出和蒙版页面重新整理过，更好找，也更好点",
+        "新导入的 JPEG 只能调色和加片边，不能用胶片模拟，也不能合成；以前做好的照片不变",
+        "修复：多重曝光里的照片改过之后，有时一直显示不出来",
+        "修复：开关片边后，裁剪的位置会跑偏"
+      ],
+      "zh-Hant": [
+        "新增「底片對比」：同一張照片，同時看 2 到 4 款底片的效果",
+        "裁切裡新增「自動校平」：照片拍歪了，點一下就擺正",
+        "看大圖時點一下照片，就能放大看細節，檢查有沒有拍糊",
+        "遮罩裡新增「天空」：自動選出天空，單獨調整（專業版）",
+        "匯出時可以加上相機資訊：相機、拍攝參數和用的底片",
+        "拖動滑桿、換底片、切換照片都更流暢",
+        "片邊、匯出和遮罩頁面重新整理過，更好找，也更好點",
+        "新匯入的 JPEG 只能調色和加片邊，不能用底片模擬，也不能合成；以前做好的照片不變",
+        "修正：多重曝光裡的照片改過之後，有時一直顯示不出來",
+        "修正：開關片邊後，裁切的位置會跑偏"
+      ],
+      "en": [
+        "New Compare Films: see 2 to 4 films on the same photo at once.",
+        "New Auto Level in Crop: one click straightens a tilted photo.",
+        "Click a photo in the viewer to magnify it and check that it is sharp.",
+        "New Sky mask: finds the sky for you, so you can adjust it on its own (Pro).",
+        "Exports can carry camera info: the camera, the settings and the film.",
+        "Dragging sliders, changing films and switching photos are smoother.",
+        "Film Edge, Export and Masks are tidier, easier to find your way in and easier to click.",
+        "Newly imported JPEGs can be graded and given a film edge, but can't use film emulation or be combined. Photos you already made stay as they are.",
+        "Fixed: a double exposure sometimes never appeared after one of its photos was edited.",
+        "Fixed: a crop moved to another part of the photo when Film Edge was switched on or off."
+      ],
+      "ja": [
+        "「フィルム比較」を追加：同じ写真で 2～4 種類のフィルムを一度に見比べられます。",
+        "切り取りに「自動水平補正」を追加：傾いた写真をワンクリックでまっすぐにします。",
+        "写真を大きく表示しているときにクリックすると、拡大してピントを確認できます。",
+        "マスクに「空」を追加：空を自動で選び、そこだけを調整できます（プロ版）。",
+        "書き出しに撮影情報（カメラ、撮影設定、使ったフィルム）を入れられます。",
+        "スライダーの操作、フィルムの変更、写真の切り替えがなめらかになりました。",
+        "フィルムの縁、書き出し、マスクの画面を整理し、見つけやすく、押しやすくしました。",
+        "新しく読み込んだ JPEG は、カラー調整とフィルムの縁の追加だけができます。フィルムの再現と合成はできません。これまでに作った写真は変わりません。",
+        "修正：多重露光に使った写真を編集すると、多重露光が表示されないことがある問題",
+        "修正：フィルムの縁を切り替えると、切り取りの位置がずれる問題"
+      ]
+    }
+  },
+  {
     "version": "2.8.3",
     "build": "9",
     "date": "2026-12-20",

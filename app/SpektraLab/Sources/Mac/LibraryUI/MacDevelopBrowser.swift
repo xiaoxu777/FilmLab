@@ -63,7 +63,7 @@ enum MacDevelopOpening {
             let thumbnails = ThumbnailStore.shared
             let kept = frame.shownDevelop
             let primary = Layer2Copies.shared.served(frame) ?? kept?.picture ?? frame.picture
-            let edit = OpenFrameSession.shownEdit(OpenFrameSession.pageEdit(of: frame), showsFilmEdge: false)
+            let edit = OpenFrameSession.shownEdit(OpenFrameSession.pageEdit(of: frame), of: frame, showsFilmEdge: false)
             var refs = [primary]
             if let kept, !refs.contains(kept.picture) { refs.append(kept.picture) }
             if !refs.contains(frame.picture) { refs.append(frame.picture) }

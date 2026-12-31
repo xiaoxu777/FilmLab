@@ -71,6 +71,9 @@ struct MacSettingsRow<Control: View>: View {
     var wrapsDetail = false
     var compact = false
     var last = false
+    /// A row whose one control is a switch: a click on its words flips it too (`MacSettingsSwitchRow`). The control
+    /// keeps its own clicks, so the gesture is on the words' side only and a click on the switch is never counted twice.
+    var wordsTap: (() -> Void)? = nil
     @ViewBuilder var control: () -> Control
 
     var body: some View {
@@ -80,10 +83,11 @@ struct MacSettingsRow<Control: View>: View {
                     // Long supporting text wraps before we consider moving the control below it.
                     words.frame(minWidth: MacMetric.pt(100), idealWidth: MacMetric.pt(100),
                                 maxWidth: .infinity, alignment: .leading)
+                        .modifier(MacSettingsWordsTap(action: wordsTap))
                     control().fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(alignment: .leading, spacing: MacMetric.pt(10)) {
-                    words
+                    words.frame(maxWidth: .infinity, alignment: .leading).modifier(MacSettingsWordsTap(action: wordsTap))
                     HStack { Spacer(minLength: 0); control() }
                 }
             }
@@ -163,6 +167,29 @@ struct MacSettingsCaption: View {
         Text(text).font(MacMetric.font(12)).foregroundStyle(color)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MacSettingsWordsTap: ViewModifier {
+    let action: (() -> Void)?
+    func body(content: Content) -> some View {
+        if let action { content.contentShape(Rectangle()).onTapGesture(perform: action) } else { content }
+    }
+}
+
+/// A setting that is one switch and nothing else: its name flips it as its switch does (2026-12-26: only the switch
+/// took a click, on a row as wide as the page). Not for a switch that is a consent — sending usage figures, sharing
+/// the log, letting agents in: those stay `MacSettingsRow` with a `MacSettingsCheckbox`, flipped by the switch alone.
+struct MacSettingsSwitchRow: View {
+    let label: String
+    var caption: String? = nil
+    var last = false
+    @Binding var on: Bool
+
+    var body: some View {
+        MacSettingsRow(label: label, caption: caption, last: last, wordsTap: { on.toggle() }) {
+            MacSettingsCheckbox(label: label, on: $on)
+        }
     }
 }
 

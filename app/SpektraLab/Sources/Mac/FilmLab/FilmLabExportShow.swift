@@ -391,7 +391,9 @@ final class FilmLabExportShow {
         let final = !running || completed == total
         let next = nextID()
         if !final && next < total && under?.id != next { load(next, asTop: false) }
-        guard (terminals.contains(top.id) || !running), t >= Beat.settled, t - lastLaunch >= Beat.spacing, flights.count < 2 else { return }
+        // The first sheet waits for the lamp (`Beat.exposed`); with motion reduced the light is constant and nothing waits.
+        guard (terminals.contains(top.id) || !running), t >= (calm ? Beat.settled : Beat.exposed),
+              t - lastLaunch >= Beat.spacing, flights.count < 2 else { return }
         // Never expose an empty placeholder. A mounted under-sheet has already been decoded,
         // metered and inserted behind the top. Completed backlogs only choose its hidden pixels.
         if !final && next < total && (under?.id != next || installed != next || t - mountedAt < 1.0 / 30) { return }
@@ -404,7 +406,7 @@ final class FilmLabExportShow {
         if final { startEndRamp(t) }
         if filed {
             log("launch \(f.id + 1)")
-            pin("lifting", t + Beat.lift / 2); pin("flight", t + Beat.lift + Beat.travel / 2)
+            pin("lifting", t + Beat.lift / 2); pin("lamp-low", t + 0.24); pin("flight", t + Beat.lift + Beat.travel / 2)
             pin("flap-open", t + Beat.mouth - 0.012); pin("entering", t + Beat.mouth + 0.055)
         }
         self.top = final ? nil : under

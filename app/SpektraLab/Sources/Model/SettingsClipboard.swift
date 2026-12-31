@@ -377,6 +377,8 @@ struct SettingsClip: Codable, Equatable, Sendable {
             let live = edgeOnly && recipientAllowsEdgeOnly != false
             if live { out.setAppliesFilm(false) }
             out.filmEdge = s.filmEdge // Includes scan (nil is Natural) and its editable fog/leaks.
+            // A JPEG has no film switch to keep: an edge pasted onto it is switched on, round the picture as it is.
+            if out.filmLocked, s.filmEdge.active { out.setFilmEdgeActive(true) }
             // And the film lies the way *this* picture does (the owner, 2026-11-05: an upright
             // picture's film edge pasted onto a wide one came out upright). What travels is the
             // source's turn against its own picture's lie (`turn(of:from:onto:)`).

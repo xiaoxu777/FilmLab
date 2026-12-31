@@ -1,5 +1,5 @@
 //  WatermarkActs.swift — what a watermark layer can be asked to do, as the session does it (PRD-8 on the Mac: a
-//  watermark is a layer of 图层). Every act is one step of Undo with a label the history reads (`HistoryFields`'s
+//  watermark is a layer). Every act is one step of Undo with a label the history reads (`HistoryFields`'s
 //  watermark table): placed, removed, moved, sized, turned, faded, its stage, its eye, its mark, its order. A gesture on
 //  the canvas is one step from the pointer's press to its lift (`beganWatermark` … `endedWatermark`): the marks follow
 //  the pointer in the canvas's overlay meanwhile (`movingMarks`), nothing developed and nothing written until the lift.
@@ -10,7 +10,7 @@ import Foundation
 
 extension OpenFrameSession {
     /// The marks as the canvas shows them: the ones under a gesture, else the edit's. FilmLab: none while the page shows
-    /// the picture without what 个性化 adds (冲洗, 二级调色: `showsFilmEdge`), so the 图层 panel lists none there either.
+    /// the picture without what 个性化 adds (冲洗, 二级调色: `showsFilmEdge`), so those modes list none either.
     var shownMarks: [WatermarkPlacement] { showsFilmEdge ? (movingMarks ?? edit.watermarks) : [] }
 
     /// The picked watermark, as it stands on the page; nil where none is picked (or it has gone, undone away).
@@ -23,12 +23,12 @@ extension OpenFrameSession {
     private func markActRefused() -> Bool {
         guard takesWatermarks else { return true }
         guard exportHolds() else { return false }
-        maskNote = L("This picture is being exported. Its layers wait until the export is done.")
+        maskNote = L("This picture is being exported. Change it when the export is done.")
         return true
     }
 
     /// **水印 › a mark**: a new placement of `mark`, centred, 0.3 of the short side wide, upright, opaque, on 成片
-    /// (N10), on top of the others, picked. Refused at four (W2), with the reason at the panel's foot. `canvas`: the
+    /// (N10), on top of the others, picked. Refused at four (W2), with the reason in `maskNote`. `canvas`: the
     /// finished picture's shape, in any unit (the canvas's points: `watermarkCanvas`).
     @discardableResult
     func addWatermark(_ mark: WatermarkMark) -> UUID? {

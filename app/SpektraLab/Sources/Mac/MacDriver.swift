@@ -85,6 +85,8 @@ enum MacDriver {
     static let cropRotate = Notification.Name("spk.drive.crop.rotate")
     /// `crop.flip`: …its Flip.
     static let cropFlip = Notification.Name("spk.drive.crop.flip")
+    /// A box drawn on the crop page in front (the notification's object [x, y, width, height]; `MacEdgeCropCheck`).
+    static let cropBox = Notification.Name("spk.drive.crop.box")
     /// `crop.done` on a crop page that is a cover (no develop page under it): its Done pressed.
     static let cropDone = Notification.Name("spk.drive.crop.done")
     /// The Film Edge flow's Edge step: its Edge fog ruler dragged to the value (the notification's object), as the

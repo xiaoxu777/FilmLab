@@ -177,7 +177,7 @@ struct DevelopWindowContent: View {
     @Environment(WindowShape.self) private var window
     @Environment(FrameCatalog.self) private var library
     @Environment(AppRouter.self) private var router
-    @AppStorage(FrameCatalog.oldestFirstKey) private var oldestFirst = false
+    @KeptSetting(FrameCatalog.oldestFirstKey) private var oldestFirst = false
 
     init(id: LibraryFrame.ID, developing: Bool, opening: DevelopOpening) {
         _pad = State(initialValue: DevelopController(id: id, developing: developing, opening: opening))

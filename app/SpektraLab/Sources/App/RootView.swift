@@ -6,7 +6,7 @@ import UIKit
 struct RootView: View {
     @Environment(AppServices.self) private var model
     @Environment(\.scenePhase) private var phase
-    @AppStorage(InterfaceScale.key) private var interfaceScale = InterfaceScale.standard.rawValue
+    @KeptSetting(InterfaceScale.key) private var interfaceScale = InterfaceScale.standard.rawValue
 
     var body: some View {
         @Bindable var router = model.router
@@ -59,6 +59,10 @@ struct RootView: View {
         .onAppear { FilmLabCreditMarkCheck.startIfAsked(model: model) }  // the Mac: `--credit-mark-check <dir>` (导出's FilmLab 水印)
         .onAppear { MacWatermarkCanvasCheck.startIfAsked(model: model) } // the Mac: `--watermark-canvas-check <dir>` (水印 on the canvas)
         .onAppear { MacStockGridCheck.startIfAsked(model: model) }       // the Mac: `--stock-grid-check <dir>` (the Film and Paper grids)
+        .onAppear { MacJPEGRuleCheck.startIfAsked(model: model) }        // the Mac: `--jpeg-rule-check <dir>` (a JPEG: no film; graded, edged)
+        .onAppear { MacLayersPageCheck.startIfAsked(model: model) }      // the Mac: `--layers-page-check <dir>` (蒙版: in, 返回 and Esc)
+        .onAppear { MacEdgeCropCheck.startIfAsked(model: model) }        // the Mac: `--edge-crop-check <dir>` (片边 with a 成片 crop: the pages against the file)
+        .onAppear { MacStockCompareCheck.startIfAsked(model: model) }    // the Mac: `--stock-compare-check <dir>` (胶片对比: the ＋, its window)
         .onAppear { MacRenderCheck.startIfAsked(model: model) }          // the Mac: `--render-check <dir>` (Sources/Mac/Render)
         .onAppear { MacMemoryCheck.startIfAsked(model: model) }          // the Mac: `--memory-check <dir>` (Sources/Mac/Render)
         .onAppear { MacSettingsCheck.startIfAsked(model: model) }        // the Mac: `--settings-check <dir>` (Sources/Mac/Settings)
@@ -109,6 +113,7 @@ extension RootView {
                     RouteContent(route: route).toolbar(.hidden, for: .navigationBar)
                 }
         }
+        .modifier(FilmLabJPEGNoticeHost())
     }
 }
 
